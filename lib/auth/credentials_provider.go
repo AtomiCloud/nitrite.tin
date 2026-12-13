@@ -21,11 +21,10 @@ type CredentialsProvider interface {
 }
 
 const (
-	defaultTimeout    = 10 * time.Second
-	defaultScope      = "tin"
-	defaultSkew       = 30 * time.Second
-	maxResponseBytes  = 1 << 20
-	maxErrorBodyBytes = 256
+	defaultTimeout   = 10 * time.Second
+	defaultScope     = "tin"
+	defaultSkew      = 30 * time.Second
+	maxResponseBytes = 1 << 20
 )
 
 // LogtoM2MCredentialProvider fetches OAuth2 client_credentials tokens from Logto
@@ -42,9 +41,17 @@ type LogtoM2MCredentialProvider struct {
 	httpClient   *http.Client
 	now          func() time.Time
 
-	mu      sync.Mutex
-	token   string
-	expires time.Time
+	mu       sync.Mutex
+	token    string
+	expires  time.Time
+	inflight *refresh
+}
+
+// refresh is one in-flight token request shared by all concurrent callers.
+type refresh struct {
+	done  chan struct{}
+	token string
+	err   error
 }
 
 type tokenResponse struct {
@@ -124,15 +131,13 @@ func (l *LogtoM2MCredentialProvider) fetch(ctx context.Context) (string, time.Du
 	if res.StatusCode != http.StatusOK {
 		var e struct {
 			Error string `json:"error"`
-			Desc  string `json:"error_description"`
 		}
 		_ = json.Unmarshal(body, &e)
-		detail := e.Error
-		if e.Desc != "" {
-			detail = fmt.Sprintf("%s: %s", e.Error, e.Desc)
-		}
-		if len(detail) > maxErrorBodyBytes {
-			detail = detail[:maxErrorBodyBytes]
+		// only an allowlisted OAuth error code is surfaced; error_description and
+		// any other server-supplied text may reflect secrets and is dropped.
+		detail := ""
+		if oauthErrorCodes[e.Error] {
+			detail = e.Error
 		}
 		if detail == "" {
 			return "", 0, fmt.Errorf("logto token endpoint returned status %d", res.StatusCode)
@@ -147,7 +152,7 @@ func (l *LogtoM2MCredentialProvider) fetch(ctx context.Context) (string, time.Du
 		return "", 0, errors.New("logto token response has no access_token")
 	}
 	if tr.TokenType != "" && !strings.EqualFold(tr.TokenType, "bearer") {
-		return "", 0, fmt.Errorf("logto token response has unsupported token_type %q", tr.TokenType)
+		return "", 0, errors.New("logto token response has unsupported token_type")
 	}
 	if tr.ExpiresIn <= 0 {
 		return "", 0, errors.New("logto token response has no valid expires_in")
@@ -157,17 +162,42 @@ func (l *LogtoM2MCredentialProvider) fetch(ctx context.Context) (string, time.Du
 
 func (l *LogtoM2MCredentialProvider) getToken(ctx context.Context) (string, error) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	if l.token != "" && l.now().Before(l.expires) {
-		return l.token, nil
+		tok := l.token
+		l.mu.Unlock()
+		return tok, nil
 	}
+	r := l.inflight
+	if r == nil {
+		r = &refresh{done: make(chan struct{})}
+		l.inflight = r
+		// detached from any single caller so one cancellation does not fail the
+		// others; bounded by the HTTP client timeout.
+		go l.doRefresh(context.WithoutCancel(ctx), r)
+	}
+	l.mu.Unlock()
+
+	select {
+	case <-r.done:
+		return r.token, r.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+func (l *LogtoM2MCredentialProvider) doRefresh(ctx context.Context, r *refresh) {
+	// expires_in counts from server generation, so measure from before the request
+	start := l.now()
 	tok, ttl, err := l.fetch(ctx)
-	if err != nil {
-		return "", err
+	l.mu.Lock()
+	if err == nil {
+		l.token = tok
+		l.expires = start.Add(ttl - l.skew)
 	}
-	l.token = tok
-	l.expires = l.now().Add(ttl - l.skew)
-	return tok, nil
+	l.inflight = nil
+	l.mu.Unlock()
+	r.token, r.err = tok, err
+	close(r.done)
 }
 
 func (l *LogtoM2MCredentialProvider) RequestEditor() func(ctx context.Context, req *http.Request) error {
@@ -179,4 +209,13 @@ func (l *LogtoM2MCredentialProvider) RequestEditor() func(ctx context.Context, r
 		req.Header.Set("Authorization", "Bearer "+token)
 		return nil
 	}
+}
+
+var oauthErrorCodes = map[string]bool{
+	"invalid_request":        true,
+	"invalid_client":         true,
+	"invalid_grant":          true,
+	"unauthorized_client":    true,
+	"unsupported_grant_type": true,
+	"invalid_scope":          true,
 }

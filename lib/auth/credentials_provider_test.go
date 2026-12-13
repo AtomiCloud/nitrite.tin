@@ -227,3 +227,103 @@ func TestSendsScopeWhenConfigured(t *testing.T) {
 		t.Fatalf("form %v", form)
 	}
 }
+
+func TestResponseReflectingSecretNeverSurfaced(t *testing.T) {
+	bodies := map[string]struct {
+		status int
+		body   string
+	}{
+		"error":       {400, `{"error":"` + secret + `","error_description":"` + secret + `"}`},
+		"description": {401, `{"error":"invalid_client","error_description":"` + secret + `"}`},
+		"token_type":  {200, `{"access_token":"t","token_type":"` + secret + `","expires_in":60}`},
+	}
+	for name, c := range bodies {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(c.status)
+				_, _ = w.Write([]byte(c.body))
+			}))
+			defer srv.Close()
+			p, _ := newLogtoProvider(cfgFor(srv.URL), nil)
+			_, err := editor(t, p)
+			if err == nil || strings.Contains(err.Error(), secret) {
+				t.Fatalf("err=%v", err)
+			}
+		})
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(401)
+		_, _ = w.Write([]byte(`{"error":"invalid_client"}`))
+	}))
+	defer srv.Close()
+	p, _ := newLogtoProvider(cfgFor(srv.URL), nil)
+	if _, err := editor(t, p); err == nil || !strings.Contains(err.Error(), "401 (invalid_client)") {
+		t.Fatalf("allowlisted code should be kept: %v", err)
+	}
+}
+
+func TestSharedFailureAndCancelledWaiter(t *testing.T) {
+	var n int32
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&n, 1)
+		<-release
+		w.WriteHeader(503)
+	}))
+	defer srv.Close()
+	p, _ := newLogtoProvider(cfgFor(srv.URL), nil)
+
+	// cancelled waiter returns promptly while the fetch is still running
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	req, _ := http.NewRequest("GET", "http://zinc/x", nil)
+	start := time.Now()
+	if err := p.RequestEditor()(ctx, req); err == nil || time.Since(start) > time.Second {
+		t.Fatalf("waiter should honour ctx: %v", err)
+	}
+
+	// concurrent waiters all share the single failing attempt
+	var wg sync.WaitGroup
+	errs := make(chan error, 10)
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := editor(t, p)
+			errs <- err
+		}()
+	}
+	time.Sleep(100 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err == nil {
+			t.Fatal("expected shared failure")
+		}
+	}
+	if n != 1 {
+		t.Fatalf("expected 1 upstream attempt, got %d", n)
+	}
+}
+
+func TestExpiryMeasuredFromRequestStart(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"access_token":"t","token_type":"Bearer","expires_in":60}`))
+	}))
+	defer srv.Close()
+	p, _ := newLogtoProvider(cfgFor(srv.URL), nil)
+	base := time.Now()
+	calls := 0
+	p.now = func() time.Time {
+		calls++
+		if calls == 1 { // start of refresh
+			return base
+		}
+		return base.Add(45 * time.Second) // later reads see slow-response time
+	}
+	_, _ = editor(t, p)
+	if !p.expires.Equal(base.Add(30 * time.Second)) {
+		t.Fatalf("expires=%v want start+30s", p.expires.Sub(base))
+	}
+}
