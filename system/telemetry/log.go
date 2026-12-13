@@ -2,7 +2,7 @@ package telemetry
 
 import (
 	"errors"
-	"github.com/AtomiCloud/nitroso-tin/system/config"
+	"github.com/AtomiCloud/snatcherseal-tin/system/config"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/pkgerrors"
 	"go.opentelemetry.io/otel/attribute"

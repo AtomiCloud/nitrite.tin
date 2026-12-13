@@ -42,7 +42,7 @@ A Chart to deploy Golang Microservice
 | serviceAccount.name | string | `""` |  |
 | serviceTree.landscape | string | `"lapras"` |  |
 | serviceTree.module | string | `"consumer"` |  |
-| serviceTree.platform | string | `"nitroso"` |  |
+| serviceTree.platform | string | `"snatcherseal"` |  |
 | serviceTree.service | string | `"tin"` |  |
 | stateful | bool | `false` |  |
 | tolerations | list | `[]` |  |

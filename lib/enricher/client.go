@@ -3,8 +3,8 @@ package enricher
 import (
 	"context"
 	"fmt"
-	"github.com/AtomiCloud/nitroso-tin/lib/ktmb"
-	"github.com/AtomiCloud/nitroso-tin/lib/session"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/ktmb"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/session"
 	"github.com/rs/zerolog"
 	ti "time"
 )

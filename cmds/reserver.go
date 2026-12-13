@@ -1,12 +1,12 @@
 package cmds
 
 import (
-	"github.com/AtomiCloud/nitroso-tin/lib/count"
-	"github.com/AtomiCloud/nitroso-tin/lib/encryptor"
-	"github.com/AtomiCloud/nitroso-tin/lib/enricher"
-	"github.com/AtomiCloud/nitroso-tin/lib/ktmb"
-	"github.com/AtomiCloud/nitroso-tin/lib/otelredis"
-	"github.com/AtomiCloud/nitroso-tin/lib/reserver"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/count"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/encryptor"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/enricher"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/ktmb"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/otelredis"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/reserver"
 	"github.com/rs/xid"
 	"github.com/urfave/cli/v2"
 )

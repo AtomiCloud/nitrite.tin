@@ -4,8 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/AtomiCloud/nitroso-tin/lib/otelredis"
-	"github.com/AtomiCloud/nitroso-tin/system/config"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/otelredis"
+	"github.com/AtomiCloud/snatcherseal-tin/system/config"
 	"github.com/rs/zerolog"
 	"time"
 )

@@ -2,13 +2,13 @@ package cmds
 
 import (
 	"fmt"
-	"github.com/AtomiCloud/nitroso-tin/lib"
-	"github.com/AtomiCloud/nitroso-tin/lib/buyer"
-	"github.com/AtomiCloud/nitroso-tin/lib/encryptor"
-	"github.com/AtomiCloud/nitroso-tin/lib/ktmb"
-	"github.com/AtomiCloud/nitroso-tin/lib/otelredis"
-	"github.com/AtomiCloud/nitroso-tin/lib/reserver"
-	"github.com/AtomiCloud/nitroso-tin/lib/zinc"
+	"github.com/AtomiCloud/snatcherseal-tin/lib"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/buyer"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/encryptor"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/ktmb"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/otelredis"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/reserver"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/zinc"
 	"github.com/urfave/cli/v2"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 )

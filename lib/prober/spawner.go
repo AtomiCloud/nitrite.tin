@@ -7,9 +7,9 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/AtomiCloud/nitroso-tin/lib/count"
-	"github.com/AtomiCloud/nitroso-tin/lib/otelredis"
-	"github.com/AtomiCloud/nitroso-tin/system/config"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/count"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/otelredis"
+	"github.com/AtomiCloud/snatcherseal-tin/system/config"
 	goredis "github.com/redis/go-redis/v9"
 	"github.com/rs/zerolog"
 )

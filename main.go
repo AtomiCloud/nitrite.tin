@@ -8,15 +8,15 @@ import (
 	"os"
 	"time"
 
-	"github.com/AtomiCloud/nitroso-tin/cmds"
-	"github.com/AtomiCloud/nitroso-tin/lib/auth"
-	"github.com/AtomiCloud/nitroso-tin/lib/buyer"
-	"github.com/AtomiCloud/nitroso-tin/lib/encryptor"
-	"github.com/AtomiCloud/nitroso-tin/lib/enricher"
-	"github.com/AtomiCloud/nitroso-tin/lib/otelredis"
-	"github.com/AtomiCloud/nitroso-tin/lib/zinc"
-	"github.com/AtomiCloud/nitroso-tin/system/config"
-	"github.com/AtomiCloud/nitroso-tin/system/telemetry"
+	"github.com/AtomiCloud/snatcherseal-tin/cmds"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/auth"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/buyer"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/encryptor"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/enricher"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/otelredis"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/zinc"
+	"github.com/AtomiCloud/snatcherseal-tin/system/config"
+	"github.com/AtomiCloud/snatcherseal-tin/system/telemetry"
 	"github.com/google/uuid"
 	"github.com/urfave/cli/v2"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
@@ -89,7 +89,7 @@ func main() {
 	}
 
 	app := &cli.App{
-		Name: "nitroso-tin",
+		Name: "snatcherseal-tin",
 		Commands: []*cli.Command{
 			{
 				Name:   "ktmb-cost-backfill",

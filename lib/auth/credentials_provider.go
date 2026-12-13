@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/AtomiCloud/nitroso-tin/system/config"
+	"github.com/AtomiCloud/snatcherseal-tin/system/config"
 	"github.com/descope/go-sdk/descope/client"
 	"net/http"
 	"time"

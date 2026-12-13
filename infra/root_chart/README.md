@@ -19,8 +19,8 @@ Root Chart to a single Service
 | file://../consumer_chart | cdc(golang-chart) | 0.1.0 |
 | file://../consumer_chart | withdrawer(golang-chart) | 0.1.0 |
 | file://../consumer_chart | ktmbcostbackfill(golang-chart) | 0.1.0 |
-| oci://ghcr.io/atomicloud/nitroso.helium | helium(root-chart) | 1.9.3 |
-| oci://ghcr.io/atomicloud/nitroso.zinc | zinc(root-chart) | 1.18.0 |
+| oci://ghcr.io/atomicloud/snatcherseal.helium | helium(root-chart) | 1.9.3 |
+| oci://ghcr.io/atomicloud/snatcherseal.zinc | zinc(root-chart) | 1.18.0 |
 | oci://ghcr.io/atomicloud/sulfoxide.bromine | bromine(sulfoxide-bromine) | 1.8.0 |
 | oci://registry-1.docker.io/bitnamicharts | livecache(redis) | 18.6.1 |
 
@@ -30,11 +30,11 @@ Root Chart to a single Service
 |-----|------|---------|-------------|
 | bromine.annotations."argocd.argoproj.io/sync-wave" | string | `"1"` |  |
 | bromine.enable | bool | `false` |  |
-| bromine.rootSecret | object | `{"name":"tin","ref":{"clientId":"NITROSO_TIN_CLIENT_ID","clientSecret":"NITROSO_TIN_CLIENT_SECRET"}}` | Secret of Secrets reference |
-| bromine.rootSecret.ref | object | `{"clientId":"NITROSO_TIN_CLIENT_ID","clientSecret":"NITROSO_TIN_CLIENT_SECRET"}` | Infisical Token Reference |
+| bromine.rootSecret | object | `{"name":"tin","ref":{"clientId":"SNATCHERSEAL_TIN_CLIENT_ID","clientSecret":"SNATCHERSEAL_TIN_CLIENT_SECRET"}}` | Secret of Secrets reference |
+| bromine.rootSecret.ref | object | `{"clientId":"SNATCHERSEAL_TIN_CLIENT_ID","clientSecret":"SNATCHERSEAL_TIN_CLIENT_SECRET"}` | Infisical Token Reference |
 | bromine.serviceTree.<<.landscape | string | `"lapras"` |  |
 | bromine.serviceTree.<<.layer | string | `"2"` |  |
-| bromine.serviceTree.<<.platform | string | `"nitroso"` |  |
+| bromine.serviceTree.<<.platform | string | `"snatcherseal"` |  |
 | bromine.serviceTree.<<.service | string | `"tin"` |  |
 | bromine.storeName | string | `"tin"` | Store name to create |
 | bromine.target | string | `"tin"` |  |
@@ -45,7 +45,7 @@ Root Chart to a single Service
 | buyer.configMountPath | string | `"/app/config"` |  |
 | buyer.envFromSecret | string | `"tin"` |  |
 | buyer.image.pullPolicy | string | `"IfNotPresent"` |  |
-| buyer.image.repository | string | `"nitroso-tin-buyer"` |  |
+| buyer.image.repository | string | `"snatcherseal-tin-buyer"` |  |
 | buyer.image.tag | string | `""` |  |
 | buyer.imagePullSecrets | list | `[]` |  |
 | buyer.jobRbac.create | bool | `false` |  |
@@ -59,7 +59,7 @@ Root Chart to a single Service
 | buyer.serviceAccount.create | bool | `false` |  |
 | buyer.serviceTree.<<.landscape | string | `"lapras"` |  |
 | buyer.serviceTree.<<.layer | string | `"2"` |  |
-| buyer.serviceTree.<<.platform | string | `"nitroso"` |  |
+| buyer.serviceTree.<<.platform | string | `"snatcherseal"` |  |
 | buyer.serviceTree.<<.service | string | `"tin"` |  |
 | buyer.serviceTree.module | string | `"buyer"` |  |
 | buyer.tolerations | list | `[]` |  |
@@ -71,7 +71,7 @@ Root Chart to a single Service
 | cdc.configMountPath | string | `"/app/config"` |  |
 | cdc.envFromSecret | string | `"tin"` |  |
 | cdc.image.pullPolicy | string | `"IfNotPresent"` |  |
-| cdc.image.repository | string | `"nitroso-tin-cdc"` |  |
+| cdc.image.repository | string | `"snatcherseal-tin-cdc"` |  |
 | cdc.image.tag | string | `""` |  |
 | cdc.imagePullSecrets | list | `[]` |  |
 | cdc.jobRbac.create | bool | `false` |  |
@@ -85,7 +85,7 @@ Root Chart to a single Service
 | cdc.serviceAccount.create | bool | `false` |  |
 | cdc.serviceTree.<<.landscape | string | `"lapras"` |  |
 | cdc.serviceTree.<<.layer | string | `"2"` |  |
-| cdc.serviceTree.<<.platform | string | `"nitroso"` |  |
+| cdc.serviceTree.<<.platform | string | `"snatcherseal"` |  |
 | cdc.serviceTree.<<.service | string | `"tin"` |  |
 | cdc.serviceTree.module | string | `"cdc"` |  |
 | cdc.stateful | bool | `false` |  |
@@ -98,7 +98,7 @@ Root Chart to a single Service
 | enricher.configMountPath | string | `"/app/config"` |  |
 | enricher.envFromSecret | string | `"tin"` |  |
 | enricher.image.pullPolicy | string | `"IfNotPresent"` |  |
-| enricher.image.repository | string | `"nitroso-tin-enricher"` |  |
+| enricher.image.repository | string | `"snatcherseal-tin-enricher"` |  |
 | enricher.image.tag | string | `""` |  |
 | enricher.imagePullSecrets | list | `[]` |  |
 | enricher.jobRbac.create | bool | `false` |  |
@@ -112,7 +112,7 @@ Root Chart to a single Service
 | enricher.serviceAccount.create | bool | `false` |  |
 | enricher.serviceTree.<<.landscape | string | `"lapras"` |  |
 | enricher.serviceTree.<<.layer | string | `"2"` |  |
-| enricher.serviceTree.<<.platform | string | `"nitroso"` |  |
+| enricher.serviceTree.<<.platform | string | `"snatcherseal"` |  |
 | enricher.serviceTree.<<.service | string | `"tin"` |  |
 | enricher.serviceTree.module | string | `"enricher"` |  |
 | enricher.stateful | bool | `false` |  |
@@ -120,7 +120,7 @@ Root Chart to a single Service
 | enricher.topologySpreadConstraints | object | `{}` |  |
 | helium.bromine.enable | bool | `true` |  |
 | helium.bromine.rootSecret.name | string | `"helium-doppler-secret"` |  |
-| helium.bromine.target | string | `"nitroso-helium"` |  |
+| helium.bromine.target | string | `"snatcherseal-helium"` |  |
 | helium.enable | bool | `false` |  |
 | helium.fullnameOverride | string | `"helium-poller"` |  |
 | ktmbcostbackfill.affinity | object | `{}` |  |
@@ -138,7 +138,7 @@ Root Chart to a single Service
 | ktmbcostbackfill.enabled | bool | `false` |  |
 | ktmbcostbackfill.envFromSecret | string | `"tin"` |  |
 | ktmbcostbackfill.image.pullPolicy | string | `"IfNotPresent"` |  |
-| ktmbcostbackfill.image.repository | string | `"nitroso-tin-ktmb-cost-backfill"` |  |
+| ktmbcostbackfill.image.repository | string | `"snatcherseal-tin-ktmb-cost-backfill"` |  |
 | ktmbcostbackfill.image.tag | string | `""` |  |
 | ktmbcostbackfill.imagePullSecrets | list | `[]` |  |
 | ktmbcostbackfill.jobRbac.create | bool | `false` |  |
@@ -151,7 +151,7 @@ Root Chart to a single Service
 | ktmbcostbackfill.serviceAccount.create | bool | `false` |  |
 | ktmbcostbackfill.serviceTree.<<.landscape | string | `"lapras"` |  |
 | ktmbcostbackfill.serviceTree.<<.layer | string | `"2"` |  |
-| ktmbcostbackfill.serviceTree.<<.platform | string | `"nitroso"` |  |
+| ktmbcostbackfill.serviceTree.<<.platform | string | `"snatcherseal"` |  |
 | ktmbcostbackfill.serviceTree.<<.service | string | `"tin"` |  |
 | ktmbcostbackfill.serviceTree.module | string | `"ktmb-cost-backfill"` |  |
 | ktmbcostbackfill.tolerations | list | `[]` |  |
@@ -162,11 +162,11 @@ Root Chart to a single Service
 | livecache.commonAnnotations."argocd.argoproj.io/sync-wave" | string | `"2"` |  |
 | livecache.commonAnnotations."atomi.cloud/module" | string | `"livecache"` |  |
 | livecache.commonAnnotations.<<."atomi.cloud/layer" | string | `"2"` |  |
-| livecache.commonAnnotations.<<."atomi.cloud/platform" | string | `"nitroso"` |  |
+| livecache.commonAnnotations.<<."atomi.cloud/platform" | string | `"snatcherseal"` |  |
 | livecache.commonAnnotations.<<."atomi.cloud/service" | string | `"tin"` |  |
 | livecache.commonLabels."atomi.cloud/module" | string | `"livecache"` |  |
 | livecache.commonLabels.<<."atomi.cloud/layer" | string | `"2"` |  |
-| livecache.commonLabels.<<."atomi.cloud/platform" | string | `"nitroso"` |  |
+| livecache.commonLabels.<<."atomi.cloud/platform" | string | `"snatcherseal"` |  |
 | livecache.commonLabels.<<."atomi.cloud/service" | string | `"tin"` |  |
 | livecache.image.repository | string | `"bitnamilegacy/redis"` |  |
 | livecache.master.persistence.enabled | bool | `false` |  |
@@ -174,7 +174,7 @@ Root Chart to a single Service
 | livecache.podAnnotations."argocd.argoproj.io/sync-wave" | string | `"2"` |  |
 | livecache.podAnnotations."atomi.cloud/module" | string | `"livecache"` |  |
 | livecache.podAnnotations.<<."atomi.cloud/layer" | string | `"2"` |  |
-| livecache.podAnnotations.<<."atomi.cloud/platform" | string | `"nitroso"` |  |
+| livecache.podAnnotations.<<."atomi.cloud/platform" | string | `"snatcherseal"` |  |
 | livecache.podAnnotations.<<."atomi.cloud/service" | string | `"tin"` |  |
 | livecache.replica.persistence.enabled | bool | `false` |  |
 | livecache.resources.limits.cpu | string | `"250m"` |  |
@@ -188,7 +188,7 @@ Root Chart to a single Service
 | loginer.configMountPath | string | `"/app/config"` |  |
 | loginer.envFromSecret | string | `"tin"` |  |
 | loginer.image.pullPolicy | string | `"IfNotPresent"` |  |
-| loginer.image.repository | string | `"nitroso-tin-loginer"` |  |
+| loginer.image.repository | string | `"snatcherseal-tin-loginer"` |  |
 | loginer.image.tag | string | `""` |  |
 | loginer.imagePullSecrets | list | `[]` |  |
 | loginer.jobRbac.create | bool | `false` |  |
@@ -202,7 +202,7 @@ Root Chart to a single Service
 | loginer.serviceAccount.create | bool | `false` |  |
 | loginer.serviceTree.<<.landscape | string | `"lapras"` |  |
 | loginer.serviceTree.<<.layer | string | `"2"` |  |
-| loginer.serviceTree.<<.platform | string | `"nitroso"` |  |
+| loginer.serviceTree.<<.platform | string | `"snatcherseal"` |  |
 | loginer.serviceTree.<<.service | string | `"tin"` |  |
 | loginer.serviceTree.module | string | `"loginer"` |  |
 | loginer.stateful | bool | `false` |  |
@@ -215,7 +215,7 @@ Root Chart to a single Service
 | poller.configMountPath | string | `"/app/config"` |  |
 | poller.envFromSecret | string | `"tin"` |  |
 | poller.image.pullPolicy | string | `"IfNotPresent"` |  |
-| poller.image.repository | string | `"nitroso-tin-poller"` |  |
+| poller.image.repository | string | `"snatcherseal-tin-poller"` |  |
 | poller.image.tag | string | `""` |  |
 | poller.imagePullSecrets | list | `[]` |  |
 | poller.jobRbac.annotations."argocd.argoproj.io/sync-wave" | string | `"4"` |  |
@@ -231,7 +231,7 @@ Root Chart to a single Service
 | poller.serviceAccount.create | bool | `true` |  |
 | poller.serviceTree.<<.landscape | string | `"lapras"` |  |
 | poller.serviceTree.<<.layer | string | `"2"` |  |
-| poller.serviceTree.<<.platform | string | `"nitroso"` |  |
+| poller.serviceTree.<<.platform | string | `"snatcherseal"` |  |
 | poller.serviceTree.<<.service | string | `"tin"` |  |
 | poller.serviceTree.module | string | `"poller"` |  |
 | poller.stateful | bool | `false` |  |
@@ -244,7 +244,7 @@ Root Chart to a single Service
 | recoverer.configMountPath | string | `"/app/config"` |  |
 | recoverer.envFromSecret | string | `"tin"` |  |
 | recoverer.image.pullPolicy | string | `"IfNotPresent"` |  |
-| recoverer.image.repository | string | `"nitroso-tin-recoverer"` |  |
+| recoverer.image.repository | string | `"snatcherseal-tin-recoverer"` |  |
 | recoverer.image.tag | string | `""` |  |
 | recoverer.imagePullSecrets | list | `[]` |  |
 | recoverer.jobRbac.create | bool | `false` |  |
@@ -258,7 +258,7 @@ Root Chart to a single Service
 | recoverer.serviceAccount.create | bool | `false` |  |
 | recoverer.serviceTree.<<.landscape | string | `"lapras"` |  |
 | recoverer.serviceTree.<<.layer | string | `"2"` |  |
-| recoverer.serviceTree.<<.platform | string | `"nitroso"` |  |
+| recoverer.serviceTree.<<.platform | string | `"snatcherseal"` |  |
 | recoverer.serviceTree.<<.service | string | `"tin"` |  |
 | recoverer.serviceTree.module | string | `"recoverer"` |  |
 | recoverer.stateful | bool | `false` |  |
@@ -273,7 +273,7 @@ Root Chart to a single Service
 | reserver.env[0].name | string | `"ATOMI_RESERVER__GROUP"` |  |
 | reserver.env[0].valueFrom.fieldRef.fieldPath | string | `"metadata.name"` |  |
 | reserver.image.pullPolicy | string | `"IfNotPresent"` |  |
-| reserver.image.repository | string | `"nitroso-tin-reserver"` |  |
+| reserver.image.repository | string | `"snatcherseal-tin-reserver"` |  |
 | reserver.image.tag | string | `""` |  |
 | reserver.imagePullSecrets | list | `[]` |  |
 | reserver.jobRbac.create | bool | `false` |  |
@@ -287,7 +287,7 @@ Root Chart to a single Service
 | reserver.serviceAccount.create | bool | `false` |  |
 | reserver.serviceTree.<<.landscape | string | `"lapras"` |  |
 | reserver.serviceTree.<<.layer | string | `"2"` |  |
-| reserver.serviceTree.<<.platform | string | `"nitroso"` |  |
+| reserver.serviceTree.<<.platform | string | `"snatcherseal"` |  |
 | reserver.serviceTree.<<.service | string | `"tin"` |  |
 | reserver.serviceTree.module | string | `"reserver"` |  |
 | reserver.stateful | bool | `true` |  |
@@ -295,19 +295,19 @@ Root Chart to a single Service
 | reserver.topologySpreadConstraints | object | `{}` |  |
 | serviceTree.landscape | string | `"lapras"` |  |
 | serviceTree.layer | string | `"2"` |  |
-| serviceTree.platform | string | `"nitroso"` |  |
+| serviceTree.platform | string | `"snatcherseal"` |  |
 | serviceTree.service | string | `"tin"` |  |
 | spawner.affinity | object | `{}` |  |
 | spawner.annotations."argocd.argoproj.io/sync-wave" | string | `"4"` |  |
 | spawner.appSettings.app.module | string | `"spawner"` |  |
 | spawner.autoscaling | object | `{}` |  |
-| spawner.command[0] | string | `"/app/nitroso-tin"` |  |
+| spawner.command[0] | string | `"/app/snatcherseal-tin"` |  |
 | spawner.command[1] | string | `"spawner"` |  |
 | spawner.configMountPath | string | `"/app/config"` |  |
 | spawner.enabled | bool | `false` |  |
 | spawner.envFromSecret | string | `"tin"` |  |
 | spawner.image.pullPolicy | string | `"IfNotPresent"` |  |
-| spawner.image.repository | string | `"ghcr.io/atomicloud/nitroso.tin/nitroso-tin"` |  |
+| spawner.image.repository | string | `"ghcr.io/atomicloud/snatcherseal.tin/snatcherseal-tin"` |  |
 | spawner.image.tag | string | `""` |  |
 | spawner.imagePullSecrets | list | `[]` |  |
 | spawner.jobRbac.annotations."argocd.argoproj.io/sync-wave" | string | `"4"` |  |
@@ -323,14 +323,14 @@ Root Chart to a single Service
 | spawner.serviceAccount.create | bool | `true` |  |
 | spawner.serviceTree.<<.landscape | string | `"lapras"` |  |
 | spawner.serviceTree.<<.layer | string | `"2"` |  |
-| spawner.serviceTree.<<.platform | string | `"nitroso"` |  |
+| spawner.serviceTree.<<.platform | string | `"snatcherseal"` |  |
 | spawner.serviceTree.<<.service | string | `"tin"` |  |
 | spawner.serviceTree.module | string | `"spawner"` |  |
 | spawner.stateful | bool | `false` |  |
 | spawner.tolerations | list | `[]` |  |
 | spawner.topologySpreadConstraints | object | `{}` |  |
 | tags."atomi.cloud/layer" | string | `"2"` |  |
-| tags."atomi.cloud/platform" | string | `"nitroso"` |  |
+| tags."atomi.cloud/platform" | string | `"snatcherseal"` |  |
 | tags."atomi.cloud/service" | string | `"tin"` |  |
 | terminator.affinity | object | `{}` |  |
 | terminator.annotations."argocd.argoproj.io/sync-wave" | string | `"4"` |  |
@@ -339,7 +339,7 @@ Root Chart to a single Service
 | terminator.configMountPath | string | `"/app/config"` |  |
 | terminator.envFromSecret | string | `"tin"` |  |
 | terminator.image.pullPolicy | string | `"IfNotPresent"` |  |
-| terminator.image.repository | string | `"nitroso-tin-terminator"` |  |
+| terminator.image.repository | string | `"snatcherseal-tin-terminator"` |  |
 | terminator.image.tag | string | `""` |  |
 | terminator.imagePullSecrets | list | `[]` |  |
 | terminator.jobRbac.create | bool | `false` |  |
@@ -353,7 +353,7 @@ Root Chart to a single Service
 | terminator.serviceAccount.create | bool | `false` |  |
 | terminator.serviceTree.<<.landscape | string | `"lapras"` |  |
 | terminator.serviceTree.<<.layer | string | `"2"` |  |
-| terminator.serviceTree.<<.platform | string | `"nitroso"` |  |
+| terminator.serviceTree.<<.platform | string | `"snatcherseal"` |  |
 | terminator.serviceTree.<<.service | string | `"tin"` |  |
 | terminator.serviceTree.module | string | `"terminator"` |  |
 | terminator.stateful | bool | `false` |  |
@@ -366,7 +366,7 @@ Root Chart to a single Service
 | withdrawer.configMountPath | string | `"/app/config"` |  |
 | withdrawer.envFromSecret | string | `"tin"` |  |
 | withdrawer.image.pullPolicy | string | `"IfNotPresent"` |  |
-| withdrawer.image.repository | string | `"nitroso-tin-withdrawer"` |  |
+| withdrawer.image.repository | string | `"snatcherseal-tin-withdrawer"` |  |
 | withdrawer.image.tag | string | `""` |  |
 | withdrawer.imagePullSecrets | list | `[]` |  |
 | withdrawer.jobRbac.create | bool | `false` |  |
@@ -380,14 +380,14 @@ Root Chart to a single Service
 | withdrawer.serviceAccount.create | bool | `false` |  |
 | withdrawer.serviceTree.<<.landscape | string | `"lapras"` |  |
 | withdrawer.serviceTree.<<.layer | string | `"2"` |  |
-| withdrawer.serviceTree.<<.platform | string | `"nitroso"` |  |
+| withdrawer.serviceTree.<<.platform | string | `"snatcherseal"` |  |
 | withdrawer.serviceTree.<<.service | string | `"tin"` |  |
 | withdrawer.serviceTree.module | string | `"withdrawer"` |  |
 | withdrawer.stateful | bool | `false` |  |
 | withdrawer.tolerations | list | `[]` |  |
 | withdrawer.topologySpreadConstraints | object | `{}` |  |
 | zinc.api.configMountPath | string | `"/app/Config"` |  |
-| zinc.api.image.repository | string | `"ghcr.io/atomicloud/nitroso.zinc/api"` |  |
+| zinc.api.image.repository | string | `"ghcr.io/atomicloud/snatcherseal.zinc/api"` |  |
 | zinc.migration.enabled | bool | `false` |  |
 
 ----------------------------------------------
