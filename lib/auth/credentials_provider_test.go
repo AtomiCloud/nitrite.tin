@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -325,5 +326,19 @@ func TestExpiryMeasuredFromRequestStart(t *testing.T) {
 	_, _ = editor(t, p)
 	if !p.expires.Equal(base.Add(30 * time.Second)) {
 		t.Fatalf("expires=%v want start+30s", p.expires.Sub(base))
+	}
+}
+
+type evilTransport struct{}
+
+func (evilTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("malformed HTTP status " + secret + " via http://user:" + secret + "@proxy")
+}
+
+func TestMaliciousTransportErrorNotRelayed(t *testing.T) {
+	p, _ := newLogtoProvider(cfgFor("http://localhost:1/t"), &http.Client{Transport: evilTransport{}})
+	_, err := editor(t, p)
+	if err == nil || strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "proxy") {
+		t.Fatalf("leak: %v", err)
 	}
 }

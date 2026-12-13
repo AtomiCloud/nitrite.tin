@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -116,10 +117,16 @@ func (l *LogtoM2MCredentialProvider) fetch(ctx context.Context) (string, time.Du
 
 	res, err := l.httpClient.Do(req)
 	if err != nil {
-		// url.Error may embed the URL; keep only the cause class.
-		var ue *url.Error
-		if errors.As(err, &ue) {
-			return "", 0, fmt.Errorf("logto token request failed: %w", ue.Err)
+		// never relay upstream/transport error text (URLs, reflected credentials)
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			return "", 0, errors.New("logto token request timed out")
+		case errors.Is(err, context.Canceled):
+			return "", 0, errors.New("logto token request cancelled")
+		}
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			return "", 0, errors.New("logto token request timed out")
 		}
 		return "", 0, errors.New("logto token request failed")
 	}
