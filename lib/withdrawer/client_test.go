@@ -235,7 +235,7 @@ func TestSweepSkipsBenignAlreadyConfirmedRejection(t *testing.T) {
 			// confirmed: rejected via the problem type URL
 			idA: {
 				status: http.StatusBadRequest,
-				body:   `{"type":"https://api.zinc.bunnybooker.com/docs/pichu/snatcherseal/zinc/main/v1/invalid_withdrawal_operation","title":"Invalid Withdrawal Operation","status":400}`,
+				body:   `{"type":"https://api.zinc.snatcherseal.example/docs/pichu/snatcherseal/zinc/main/v1/invalid_withdrawal_operation","title":"Invalid Withdrawal Operation","status":400}`,
 			},
 			// confirmed: rejected with the title only (error portal disabled)
 			idC: {
@@ -337,7 +337,7 @@ func TestReconcileSkipsBenignNotProcessingRejection(t *testing.T) {
 			// already resolved: rejected via the problem type URL
 			idA: {
 				status: http.StatusBadRequest,
-				body:   `{"type":"https://api.zinc.bunnybooker.com/docs/pichu/snatcherseal/zinc/main/v1/invalid_withdrawal_operation","title":"Invalid Withdrawal Operation","status":400}`,
+				body:   `{"type":"https://api.zinc.snatcherseal.example/docs/pichu/snatcherseal/zinc/main/v1/invalid_withdrawal_operation","title":"Invalid Withdrawal Operation","status":400}`,
 			},
 			// already resolved: rejected with the title only (error portal disabled)
 			idC: {
