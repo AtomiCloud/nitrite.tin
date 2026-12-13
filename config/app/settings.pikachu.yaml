@@ -9,9 +9,13 @@ app:
   landscape: pikachu
 
 auth:
-  descope:
-    descopeId: P2Z1CwarRwCS3WymAQ2js94dnmbo
-    descopeAccessKey: ''
+  logto:
+    tokenEndpoint: 'http://localhost:3001/oidc/token'
+    clientId: ''
+    clientSecret: ''
+    resource: 'https://api.snatcherseal.local'
+    scopes: 'tin'
+    timeoutSeconds: 10
 
 buyer:
   scheme: http

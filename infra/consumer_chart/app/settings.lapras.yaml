@@ -18,9 +18,13 @@ app:
   landscape: lapras
 
 auth:
-  descope:
-    descopeId: P2Ya46UVwFV8nTwNGZWpxRtyL7Jj
-    descopeAccessKey: ''
+  logto:
+    tokenEndpoint: 'http://localhost:3001/oidc/token'
+    clientId: ''
+    clientSecret: ''
+    resource: 'https://api.snatcherseal.local'
+    scopes: 'tin'
+    timeoutSeconds: 10
 
 enricher:
   email: kirinnee97@gmail.com
@@ -44,6 +48,8 @@ poller:
     image: 'ghcr.io/atomicloud/snatcherseal.helium/snatcherseal-helium'
     version: '1.6.0'
     secretRef: 'snatcherseal-helium'
+    # secret holding SNATCHERSEAL_AUTH__* for helium Jobs (default: secretRef)
+    authSecretRef: 'snatcherseal-helium'
     configRef: 'helium-poller-config'
 
 otel:

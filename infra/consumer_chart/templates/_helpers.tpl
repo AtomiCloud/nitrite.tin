@@ -84,3 +84,24 @@ Create the name of the service account to use
 {{- default "default" .Values.serviceAccount.name }}
 {{- end }}
 {{- end }}
+
+{{/* Optional secretKeyRef env for the shared Logto M2M variables */}}
+{{- define "golang-chart.logtoEnv" -}}
+{{- $secret := default .Values.envFromSecret .Values.logtoAuth.secretName -}}
+{{- $explicit := dict -}}
+{{- range .Values.env }}
+{{- $_ := set $explicit .name true -}}
+{{- end }}
+{{- if and .Values.logtoAuth.enabled $secret }}
+{{- range $name, $key := .Values.logtoAuth.keys }}
+{{- if not (hasKey $explicit (printf "SNATCHERSEAL_AUTH__%s" $name)) }}
+- name: SNATCHERSEAL_AUTH__{{ $name }}
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secret | quote }}
+      key: {{ $key | quote }}
+      optional: true
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

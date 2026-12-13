@@ -9,9 +9,13 @@ app:
   landscape: raichu
 
 auth:
-  descope:
-    descopeId: P2Z1Hu1nQxO8Ak5gdWFCtYXdHzZp
-    descopeAccessKey: ''
+  logto:
+    tokenEndpoint: 'http://localhost:3001/oidc/token'
+    clientId: ''
+    clientSecret: ''
+    resource: 'https://api.snatcherseal.local'
+    scopes: 'tin'
+    timeoutSeconds: 10
 
 buyer:
   scheme: http

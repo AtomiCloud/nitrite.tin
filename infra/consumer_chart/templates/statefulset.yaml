@@ -57,6 +57,7 @@ spec:
           {{- with .Values.env }}
             {{- toYaml . | nindent 12 }}
           {{- end }}
+          {{- include "golang-chart.logtoEnv" . | nindent 12 }}
           volumeMounts:
             - mountPath: "{{ .Values.configMountPath }}/settings.yaml"
               name: config-volume

@@ -160,12 +160,17 @@ type KtmbConfig struct {
 
 // Auth Config
 type AuthConfig struct {
-	Descope DescopeConfig
+	Logto LogtoConfig
 }
 
-type DescopeConfig struct {
-	DescopeId        string
-	DescopeAccessKey string
+// LogtoConfig is the OAuth2 client_credentials (M2M) setup against Logto.
+type LogtoConfig struct {
+	TokenEndpoint  string
+	ClientId       string
+	ClientSecret   string
+	Resource       string
+	Scopes         string
+	TimeoutSeconds int
 }
 
 // Encryptor
@@ -271,7 +276,9 @@ type PolleeConfig struct {
 	Image     string
 	Version   string
 	SecretRef string
-	ConfigRef string
+	// AuthSecretRef optionally names a different secret for SNATCHERSEAL_AUTH__* (default SecretRef)
+	AuthSecretRef string
+	ConfigRef     string
 }
 
 // Stream
