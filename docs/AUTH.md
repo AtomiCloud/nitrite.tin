@@ -40,3 +40,25 @@ File keys `auth.logto.{tokenEndpoint,clientId,clientSecret,resource,scopes,timeo
 
 Local run: map the zinc seed `.env` values `LOGTO_TIN_CLIENT_ID` / `LOGTO_TIN_CLIENT_SECRET` to
 `SNATCHERSEAL_AUTH__CLIENT_ID` / `SNATCHERSEAL_AUTH__CLIENT_SECRET`. Never commit them.
+
+## Deployment wiring
+
+- `infra/consumer_chart` renders optional `secretKeyRef` env for all six `SNATCHERSEAL_AUTH__*`
+  variables (values `logtoAuth.{enabled,secretName,keys}`; secret defaults to `envFromSecret`, i.e. the
+  Infisical/ExternalSecret-synced secret). Real values live only in that secret
+  (keys `SNATCHERSEAL_AUTH__CLIENT_ID` / `__CLIENT_SECRET` are the required ones); non-secret defaults are in
+  `app/settings.*.yaml` (`auth.logto.*`). Nothing secret is written to the chart.
+- The poller's helium Jobs (`lib/poller/job.go`) get the same six variables as optional `secretKeyRef`s
+  from `poller.pollee.authSecretRef` (default `poller.pollee.secretRef`, the helium secret).
+
+## Live check (local only)
+
+Against an already-running local Logto + zinc (seed `.env` from zinc `infra/local/logto`); never starts
+the pipeline or touches KTMB:
+
+```bash
+LOGTO_SEED_ENV=<zinc>/infra/local/logto/.env go test -tags live -count=1 -v -run TestLive ./lib/auth
+```
+
+Asserts: token has `roles=[tin]` and the right `aud`; no token → 401; tin provider → 200 on
+`GET /api/v1.0/booking/refund` (AdminOrTin); plain user → 403.

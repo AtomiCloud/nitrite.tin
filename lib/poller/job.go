@@ -25,6 +25,7 @@ type HeliumJobCreator struct {
 	appConfig    config.AppConfig
 	configMapRef string
 	secretRef    string
+	authSecret   string
 	logger       *zerolog.Logger
 	podName      string
 	podUID       types.UID
@@ -68,6 +69,7 @@ func NewHeliumJobCreator(kubectl *kubernetes.Clientset, polleeConfig config.Poll
 		appConfig:    appConfig,
 		configMapRef: polleeConfig.ConfigRef,
 		secretRef:    polleeConfig.SecretRef,
+		authSecret:   polleeConfig.AuthSecretRef,
 		logger:       logger,
 		podName:      podName,
 		podUID:       podUID,
@@ -239,12 +241,12 @@ func (h HeliumJobCreator) createMultiPod(ctx context.Context, job []HeliumJob, d
 						},
 					},
 				},
-				Env: []v1.EnvVar{
+				Env: append([]v1.EnvVar{
 					{
 						Name:  "LANDSCAPE",
 						Value: h.appConfig.Landscape,
 					},
-				},
+				}, authEnv(h.authSecretRef())...),
 				EnvFrom: []v1.EnvFromSource{
 					{
 						SecretRef: &v1.SecretEnvSource{
@@ -392,12 +394,12 @@ func (h HeliumJobCreator) CreateJob(ctx context.Context, job HeliumJob) error {
 						},
 					},
 				},
-				Env: []v1.EnvVar{
+				Env: append([]v1.EnvVar{
 					{
 						Name:  "LANDSCAPE",
 						Value: h.appConfig.Landscape,
 					},
-				},
+				}, authEnv(h.authSecretRef())...),
 				EnvFrom: []v1.EnvFromSource{
 					{
 						SecretRef: &v1.SecretEnvSource{
