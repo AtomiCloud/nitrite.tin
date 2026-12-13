@@ -50,9 +50,10 @@ type LogtoM2MCredentialProvider struct {
 
 // refresh is one in-flight token request shared by all concurrent callers.
 type refresh struct {
-	done  chan struct{}
-	token string
-	err   error
+	done    chan struct{}
+	waiters int // callers joined (guarded by mu); lets tests sync deterministically
+	token   string
+	err     error
 }
 
 type tokenResponse struct {
@@ -182,6 +183,7 @@ func (l *LogtoM2MCredentialProvider) getToken(ctx context.Context) (string, erro
 		// others; bounded by the HTTP client timeout.
 		go l.doRefresh(context.WithoutCancel(ctx), r)
 	}
+	r.waiters++
 	l.mu.Unlock()
 
 	select {

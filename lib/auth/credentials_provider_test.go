@@ -266,12 +266,15 @@ func TestResponseReflectingSecretNeverSurfaced(t *testing.T) {
 func TestSharedFailureAndCancelledWaiter(t *testing.T) {
 	var n int32
 	release := make(chan struct{})
+	var once sync.Once
+	release_ := func() { once.Do(func() { close(release) }) }
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&n, 1)
 		<-release
 		w.WriteHeader(503)
 	}))
 	defer srv.Close()
+	defer release_()
 	p, _ := newLogtoProvider(cfgFor(srv.URL), nil)
 
 	// cancelled waiter returns promptly while the fetch is still running
@@ -294,8 +297,19 @@ func TestSharedFailureAndCancelledWaiter(t *testing.T) {
 			errs <- err
 		}()
 	}
-	time.Sleep(100 * time.Millisecond)
-	close(release)
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		p.mu.Lock()
+		w := 0
+		if p.inflight != nil {
+			w = p.inflight.waiters
+		}
+		p.mu.Unlock()
+		if w >= 11 || time.Now().After(deadline) { // 10 workers + the earlier cancelled caller
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	release_()
 	wg.Wait()
 	close(errs)
 	for err := range errs {
@@ -339,6 +353,19 @@ func TestMaliciousTransportErrorNotRelayed(t *testing.T) {
 	p, _ := newLogtoProvider(cfgFor("http://localhost:1/t"), &http.Client{Transport: evilTransport{}})
 	_, err := editor(t, p)
 	if err == nil || strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "proxy") {
+		t.Fatalf("leak: %v", err)
+	}
+}
+
+func TestMalformedRedirectLocationNotRelayed(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "http://%zz"+secret)
+		w.WriteHeader(302)
+	}))
+	defer srv.Close()
+	p, _ := newLogtoProvider(cfgFor(srv.URL), nil)
+	_, err := editor(t, p)
+	if err == nil || strings.Contains(err.Error(), secret) {
 		t.Fatalf("leak: %v", err)
 	}
 }
