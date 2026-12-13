@@ -20,7 +20,7 @@ const secret = "s3cr3t-value"
 func cfgFor(u string) config.LogtoConfig {
 	return config.LogtoConfig{
 		TokenEndpoint: u, ClientId: "cid", ClientSecret: secret,
-		Resource: "https://api.snatcherseal.local", Scopes: "", TimeoutSeconds: 2,
+		Resource: "https://api.snatcherseal.local", Scopes: "tin", TimeoutSeconds: 2,
 	}
 }
 
@@ -194,7 +194,7 @@ func TestConfigValidation(t *testing.T) {
 	}
 }
 
-func TestOmitsEmptyResourceAndScope(t *testing.T) {
+func TestOmitsEmptyResourceAndDefaultsScopeTin(t *testing.T) {
 	var form url.Values
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()

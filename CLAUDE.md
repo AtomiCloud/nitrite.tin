@@ -143,7 +143,7 @@ Operational / utility subcommands:
 
 ### Key Libraries & Systems
 
-- **lib/auth** — Logto OAuth2 `client_credentials` provider (Basic client auth, `resource`, optional `scope` (empty by default)
+- **lib/auth** — Logto OAuth2 `client_credentials` provider (Basic client auth, `resource`, `scope` (default `tin`)
   form fields, token cached until 30s before expiry, single-flight refresh, request timeout, errors never
   contain secrets). Env overlay `SNATCHERSEAL_AUTH__{TOKEN_ENDPOINT,CLIENT_ID,CLIENT_SECRET,RESOURCE,SCOPES,TIMEOUT_SECONDS}`
   (config keys `auth.logto.*`). Zinc reads the `roles` claim; the M2M app needs the `tin` role. `RequestEditor()` injects

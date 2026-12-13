@@ -23,7 +23,7 @@ auth:
     clientId: ''
     clientSecret: ''
     resource: 'https://api.snatcherseal.local'
-    scopes: ''
+    scopes: 'tin'
     timeoutSeconds: 10
 
 enricher:

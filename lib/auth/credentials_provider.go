@@ -22,6 +22,7 @@ type CredentialsProvider interface {
 
 const (
 	defaultTimeout    = 10 * time.Second
+	defaultScope      = "tin"
 	defaultSkew       = 30 * time.Second
 	maxResponseBytes  = 1 << 20
 	maxErrorBodyBytes = 256
@@ -75,6 +76,9 @@ func newLogtoProvider(cfg config.LogtoConfig, hc *http.Client) (*LogtoM2MCredent
 		hc = &http.Client{Timeout: timeout}
 	}
 	scope := strings.TrimSpace(cfg.Scopes)
+	if scope == "" {
+		scope = defaultScope
+	}
 	return &LogtoM2MCredentialProvider{
 		endpoint:     cfg.TokenEndpoint,
 		clientID:     cfg.ClientId,
@@ -91,9 +95,7 @@ func newLogtoProvider(cfg config.LogtoConfig, hc *http.Client) (*LogtoM2MCredent
 func (l *LogtoM2MCredentialProvider) fetch(ctx context.Context) (string, time.Duration, error) {
 	form := url.Values{}
 	form.Set("grant_type", "client_credentials")
-	if l.scope != "" {
-		form.Set("scope", l.scope)
-	}
+	form.Set("scope", l.scope)
 	if l.resource != "" {
 		form.Set("resource", l.resource)
 	}
