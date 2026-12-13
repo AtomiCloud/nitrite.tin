@@ -1,9 +1,9 @@
 package cmds
 
 import (
-	"github.com/AtomiCloud/nitroso-tin/lib/auth"
-	"github.com/AtomiCloud/nitroso-tin/system/config"
-	"github.com/AtomiCloud/nitroso-tin/system/telemetry"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/auth"
+	"github.com/AtomiCloud/snatcherseal-tin/system/config"
+	"github.com/AtomiCloud/snatcherseal-tin/system/telemetry"
 	"github.com/rs/zerolog"
 	"time"
 )

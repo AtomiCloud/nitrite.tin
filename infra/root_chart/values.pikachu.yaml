@@ -29,13 +29,13 @@ cdc:
   enabled: true
 
   fullnameOverride: 'tin-cdc'
-  command: ['/app/nitroso-tin', 'cdc']
+  command: ['/app/snatcherseal-tin', 'cdc']
 
   envFromSecret: *target
   serviceTree:
     landscape: *landscape
   image:
-    repository: ghcr.io/atomicloud/nitroso.tin/nitroso-tin
+    repository: ghcr.io/atomicloud/snatcherseal.tin/snatcherseal-tin
   imagePullSecrets: []
   securityContext: *securityContext
   podSecurityContext: *podSecurityContext
@@ -53,13 +53,13 @@ terminator:
   enabled: true
 
   fullnameOverride: 'tin-terminator'
-  command: ['/app/nitroso-tin', 'terminator']
+  command: ['/app/snatcherseal-tin', 'terminator']
 
   envFromSecret: *target
   serviceTree:
     landscape: *landscape
   image:
-    repository: ghcr.io/atomicloud/nitroso.tin/nitroso-tin
+    repository: ghcr.io/atomicloud/snatcherseal.tin/snatcherseal-tin
   imagePullSecrets: []
   securityContext: *securityContext
   podSecurityContext: *podSecurityContext
@@ -77,13 +77,13 @@ recoverer:
   enabled: true
 
   fullnameOverride: 'tin-recoverer'
-  command: ['/app/nitroso-tin', 'recoverer']
+  command: ['/app/snatcherseal-tin', 'recoverer']
 
   envFromSecret: *target
   serviceTree:
     landscape: *landscape
   image:
-    repository: ghcr.io/atomicloud/nitroso.tin/nitroso-tin
+    repository: ghcr.io/atomicloud/snatcherseal.tin/snatcherseal-tin
   imagePullSecrets: []
   securityContext: *securityContext
   podSecurityContext: *podSecurityContext
@@ -101,13 +101,13 @@ withdrawer:
   enabled: true
 
   fullnameOverride: 'tin-withdrawer'
-  command: ['/app/nitroso-tin', 'withdrawer']
+  command: ['/app/snatcherseal-tin', 'withdrawer']
 
   envFromSecret: *target
   serviceTree:
     landscape: *landscape
   image:
-    repository: ghcr.io/atomicloud/nitroso.tin/nitroso-tin
+    repository: ghcr.io/atomicloud/snatcherseal.tin/snatcherseal-tin
   imagePullSecrets: []
   securityContext: *securityContext
   podSecurityContext: *podSecurityContext
@@ -125,13 +125,13 @@ enricher:
   enabled: true
 
   fullnameOverride: 'tin-enricher'
-  command: ['/app/nitroso-tin', 'enricher']
+  command: ['/app/snatcherseal-tin', 'enricher']
 
   envFromSecret: *target
   serviceTree:
     landscape: *landscape
   image:
-    repository: ghcr.io/atomicloud/nitroso.tin/nitroso-tin
+    repository: ghcr.io/atomicloud/snatcherseal.tin/snatcherseal-tin
   imagePullSecrets: []
   securityContext: *securityContext
   podSecurityContext: *podSecurityContext
@@ -149,13 +149,13 @@ loginer:
   enabled: true
 
   fullnameOverride: 'tin-loginer'
-  command: ['/app/nitroso-tin', 'loginer']
+  command: ['/app/snatcherseal-tin', 'loginer']
 
   envFromSecret: *target
   serviceTree:
     landscape: *landscape
   image:
-    repository: ghcr.io/atomicloud/nitroso.tin/nitroso-tin
+    repository: ghcr.io/atomicloud/snatcherseal.tin/snatcherseal-tin
   imagePullSecrets: []
   securityContext: *securityContext
   podSecurityContext: *podSecurityContext
@@ -173,13 +173,13 @@ poller:
   enabled: true
 
   fullnameOverride: 'tin-poller'
-  command: ['/app/nitroso-tin', 'poller']
+  command: ['/app/snatcherseal-tin', 'poller']
 
   envFromSecret: *target
   serviceTree:
     landscape: *landscape
   image:
-    repository: ghcr.io/atomicloud/nitroso.tin/nitroso-tin
+    repository: ghcr.io/atomicloud/snatcherseal.tin/snatcherseal-tin
   imagePullSecrets: []
   securityContext: *securityContext
   podSecurityContext: *podSecurityContext
@@ -201,7 +201,7 @@ spawner:
   serviceTree:
     landscape: *landscape
   image:
-    repository: ghcr.io/atomicloud/nitroso.tin/nitroso-tin
+    repository: ghcr.io/atomicloud/snatcherseal.tin/snatcherseal-tin
   imagePullSecrets: []
   securityContext: *securityContext
   podSecurityContext: *podSecurityContext
@@ -219,7 +219,7 @@ reserver:
   enabled: true
 
   fullnameOverride: 'tin-reserver'
-  command: ['/app/nitroso-tin', 'reserver']
+  command: ['/app/snatcherseal-tin', 'reserver']
 
   # warm pool matches the 50 reserver concurrency, so a full burst fires warm
   appSettings:
@@ -230,7 +230,7 @@ reserver:
   serviceTree:
     landscape: *landscape
   image:
-    repository: ghcr.io/atomicloud/nitroso.tin/nitroso-tin
+    repository: ghcr.io/atomicloud/snatcherseal.tin/snatcherseal-tin
   imagePullSecrets: []
   securityContext: *securityContext
   podSecurityContext: *podSecurityContext
@@ -248,13 +248,13 @@ reserver:
 buyer:
   enabled: true
   fullnameOverride: 'tin-buyer'
-  command: ['/app/nitroso-tin', 'buyer']
+  command: ['/app/snatcherseal-tin', 'buyer']
 
   envFromSecret: *target
   serviceTree:
     landscape: *landscape
   image:
-    repository: ghcr.io/atomicloud/nitroso.tin/nitroso-tin
+    repository: ghcr.io/atomicloud/snatcherseal.tin/snatcherseal-tin
   imagePullSecrets: []
   securityContext: *securityContext
   podSecurityContext: *podSecurityContext

@@ -5,9 +5,9 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/AtomiCloud/nitroso-tin/lib/otelredis"
-	"github.com/AtomiCloud/nitroso-tin/lib/walletlow"
-	"github.com/AtomiCloud/nitroso-tin/lib/zinc"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/otelredis"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/walletlow"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/zinc"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"

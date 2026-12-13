@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/AtomiCloud/nitroso-tin/lib/ktmb"
-	"github.com/AtomiCloud/nitroso-tin/lib/zinc"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/ktmb"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/zinc"
 	openapi_types "github.com/deepmap/oapi-codegen/pkg/types"
 	"github.com/rs/zerolog"
 )

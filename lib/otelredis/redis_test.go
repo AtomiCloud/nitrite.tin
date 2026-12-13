@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/AtomiCloud/nitroso-tin/system/config"
+	"github.com/AtomiCloud/snatcherseal-tin/system/config"
 	"github.com/redis/go-redis/v9"
 	"go.opentelemetry.io/otel"
 )

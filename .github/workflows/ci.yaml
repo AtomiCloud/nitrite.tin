@@ -44,7 +44,7 @@ jobs:
     strategy:
       matrix:
         configs:
-          - image-name: nitroso-tin
+          - image-name: snatcherseal-tin
             dockerfile: infra/Dockerfile
             context: .
             platform: linux/arm64,linux/amd64

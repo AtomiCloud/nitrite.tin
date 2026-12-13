@@ -20,7 +20,7 @@ import (
 
 // Key is the main-redis key that carries the flag (value: unix seconds of the
 // latest refusal). Shared by the buyer (writer) and the recoverer (reader).
-const Key = "nitroso.tin:ktmb-wallet-low"
+const Key = "snatcherseal.tin:ktmb-wallet-low"
 
 // Mark raises (or refreshes) the flag for ttl.
 func Mark(ctx context.Context, r redis.Cmdable, ttl time.Duration, now time.Time) error {

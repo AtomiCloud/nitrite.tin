@@ -3,8 +3,8 @@ package cmds
 import (
 	"fmt"
 
-	"github.com/AtomiCloud/nitroso-tin/lib/withdrawer"
-	"github.com/AtomiCloud/nitroso-tin/lib/zinc"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/withdrawer"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/zinc"
 	"github.com/urfave/cli/v2"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 )

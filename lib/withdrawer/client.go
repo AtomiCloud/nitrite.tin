@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/AtomiCloud/nitroso-tin/lib/zinc"
-	"github.com/AtomiCloud/nitroso-tin/system/config"
-	"github.com/AtomiCloud/nitroso-tin/system/telemetry"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/zinc"
+	"github.com/AtomiCloud/snatcherseal-tin/system/config"
+	"github.com/AtomiCloud/snatcherseal-tin/system/telemetry"
 	openapi_types "github.com/deepmap/oapi-codegen/pkg/types"
 	"github.com/robfig/cron"
 	"github.com/rs/zerolog"

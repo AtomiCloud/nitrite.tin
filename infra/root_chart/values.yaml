@@ -1,11 +1,11 @@
 serviceTree: &serviceTree
   landscape: 'lapras'
-  platform: 'nitroso'
+  platform: 'snatcherseal'
   service: &service 'tin'
   layer: '2'
 
 tags: &tags
-  atomi.cloud/platform: 'nitroso'
+  atomi.cloud/platform: 'snatcherseal'
   atomi.cloud/service: 'tin'
   atomi.cloud/layer: '2'
 
@@ -22,8 +22,8 @@ bromine:
     name: *service
     # -- Infisical Token Reference
     ref:
-      clientId: NITROSO_TIN_CLIENT_ID
-      clientSecret: NITROSO_TIN_CLIENT_SECRET
+      clientId: SNATCHERSEAL_TIN_CLIENT_ID
+      clientSecret: SNATCHERSEAL_TIN_CLIENT_SECRET
 
   target: &target tin
 
@@ -54,7 +54,7 @@ terminator:
   configMountPath: /app/config
 
   image:
-    repository: nitroso-tin-terminator
+    repository: snatcherseal-tin-terminator
     pullPolicy: IfNotPresent
     # Overrides the image tag whose default is the chart appVersion.
     tag: ''
@@ -107,7 +107,7 @@ recoverer:
   configMountPath: /app/config
 
   image:
-    repository: nitroso-tin-recoverer
+    repository: snatcherseal-tin-recoverer
     pullPolicy: IfNotPresent
     # Overrides the image tag whose default is the chart appVersion.
     tag: ''
@@ -162,7 +162,7 @@ withdrawer:
   configMountPath: /app/config
 
   image:
-    repository: nitroso-tin-withdrawer
+    repository: snatcherseal-tin-withdrawer
     pullPolicy: IfNotPresent
     # Overrides the image tag whose default is the chart appVersion.
     tag: ''
@@ -215,7 +215,7 @@ cdc:
   configMountPath: /app/config
 
   image:
-    repository: nitroso-tin-cdc
+    repository: snatcherseal-tin-cdc
     pullPolicy: IfNotPresent
     # Overrides the image tag whose default is the chart appVersion.
     tag: ''
@@ -270,7 +270,7 @@ poller:
   configMountPath: /app/config
 
   image:
-    repository: nitroso-tin-poller
+    repository: snatcherseal-tin-poller
     pullPolicy: IfNotPresent
     # Overrides the image tag whose default is the chart appVersion.
     tag: ''
@@ -301,7 +301,7 @@ poller:
 spawner:
   enabled: false
   stateful: false
-  command: ['/app/nitroso-tin', 'spawner']
+  command: ['/app/snatcherseal-tin', 'spawner']
   annotations:
     argocd.argoproj.io/sync-wave: '4'
 
@@ -329,7 +329,7 @@ spawner:
   configMountPath: /app/config
 
   image:
-    repository: ghcr.io/atomicloud/nitroso.tin/nitroso-tin
+    repository: ghcr.io/atomicloud/snatcherseal.tin/snatcherseal-tin
     pullPolicy: IfNotPresent
     tag: ''
 
@@ -375,7 +375,7 @@ enricher:
   configMountPath: /app/config
 
   image:
-    repository: nitroso-tin-enricher
+    repository: snatcherseal-tin-enricher
     pullPolicy: IfNotPresent
     # Overrides the image tag whose default is the chart appVersion.
     tag: ''
@@ -428,7 +428,7 @@ loginer:
   configMountPath: /app/config
 
   image:
-    repository: nitroso-tin-loginer
+    repository: snatcherseal-tin-loginer
     pullPolicy: IfNotPresent
     # Overrides the image tag whose default is the chart appVersion.
     tag: ''
@@ -486,7 +486,7 @@ reserver:
   configMountPath: /app/config
 
   image:
-    repository: nitroso-tin-reserver
+    repository: snatcherseal-tin-reserver
     pullPolicy: IfNotPresent
     # Overrides the image tag whose default is the chart appVersion.
     tag: ''
@@ -538,7 +538,7 @@ buyer:
   configMountPath: /app/config
 
   image:
-    repository: nitroso-tin-buyer
+    repository: snatcherseal-tin-buyer
     pullPolicy: IfNotPresent
     # Overrides the image tag whose default is the chart appVersion.
     tag: ''
@@ -603,7 +603,7 @@ ktmbcostbackfill:
   configMountPath: /app/config
 
   image:
-    repository: nitroso-tin-ktmb-cost-backfill
+    repository: snatcherseal-tin-ktmb-cost-backfill
     pullPolicy: IfNotPresent
     # Overrides the image tag whose default is the chart appVersion.
     tag: ''
@@ -629,7 +629,7 @@ zinc:
   api:
     configMountPath: /app/Config
     image:
-      repository: ghcr.io/atomicloud/nitroso.zinc/api
+      repository: ghcr.io/atomicloud/snatcherseal.zinc/api
 
   migration:
     enabled: false
@@ -638,7 +638,7 @@ helium:
   enable: false
   fullnameOverride: 'helium-poller'
   bromine:
-    target: 'nitroso-helium'
+    target: 'snatcherseal-helium'
     enable: true
     rootSecret:
       name: helium-doppler-secret

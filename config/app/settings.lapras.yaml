@@ -40,10 +40,10 @@ cdc:
 poller:
   backoffLimit: 3
   pollee:
-    namespace: 'nitroso'
-    image: 'ghcr.io/atomicloud/nitroso.helium/nitroso-helium'
+    namespace: 'snatcherseal'
+    image: 'ghcr.io/atomicloud/snatcherseal.helium/snatcherseal-helium'
     version: '1.6.0'
-    secretRef: 'nitroso-helium'
+    secretRef: 'snatcherseal-helium'
     configRef: 'helium-poller-config'
 
 otel:

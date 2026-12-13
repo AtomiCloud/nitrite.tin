@@ -9,12 +9,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/AtomiCloud/nitroso-tin/lib/encryptor"
-	"github.com/AtomiCloud/nitroso-tin/lib/enricher"
-	"github.com/AtomiCloud/nitroso-tin/lib/ktmb"
-	"github.com/AtomiCloud/nitroso-tin/lib/otelredis"
-	"github.com/AtomiCloud/nitroso-tin/lib/reserver"
-	"github.com/AtomiCloud/nitroso-tin/system/config"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/encryptor"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/enricher"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/ktmb"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/otelredis"
+	"github.com/AtomiCloud/snatcherseal-tin/lib/reserver"
+	"github.com/AtomiCloud/snatcherseal-tin/system/config"
 	"github.com/rs/zerolog"
 	"go.opentelemetry.io/otel"
 )

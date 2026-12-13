@@ -37,7 +37,7 @@ zinc:
       enabled: true
       className: traefik
       hosts:
-        - host: api.zinc.nitroso.tauros.lvh.me
+        - host: api.zinc.snatcherseal.tauros.lvh.me
           paths:
             - path: /
               pathType: ImplementationSpecific

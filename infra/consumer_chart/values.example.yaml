@@ -1,6 +1,6 @@
 serviceTree:
   landscape: lapras
-  platform: nitroso
+  platform: snatcherseal
   service: golang
   module: api
 
@@ -12,7 +12,7 @@ appSettings: {}
 
 annotations: {}
 
-envFromSecret: nitroso-tin
+envFromSecret: snatcherseal-tin
 
 configMountPath: /app/config
 

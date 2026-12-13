@@ -19,6 +19,7 @@ echo "⬇️ Downloading proxy list..."
 echo "✅ Proxy list downloaded"
 
 echo "⬆️ Uploading proxy list for tin..."
+# TODO(snatcherseal): new Infisical project (this is still the Nitroso tin project id)
 tin_project="--projectId=df53bb81-dee0-4479-b515-3cab9af7386f"
 infisical secrets set --env=lapras "${tin_project}" "ATOMI_KTMB__PROXY=$(cat ./tin.proxy.txt)"
 infisical secrets set --env=pichu "${tin_project}" "ATOMI_KTMB__PROXY=$(cat ./tin.proxy.txt)"
@@ -27,6 +28,7 @@ infisical secrets set --env=raichu "${tin_project}" "ATOMI_KTMB__PROXY=$(cat ./t
 echo "✅ Proxy list uploaded"
 
 echo "⬆️ Uploading proxy list for helium..."
+# TODO(snatcherseal): new Infisical project (this is still the Nitroso helium project id)
 helium_project="--projectId=cc897910-0fe7-4784-ac3d-be9847fca2d9"
 infisical secrets set --env=lapras "${helium_project}" "ATOMI_APP__SEARCHER__PROXY=$(cat ./helium.proxy.txt)"
 infisical secrets set --env=pichu "${helium_project}" "ATOMI_APP__SEARCHER__PROXY=$(cat ./helium.proxy.txt)"
