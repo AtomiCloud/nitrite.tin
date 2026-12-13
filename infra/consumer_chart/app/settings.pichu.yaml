@@ -9,9 +9,13 @@ app:
   landscape: pichu
 
 auth:
-  descope:
-    descopeId: P2Ya3WPmBmUBwJzhWoVB5uNeK7gg
-    descopeAccessKey: ''
+  logto:
+    tokenEndpoint: 'http://localhost:3001/oidc/token'
+    clientId: ''
+    clientSecret: ''
+    resource: 'https://api.snatcherseal.local'
+    scopes: ''
+    timeoutSeconds: 10
 
 enricher:
   email: xxluna001@gmail.com

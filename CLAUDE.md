@@ -30,6 +30,8 @@ and reports completed bookings back to `zinc`.
 > behavior or designing a new sniper; the per-stage summaries below are the map, that doc is
 > the territory.
 
+> **🔐 Auth:** Logto M2M details in [`docs/AUTH.md`](docs/AUTH.md).
+
 > **🎯 Sniper strategy:** Competitive intel (Kamba/Cleon), the rate-limit reverse-engineering
 > plan, and the ranked macro roadmap (no-proxy path, dual mobile/web API, budgeted polling,
 > detection avoidance) live in **[`docs/SNIPER-STRATEGY.md`](docs/SNIPER-STRATEGY.md)**. The
@@ -141,8 +143,11 @@ Operational / utility subcommands:
 
 ### Key Libraries & Systems
 
-- **lib/auth** — Descope M2M credential provider. Exchanges an access key for a cached JWT;
-  exposes `RequestEditor()` for Bearer-auth header injection on outbound HTTP.
+- **lib/auth** — Logto OAuth2 `client_credentials` provider (Basic client auth, `resource`, optional `scope` (empty by default)
+  form fields, token cached until 30s before expiry, single-flight refresh, request timeout, errors never
+  contain secrets). Env overlay `SNATCHERSEAL_AUTH__{TOKEN_ENDPOINT,CLIENT_ID,CLIENT_SECRET,RESOURCE,SCOPES,TIMEOUT_SECONDS}`
+  (config keys `auth.logto.*`). Zinc reads the `roles` claim; the M2M app needs the `tin` role. `RequestEditor()` injects
+  a Bearer header on outbound HTTP.
 - **lib/ktmb** — Hand-written HTTP client for the KTMB API (login, search, trip, reserve,
   book, pay, ticket). Supports a proxy pool (random pick from a `;`-separated list).
 - **lib/zinc** — **Generated** `oapi-codegen` client for `zinc`'s OpenAPI spec

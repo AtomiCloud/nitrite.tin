@@ -63,7 +63,8 @@ func main() {
 
 	cfgApp := cfg.App
 
-	cred, authErr := auth.NewDescopeM2MCredentialProvider(cfg.Auth.Descope)
+	config.ApplyAuthEnv(&cfg.Auth.Logto, nil)
+	cred, authErr := auth.NewLogtoM2MCredentialProvider(cfg.Auth.Logto)
 	if authErr != nil {
 		panic(authErr)
 	}
@@ -191,8 +192,6 @@ func main() {
 
 					state.Logger.Info().
 						Str("endpoint", endpoint).
-						Str("AccessKey", state.Config.Auth.Descope.DescopeAccessKey).
-						Str("DescopeId", state.Config.Auth.Descope.DescopeId).
 						Msg("Starting manual buy")
 
 					path := context.Args()
