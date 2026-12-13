@@ -56,7 +56,7 @@ Recovering=6, Duplicate=7, RequireManualIntervention=8`. Stored as smallint; str
 | `Recovering(id)`         | status `== Buying`                                                                   | none (status only)                                           |
 | `Duplicate(id)`          | status ∈ {`Recovering`, `RequireManualIntervention`} **and** `BookingNumber == null` | full refund BookingReserve → Usable + `BookingDuplicate` txn |
 | `ManualIntervention(id)` | status non-terminal                                                                  | none                                                         |
-| `Complete(id)`           | status ∈ {`Pending`, `Buying`, `Recovering`} **and** `BookingNumber == null`         | collect BookingReserve → BunnyBooker + `BookingComplete` txn |
+| `Complete(id)`           | status ∈ {`Pending`, `Buying`, `Recovering`} **and** `BookingNumber == null`         | collect BookingReserve → SnatcherSeal + `BookingComplete` txn |
 | `RevertBuying`           | —                                                                                    | **removed**                                                  |
 
 ## 3. Money invariants (MUST hold)
