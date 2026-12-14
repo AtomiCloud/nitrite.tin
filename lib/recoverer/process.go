@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/AtomiCloud/nitrite.tin/lib"
+	"github.com/AtomiCloud/nitrite.tin/lib/attempt"
 	"github.com/AtomiCloud/nitrite.tin/lib/buyer"
 	"github.com/AtomiCloud/nitrite.tin/lib/zinc"
 	"github.com/google/uuid"
@@ -81,6 +82,9 @@ func (c *Client) ProcessItem(ctx context.Context, dto lib.RecoverDto) error {
 		return c.markManualIntervention(ctx, dto.BookingId)
 	}
 
+	// the card attempt zinc bound at Buying survives a lost queue item in Redis
+	dto = c.withAttempt(ctx, dto)
+
 	// deterministic path: the purchase is known to have succeeded
 	if dto.BookingNo != "" && dto.TicketNo != "" {
 		l.Info().Str("bookingNo", dto.BookingNo).Str("ticketNo", dto.TicketNo).Msg("Recover item carries ticket identifiers, force completing")
@@ -121,6 +125,12 @@ func (c *Client) ProcessItem(ctx context.Context, dto lib.RecoverDto) error {
 	// "duplicate passport" rejection is often transient (e.g. the conflicting
 	// KTMB booking lapses); zinc holds the retry counter, and only once its cap
 	// is exhausted (409) do we refund as a true duplicate.
+	if c.uncertainHold(dto) {
+		// the Pay/Complete that timed out may still be in flight at KTMB: a miss
+		// in the ticket list proves nothing yet, and recycling would void the card
+		l.Warn().Str("uncertainAt", dto.UncertainAt).Msg("Payment outcome was uncertain and the grace has not passed, not recycling yet")
+		return fmt.Errorf("payment outcome uncertain since %s: waiting before any recycle", dto.UncertainAt)
+	}
 	l.Warn().Msg("Ticket not on our KTMB account, requesting recycle before duplicate")
 	return c.recycleOrDuplicate(ctx, l, dto.BookingId, true)
 }
@@ -179,6 +189,14 @@ func (c *Client) resolveFound(ctx context.Context, l zerolog.Logger, dto lib.Rec
 			return err
 		}
 		if state == ticketLive {
+			if !c.attemptOwns(ctx, dto, m.BookingNo) {
+				// a card booking may only be completed for the attempt that bought
+				// THIS ticket; a live passenger/slot match can belong to an earlier
+				// attempt, and completing would capture the wrong authorisation
+				l.Error().Str("ktmbBookingNo", m.BookingNo).Str("attemptId", dto.AttemptId).
+					Msg("No evidence links this live ticket to the booking's current card attempt, parking for manual intervention")
+				return c.markManualIntervention(ctx, dto.BookingId)
+			}
 			l.Info().Str("ktmbBookingNo", m.BookingNo).Str("ktmbTicketNo", m.TicketNo).Msg("Found uncaptured ticket on our KTMB account, force completing")
 			return c.completeBooking(ctx, dto.BookingId, m.BookingNo, m.TicketNo, dto.AttemptId, pdf)
 		}
@@ -216,6 +234,9 @@ func (c *Client) resolveFound(ctx context.Context, l zerolog.Logger, dto lib.Rec
 	// duplicate-passport block came from those dead tickets — buy afresh. If
 	// zinc refuses (budget spent / departure too close), park for a human:
 	// the passenger holds no live ticket, so a Duplicate refund would be wrong.
+	if c.uncertainHold(dto) {
+		return fmt.Errorf("payment outcome uncertain since %s: waiting before any recycle", dto.UncertainAt)
+	}
 	l.Warn().Int("releasedTickets", len(released)).Int("cancelledUnrecorded", deadUnrecorded).
 		Msg("Only cancelled tickets on our account for this passenger+slot, recycling instead of capturing")
 	return c.recycleOrDuplicate(ctx, l, dto.BookingId, false)
@@ -678,4 +699,57 @@ func (c *Client) postStatus(ctx context.Context, bookingId, name string,
 	}
 	c.logger.Info().Ctx(ctx).Str("bookingId", bookingId).Str("transition", name).Msg("Booking transitioned in zinc")
 	return nil
+}
+
+// withAttempt fills dto.AttemptId from the durable attempt store when the
+// record does not carry it (a lost queue item reconstructed from zinc)
+func (c *Client) withAttempt(ctx context.Context, dto lib.RecoverDto) lib.RecoverDto {
+	if dto.AttemptId != "" || c.mainRedis == nil || c.mainRedis.Client == nil {
+		return dto
+	}
+	rec, ok, err := attempt.Get(ctx, c.mainRedis.Client, dto.BookingId, "")
+	if err != nil {
+		c.logger.Error().Err(err).Str("bookingId", dto.BookingId).Msg("Failed to read the stored payment attempt")
+		return dto
+	}
+	if ok {
+		dto.AttemptId = rec.AttemptId
+	}
+	return dto
+}
+
+// attemptOwns reports whether it is safe to complete this booking with the
+// live KTMB ticket ktmbBookingNo. Wallet bookings (no attempt) are unchanged.
+// A card booking needs evidence: the KTMB booking number recorded for its
+// current attempt must be this ticket's.
+func (c *Client) attemptOwns(ctx context.Context, dto lib.RecoverDto, ktmbBookingNo string) bool {
+	if dto.AttemptId == "" {
+		return true
+	}
+	if c.mainRedis == nil || c.mainRedis.Client == nil {
+		return false
+	}
+	rec, ok, err := attempt.Get(ctx, c.mainRedis.Client, dto.BookingId, dto.AttemptId)
+	return err == nil && ok && rec.KtmbBookingNo != "" && rec.KtmbBookingNo == ktmbBookingNo
+}
+
+// defaultUncertainGrace applies when RecovererConfig.UncertainGraceMinutes is unset
+const defaultUncertainGrace = 60 * time.Minute
+
+// uncertainHold is true while a Pay/Complete whose outcome was unknown is still
+// inside its grace window: such a booking is excluded from recycling until
+// reconciled (a ticket found, or the grace passes with the ticket absent)
+func (c *Client) uncertainHold(dto lib.RecoverDto) bool {
+	if !dto.Uncertain {
+		return false
+	}
+	at, err := time.Parse(time.RFC3339, dto.UncertainAt)
+	if err != nil {
+		return true // cannot prove the grace passed
+	}
+	grace := time.Duration(c.config.UncertainGraceMinutes) * time.Minute
+	if grace <= 0 {
+		grace = defaultUncertainGrace
+	}
+	return time.Since(at) < grace
 }

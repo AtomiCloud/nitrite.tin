@@ -20,4 +20,9 @@ type RecoverDto struct {
 	// AttemptId is the card payment attempt zinc bound at buying (empty for
 	// wallet bookings); the recoverer sends it back on complete
 	AttemptId string `json:"attemptId,omitempty"`
+	// Uncertain marks a Pay/Complete whose outcome is unknown (the ticket may
+	// exist); the recoverer must not recycle or refund it until reconciled.
+	// UncertainAt (RFC3339) is when it was parked.
+	Uncertain   bool   `json:"uncertain,omitempty"`
+	UncertainAt string `json:"uncertainAt,omitempty"`
 }

@@ -4,12 +4,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"time"
 
 	"github.com/AtomiCloud/nitrite.tin/lib/encryptor"
-	"go.opentelemetry.io/otel"
+	"github.com/redis/go-redis/v9"
 )
 
 const (
@@ -20,14 +19,25 @@ const (
 	holdClaimed  = "claimed"
 	holdDone     = "done"
 
-	// cleanupReleaseTimeout + cleanupPersistTimeout fit inside the 5 s SIGTERM
-	// drain budget
+	// claim lookups retry briefly before giving up; giving up NEVER cancels the seat
+	claimAttempts = 3
+	claimRetryGap = 150 * time.Millisecond
+
+	// cleanupWriteTimeout bounds the write-ahead record (the first thing a
+	// cleanup does, so it lands before a SIGTERM drain closes Redis);
+	// cleanupReleaseTimeout bounds the KTMB cancel; the two fit the 5 s drain.
+	cleanupWriteTimeout   = 1 * time.Second
 	cleanupReleaseTimeout = 3 * time.Second
-	cleanupPersistTimeout = 2 * time.Second
+	// parkTimeout bounds the recovery parking steps that must outlive SIGTERM
+	parkTimeout = 30 * time.Second
 
 	defaultPendingReleaseQueue = "buyer-pending-release"
 	maxPendingReleaseAttempts  = 20
 	pendingDrainInterval       = 30 * time.Second
+	// pendingLease hides a record from the drain while its owner works on it
+	// (visibility timeout); a crashed owner's record is retried after it
+	pendingLease = 60 * time.Second
+	pendingBatch = 20
 )
 
 // holdID is a stable id for a KTMB hold. BookingData identifies the reservation
@@ -37,14 +47,34 @@ func holdID(bookingData string) string {
 	return hex.EncodeToString(sum[:16])
 }
 
+// detached returns a context that survives cancellation (SIGTERM drain) but is
+// bounded by d
+func detached(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), d)
+}
+
 // claimHold atomically claims the hold for this worker (SET NX). It returns
 // false when another delivery already claimed it (or finished with it), so a
 // duplicated queue message can never reach KTMB Buy twice, across workers too.
+// An error means ownership could not be determined: the caller must NOT touch
+// the seat, because another worker may own (and be paying with) it.
 func (c *Client) claimHold(ctx context.Context, id string) (bool, error) {
 	if c.mainRedis == nil || c.mainRedis.Client == nil {
 		return true, nil
 	}
-	return c.mainRedis.Client.SetNX(ctx, holdKeyPrefix+id, holdClaimed, holdClaimTTL).Result()
+	var err error
+	for i := 0; i < claimAttempts; i++ {
+		var ok bool
+		ok, err = c.mainRedis.Client.SetNX(ctx, holdKeyPrefix+id, holdClaimed, holdClaimTTL).Result()
+		if err == nil {
+			return ok, nil
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		time.Sleep(claimRetryGap)
+	}
+	return false, err
 }
 
 // finishHold moves the claim to its terminal state; it is never removed, so a
@@ -53,15 +83,16 @@ func (c *Client) finishHold(ctx context.Context, id string) {
 	if c.mainRedis == nil || c.mainRedis.Client == nil {
 		return
 	}
-	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupPersistTimeout)
+	fctx, cancel := detached(ctx, cleanupWriteTimeout*2)
 	defer cancel()
 	if err := c.mainRedis.Client.Set(fctx, holdKeyPrefix+id, holdDone, holdClaimTTL).Err(); err != nil {
 		c.logger.Error().Err(err).Str("holdId", id).Msg("Failed to mark hold done")
 	}
 }
 
-// PendingRelease is the durable record of a seat whose KTMB cancel could not be
-// confirmed before shutdown; the drain loop keeps retrying it
+// PendingRelease is the durable record of a seat whose KTMB cancel has not been
+// confirmed. It lives in a Redis sorted set (score = next attempt time) and is
+// removed only once KTMB confirms the cancel.
 type PendingRelease struct {
 	UserData       string `json:"userData"`
 	BookingData    string `json:"bookingData"`
@@ -70,7 +101,7 @@ type PendingRelease struct {
 	Attempts       int    `json:"attempts"`
 }
 
-// WithPendingReleases wires the encryptor for the durable pending-release queue
+// WithPendingReleases wires the encryptor for the durable pending-release records
 func (c *Client) WithPendingReleases(enc encryptor.Encryptor[PendingRelease]) *Client {
 	c.pendEncr = enc
 	return c
@@ -81,6 +112,10 @@ func (c *Client) pendingQueue() string {
 		return c.buyerCfg.PendingReleaseQueue
 	}
 	return defaultPendingReleaseQueue
+}
+
+func (c *Client) pendingEnabled() bool {
+	return c.mainRedis != nil && c.mainRedis.Client != nil && c.pendEncr != nil
 }
 
 // tryRelease cancels the KTMB hold with the latest tokens, falling back to the
@@ -99,33 +134,74 @@ func (c *Client) tryRelease(ctx context.Context, latest, original ktmbTokens) er
 	return err
 }
 
+// addPending writes the record ahead of the cancel (write-ahead), hidden from
+// the drain for the lease. It returns the stored member for removal.
+func (c *Client) addPending(ctx context.Context, p PendingRelease, delay time.Duration) (string, error) {
+	if !c.pendingEnabled() {
+		return "", fmt.Errorf("no durable pending-release store configured")
+	}
+	enc, err := c.pendEncr.EncryptAny(p)
+	if err != nil {
+		return "", err
+	}
+	score := float64(c.now().Add(delay).Unix())
+	if err = c.mainRedis.Client.ZAdd(ctx, c.pendingQueue(), redis.Z{Score: score, Member: enc}).Err(); err != nil {
+		return "", err
+	}
+	return enc, nil
+}
+
+func (c *Client) removePending(ctx context.Context, member string) error {
+	if member == "" {
+		return nil
+	}
+	return c.mainRedis.Client.ZRem(ctx, c.pendingQueue(), member).Err()
+}
+
 // cleanupSeat is the ONE pre-purchase seat cleanup used on every error,
-// timeout and cancel path. It runs on a context detached from cancellation
-// (SIGTERM must not skip it) under short timeouts that fit the drain budget.
-// A cancel is only counted when KTMB confirms it; otherwise a durable
-// pending-release record is queued and retried by the drain loop.
-// It reports whether the seat is confirmed released.
+// timeout and cancel path. Order matters under SIGTERM:
+//  1. write-ahead: persist the pending-release record FIRST (one fast Redis
+//     write, before the drain can close Redis),
+//  2. cancel at KTMB on a context detached from cancellation,
+//  3. remove the record only when KTMB confirms (Cancel status=true).
+//
+// A record whose cancel is unconfirmed stays queued and the drain loop retries
+// it. It reports whether the seat is confirmed released.
 func (c *Client) cleanupSeat(ctx context.Context, why string, latest, original ktmbTokens) bool {
-	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupReleaseTimeout)
+	first := tokensOr(latest, original)
+	wctx, wcancel := detached(ctx, cleanupWriteTimeout)
+	member, werr := c.addPending(wctx, PendingRelease{
+		UserData: first.UserData, BookingData: first.BookingData,
+		AltUserData: original.UserData, AltBookingData: original.BookingData,
+	}, pendingLease)
+	wcancel()
+	if werr != nil {
+		c.logger.Error().Err(werr).Str("why", why).Msg("Could not write the pending-release record ahead of the cancel")
+	}
+
+	rctx, cancel := detached(ctx, cleanupReleaseTimeout)
 	err := c.tryRelease(rctx, latest, original)
 	cancel()
 	if err == nil {
+		if member != "" {
+			dctx, dcancel := detached(ctx, cleanupWriteTimeout)
+			if e := c.removePending(dctx, member); e != nil {
+				// harmless: the drain re-cancels an already released hold
+				c.logger.Warn().Err(e).Msg("Failed to clear the pending-release record after a confirmed cancel")
+			}
+			dcancel()
+		}
 		c.logger.Info().Str("why", why).Msg("Held seat released (KTMB confirmed)")
 		c.recordCleanup(ctx, "released")
 		return true
 	}
-	c.logger.Error().Err(err).Str("why", why).Msg("Could not confirm the seat release, queueing a durable pending release")
-	pctx, pcancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupPersistTimeout)
-	defer pcancel()
-	if perr := c.persistPendingRelease(pctx, PendingRelease{
-		UserData: tokensOr(latest, original).UserData, BookingData: tokensOr(latest, original).BookingData,
-		AltUserData: original.UserData, AltBookingData: original.BookingData,
-	}); perr != nil {
-		c.logger.Error().Err(perr).Str("why", why).Msg("Failed to persist the pending release; the seat expires on its own at KTMB")
-		c.recordCleanup(ctx, "lost")
+	if member != "" {
+		c.logger.Error().Err(err).Str("why", why).Msg("Could not confirm the seat release, the durable pending release stays queued")
+		c.recordCleanup(ctx, "pending")
 		return false
 	}
-	c.recordCleanup(ctx, "pending")
+	c.logger.Error().Err(err).Str("why", why).Msg("Could not confirm the seat release and no durable record exists; the seat expires on its own at KTMB")
+	c.recordCleanup(ctx, "lost")
 	return false
 }
 
@@ -133,57 +209,62 @@ func (c *Client) recordCleanup(ctx context.Context, result string) {
 	c.recordCounter(ctx, "buyer_seat_cleanup_total", result)
 }
 
-func (c *Client) persistPendingRelease(ctx context.Context, p PendingRelease) error {
-	if c.mainRedis == nil || c.mainRedis.Client == nil || c.pendEncr == nil {
-		return fmt.Errorf("no durable pending-release store configured")
-	}
-	enc, err := c.pendEncr.EncryptAny(p)
-	if err != nil {
-		return err
-	}
-	_, err = c.mainRedis.QueuePush(ctx, otel.Tracer(c.psm), c.pendingQueue(), enc)
-	return err
-}
+// claimScript takes a due record by moving its score out by the lease, only if
+// nobody else did first (atomic, so concurrent workers never both retry it)
+var claimScript = redis.NewScript(`
+local s = redis.call('ZSCORE', KEYS[1], ARGV[1])
+if s and tonumber(s) <= tonumber(ARGV[2]) then
+  redis.call('ZADD', KEYS[1], ARGV[3], ARGV[1])
+  return 1
+end
+return 0`)
 
-// drainPendingReleases retries every queued pending release once; records that
-// still cannot be confirmed are re-queued (bounded attempts)
+// drainPendingReleases retries every due pending release. A record is removed
+// only after KTMB confirms; a crash mid-retry leaves it to be retried after
+// the lease. Records past maxPendingReleaseAttempts are dropped with an error.
 func (c *Client) drainPendingReleases(ctx context.Context) {
-	if c.mainRedis == nil || c.mainRedis.Client == nil || c.pendEncr == nil {
+	if !c.pendingEnabled() {
 		return
 	}
-	n, err := c.mainRedis.Client.LLen(ctx, c.pendingQueue()).Result()
-	if err != nil || n == 0 {
+	rdb := c.mainRedis.Client
+	now := c.now()
+	due, err := rdb.ZRangeByScore(ctx, c.pendingQueue(), &redis.ZRangeBy{Min: "-inf", Max: fmt.Sprint(now.Unix()), Count: pendingBatch}).Result()
+	if err != nil {
+		c.logger.Error().Err(err).Msg("Pending release drain failed")
 		return
 	}
-	tracer := otel.Tracer(c.psm)
-	for i := int64(0); i < n; i++ {
-		_, perr := c.mainRedis.QueuePopNoWait(ctx, tracer, c.pendingQueue(), func(ctx context.Context, message json.RawMessage) error {
-			var enc string
-			if e := json.Unmarshal(message, &enc); e != nil {
-				return e
-			}
-			p, e := c.pendEncr.DecryptAny(enc)
-			if e != nil {
-				return e
-			}
-			rctx, cancel := context.WithTimeout(ctx, cleanupReleaseTimeout)
-			defer cancel()
-			if e = c.tryRelease(rctx, ktmbTokens{p.UserData, p.BookingData}, ktmbTokens{p.AltUserData, p.AltBookingData}); e == nil {
-				c.logger.Info().Int("attempts", p.Attempts+1).Msg("Pending seat release confirmed")
-				c.recordCleanup(ctx, "drained")
-				return nil
-			}
-			p.Attempts++
-			if p.Attempts >= maxPendingReleaseAttempts {
-				c.logger.Error().Err(e).Int("attempts", p.Attempts).Msg("Giving up on a pending seat release (it expires on its own at KTMB)")
-				c.recordCleanup(ctx, "abandoned")
-				return nil
-			}
-			return c.persistPendingRelease(ctx, p)
-		})
-		if perr != nil {
-			c.logger.Error().Err(perr).Msg("Pending release drain failed")
-			return
+	for _, member := range due {
+		got, e := claimScript.Run(ctx, rdb, []string{c.pendingQueue()}, member, now.Unix(), now.Add(pendingLease).Unix()).Int()
+		if e != nil || got != 1 {
+			continue
 		}
+		p, e := c.pendEncr.DecryptAny(member)
+		if e != nil {
+			c.logger.Error().Err(e).Msg("Dropping an unreadable pending release")
+			_ = rdb.ZRem(ctx, c.pendingQueue(), member).Err()
+			continue
+		}
+		rctx, cancel := context.WithTimeout(ctx, cleanupReleaseTimeout)
+		e = c.tryRelease(rctx, ktmbTokens{p.UserData, p.BookingData}, ktmbTokens{p.AltUserData, p.AltBookingData})
+		cancel()
+		if e == nil {
+			_ = rdb.ZRem(ctx, c.pendingQueue(), member).Err()
+			c.logger.Info().Int("attempts", p.Attempts+1).Msg("Pending seat release confirmed")
+			c.recordCleanup(ctx, "drained")
+			continue
+		}
+		p.Attempts++
+		if p.Attempts >= maxPendingReleaseAttempts {
+			c.logger.Error().Err(e).Int("attempts", p.Attempts).Msg("Giving up on a pending seat release (it expires on its own at KTMB)")
+			c.recordCleanup(ctx, "abandoned")
+			_ = rdb.ZRem(ctx, c.pendingQueue(), member).Err()
+			continue
+		}
+		// re-queue with the bumped attempt BEFORE removing the old record
+		backoff := time.Duration(1<<min(p.Attempts, 6)) * 15 * time.Second
+		if _, e2 := c.addPending(ctx, p, backoff); e2 != nil {
+			continue // the old record stays and is retried after its lease
+		}
+		_ = rdb.ZRem(ctx, c.pendingQueue(), member).Err()
 	}
 }

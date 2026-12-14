@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/AtomiCloud/nitrite.tin/lib"
+	"github.com/AtomiCloud/nitrite.tin/lib/attempt"
 	"github.com/AtomiCloud/nitrite.tin/lib/ktmb"
 	"github.com/AtomiCloud/nitrite.tin/lib/otelredis"
 	"github.com/AtomiCloud/nitrite.tin/lib/reserver"
@@ -274,6 +275,11 @@ func (w *world) offer(c *Client, ctx context.Context, reservedAt string) (zinc.B
 
 func (w *world) cancels() int { return w.count("ktmb:Cancel") }
 
+func (w *world) pending() int64 {
+	n, _ := w.rc.ZCard(context.Background(), "buyer-pending-release").Result()
+	return n
+}
+
 func TestOfferWalletBookingBuysFirstTry(t *testing.T) {
 	w := newWorld(t)
 	w.queue = []string{id("01")}
@@ -443,18 +449,25 @@ func TestKtmbCancelStatusFalseBecomesDurablePendingRelease(t *testing.T) {
 	if c.cleanupSeat(context.Background(), "test", ktmbTokens{"ud", "bd"}, ktmbTokens{"ud", "bd"}) {
 		t.Fatal("an unconfirmed cancel must not count as released")
 	}
-	if n, _ := w.rc.LLen(context.Background(), "buyer-pending-release").Result(); n != 1 {
+	if n := w.pending(); n != 1 {
 		t.Fatalf("want 1 durable pending release, got %d", n)
 	}
-	// still refused: stays queued with an attempt counted
+	// still inside its lease: the drain leaves it to its owner
 	c.drainPendingReleases(context.Background())
-	if n, _ := w.rc.LLen(context.Background(), "buyer-pending-release").Result(); n != 1 {
+	if w.cancels() != 1 {
+		t.Fatalf("a leased record must not be retried yet: %s", w.log())
+	}
+	// lease over, KTMB still refuses: stays queued with an attempt counted
+	w.advance(61 * time.Second)
+	c.drainPendingReleases(context.Background())
+	if n := w.pending(); n != 1 {
 		t.Fatalf("an unconfirmed retry must stay queued, got %d", n)
 	}
 	// KTMB recovers: the retry is confirmed and the record is gone
 	w.cancelStatus = true
+	w.advance(2 * time.Hour)
 	c.drainPendingReleases(context.Background())
-	if n, _ := w.rc.LLen(context.Background(), "buyer-pending-release").Result(); n != 0 {
+	if n := w.pending(); n != 0 {
 		t.Fatalf("a confirmed retry must clear the record, got %d", n)
 	}
 }
@@ -470,7 +483,7 @@ func TestCleanupPersistsPendingReleaseWhenKtmbCannotBeReached(t *testing.T) {
 	if c.cleanupSeat(ctx, "shutdown", ktmbTokens{"ud2", "bd2"}, ktmbTokens{"ud", "bd"}) {
 		t.Fatal("must not report released")
 	}
-	if n, _ := w.rc.LLen(context.Background(), "buyer-pending-release").Result(); n != 1 {
+	if n := w.pending(); n != 1 {
 		t.Fatalf("want a durable record, got %d", n)
 	}
 }
@@ -752,5 +765,131 @@ func TestParkedRecordKeepsAttemptId(t *testing.T) {
 	raw, err := w.rc.LRange(context.Background(), "recover", 0, -1).Result()
 	if err != nil || len(raw) != 1 || !strings.Contains(raw[0], attempt01) {
 		t.Fatalf("recover record must carry the attempt id: %v %v", raw, err)
+	}
+}
+
+// (a) the pending record is written BEFORE the cancel is attempted, so a drain
+// that closes Redis mid-cancel cannot lose it; it is removed only on confirmation
+func TestCleanupWritesPendingRecordBeforeCancelAndClearsOnConfirm(t *testing.T) {
+	w := newWorld(t)
+	c := w.client(config.BuyerConfig{})
+	var seenAtCancel int64 = -1
+	c.releaseFn = func(context.Context, string, string) error {
+		seenAtCancel = w.pending()
+		return nil
+	}
+	if !c.cleanupSeat(context.Background(), "test", ktmbTokens{"ud", "bd"}, ktmbTokens{"ud", "bd"}) {
+		t.Fatal("want confirmed release")
+	}
+	if seenAtCancel != 1 {
+		t.Errorf("record must exist when the cancel starts, saw %d", seenAtCancel)
+	}
+	if w.pending() != 0 {
+		t.Errorf("confirmed release must clear the record, got %d", w.pending())
+	}
+}
+
+// (a) hard drain: the cancel is cut short by its timeout and the record is still there
+func TestCleanupHardDrainKeepsTheRecord(t *testing.T) {
+	w := newWorld(t)
+	c := w.client(config.BuyerConfig{})
+	c.releaseFn = func(ctx context.Context, _, _ string) error { <-ctx.Done(); return ctx.Err() }
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if c.cleanupSeat(ctx, "drain", ktmbTokens{"ud", "bd"}, ktmbTokens{"ud", "bd"}) {
+		t.Fatal("must not report released")
+	}
+	if w.pending() != 1 {
+		t.Fatalf("record must survive, got %d", w.pending())
+	}
+}
+
+// (e) a record is never deleted before the cancel is confirmed: a drain that is
+// cancelled mid-retry leaves it in place
+func TestDrainKeepsRecordWhenCancelledMidRetry(t *testing.T) {
+	w := newWorld(t)
+	c := w.client(config.BuyerConfig{})
+	c.releaseFn = func(context.Context, string, string) error { return context.Canceled }
+	c.cleanupSeat(context.Background(), "seed", ktmbTokens{"ud", "bd"}, ktmbTokens{"ud", "bd"})
+	w.advance(2 * time.Minute)
+	ctx, cancel := context.WithCancel(context.Background())
+	c.releaseFn = func(context.Context, string, string) error { cancel(); return context.Canceled }
+	c.drainPendingReleases(ctx)
+	if w.pending() < 1 {
+		t.Fatalf("the record must remain until confirmed, got %d", w.pending())
+	}
+}
+
+func TestPendingDrainRetriesAfterCrashedOwnerLeaseExpires(t *testing.T) {
+	w := newWorld(t)
+	c := w.client(config.BuyerConfig{})
+	c.releaseFn = func(context.Context, string, string) error { return context.Canceled }
+	c.cleanupSeat(context.Background(), "seed", ktmbTokens{"ud", "bd"}, ktmbTokens{"ud", "bd"})
+	released := 0
+	c.releaseFn = func(context.Context, string, string) error { released++; return nil }
+	c.drainPendingReleases(context.Background()) // lease still held by the (crashed) owner
+	if released != 0 {
+		t.Fatal("must wait for the lease")
+	}
+	w.advance(61 * time.Second)
+	c.drainPendingReleases(context.Background())
+	if released != 1 || w.pending() != 0 {
+		t.Fatalf("released=%d pending=%d", released, w.pending())
+	}
+}
+
+// (d) a claim error leaves the seat alone: another worker may own it
+func TestClaimErrorNeverCancelsTheSeat(t *testing.T) {
+	w := newWorld(t)
+	w.queue = []string{id("01")}
+	c := w.client(config.BuyerConfig{})
+	w.mr.Close() // Redis unreachable: ownership cannot be determined
+	if err := c.handleHold(context.Background(), dto()); err == nil {
+		t.Fatal("want the claim error returned")
+	}
+	if w.cancels() != 0 || w.count("ktmb:") != 0 || w.count("buying:") != 0 {
+		t.Errorf("must neither cancel nor buy: %s", w.log())
+	}
+}
+
+// (b) a known-paid park survives a cancelled buy context
+func TestPaidTicketParkSurvivesCancelledContext(t *testing.T) {
+	w := newWorld(t)
+	w.queue = []string{id("01")}
+	c := w.client(config.BuyerConfig{ParkRetries: 1})
+	ctx, cancel := context.WithCancel(context.Background())
+	w.onEvent = func(e string) {
+		if strings.HasPrefix(e, "ktmb:UpdatePayment") {
+			cancel() // drain exhausted right after Pay
+		}
+	}
+	if err := w.buy(c, ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := w.rc.LLen(context.Background(), "recover").Result(); n != 1 || w.count("recovering:01") != 1 {
+		t.Fatalf("the record must be parked despite the cancelled ctx (queued=%d): %s", n, w.log())
+	}
+}
+
+// (c) the attempt is persisted durably at Buying with the stable hold id
+func TestAttemptPersistedAtBuyingAndParkFlaggedUncertain(t *testing.T) {
+	w := newWorld(t)
+	w.queue = []string{id("01")}
+	w.attempts[id("01")] = attempt01
+	w.payMode = "http500"
+	c := w.client(config.BuyerConfig{ParkRetries: 1})
+	if err := w.buy(c, context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rec, ok, err := attempt.Get(context.Background(), w.rc, id("01"), "")
+	if err != nil || !ok || rec.AttemptId != attempt01 || rec.HoldId != holdID("bd") {
+		t.Fatalf("attempt record = %+v ok=%v err=%v", rec, ok, err)
+	}
+	if rec.KtmbBookingNo != "" {
+		t.Errorf("no KTMB booking number is known after an uncertain Pay, got %q", rec.KtmbBookingNo)
+	}
+	raw, _ := w.rc.LRange(context.Background(), "recover", 0, -1).Result()
+	if len(raw) != 1 || !strings.Contains(raw[0], `\"uncertain\":true`) {
+		t.Errorf("recover record must be flagged uncertain: %v", raw)
 	}
 }

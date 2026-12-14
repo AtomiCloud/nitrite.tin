@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/AtomiCloud/nitrite.tin/lib"
+	"github.com/AtomiCloud/nitrite.tin/lib/attempt"
 	"github.com/AtomiCloud/nitrite.tin/lib/encryptor"
 	"github.com/AtomiCloud/nitrite.tin/lib/otelredis"
 	"github.com/AtomiCloud/nitrite.tin/lib/reserver"
@@ -203,9 +204,10 @@ func (c *Client) handleHold(ctx context.Context, reserveDto reserver.ReserveDto)
 	hid := holdID(reserveDto.BookingData)
 	claimed, cerr := c.claimHold(ctx, hid)
 	if cerr != nil {
-		// cannot tell whether another worker owns this hold: fail closed, never buy
-		c.logger.Error().Err(cerr).Str("holdId", hid).Msg("Failed to claim the hold, releasing the seat instead of buying")
-		c.cleanupSeat(ctx, "hold claim failed", ktmbTokens{reserveDto.UserData, reserveDto.BookingData}, ktmbTokens{reserveDto.UserData, reserveDto.BookingData})
+		// ownership is unknown: another worker may own (and be paying with) this
+		// seat, so neither buy NOR cancel it. It expires on its own at KTMB.
+		c.logger.Error().Err(cerr).Str("holdId", hid).Msg("Failed to claim the hold: not buying and NOT cancelling the seat until ownership is reconciled")
+		c.recordCounter(ctx, "buyer_hold_claim_error_total", "left")
 		return cerr
 	}
 	if !claimed {
@@ -237,6 +239,10 @@ func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingD
 		attemptID = data.PaymentAttemptId.String()
 	}
 
+	if attemptID != "" {
+		c.saveAttempt(ctx, data.Id.String(), attemptID, bookingData)
+	}
+
 	p := Passenger{
 		FullName:       *data.Passenger.FullName,
 		Gender:         *data.Passenger.Gender,
@@ -264,12 +270,17 @@ func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingD
 			// this passenger already holds a ticket for this slot — park the
 			// booking for the recoverer and free the KTMB reservation
 			c.logger.Warn().Ctx(ctx).Err(err).Str("date", date).Str("time", t).Str("dir", direction).Msg("Duplicate-passenger conflict, parking booking for recovery")
-			return c.park(ctx, data.Id, direction, date, t, p, "", "", userData, bookingData, true, attemptID)
+			pctx, pcancel := detached(ctx, parkTimeout)
+			defer pcancel()
+			return c.park(pctx, data.Id, direction, date, t, p, "", "", userData, bookingData, true, attemptID, false)
 		case errors.As(err, &purchasedErr):
 			// the KTMB purchase went through — never release; park with the ticket
 			// identifiers so the recoverer can force-complete deterministically
 			c.logger.Warn().Ctx(ctx).Err(err).Str("bookingNo", purchasedErr.BookingNo).Str("ticketNo", purchasedErr.TicketNo).Msg("Purchase captured but ticket retrieval failed, parking booking for recovery")
-			return c.park(ctx, data.Id, direction, date, t, p, purchasedErr.BookingNo, purchasedErr.TicketNo, userData, bookingData, false, attemptID)
+			pctx, pcancel := detached(ctx, parkTimeout)
+			defer pcancel()
+			c.markBooked(pctx, data.Id.String(), attemptID, purchasedErr.BookingNo)
+			return c.park(pctx, data.Id, direction, date, t, p, purchasedErr.BookingNo, purchasedErr.TicketNo, userData, bookingData, false, attemptID, false)
 		case errors.As(err, &prePayErr):
 			// nothing was paid: release the seat (freshest tokens) on a context that
 			// survives SIGTERM, then recycle the booking Buying -> Pending
@@ -285,20 +296,25 @@ func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingD
 			// Pay/Complete outcome unknown: the seat may be paid for. Never release;
 			// park for the recoverer, which reconciles against KTMB's ticket list
 			c.logger.Error().Ctx(ctx).Err(err).Str("stage", uncertainErr.Stage).Msg("Payment outcome uncertain, parking booking for reconciliation (seat NOT released)")
-			pctx := context.WithoutCancel(ctx)
-			return c.park(pctx, data.Id, direction, date, t, p, "", "", userData, bookingData, false, attemptID)
+			pctx, pcancel := detached(ctx, parkTimeout)
+			defer pcancel()
+			return c.park(pctx, data.Id, direction, date, t, p, "", "", userData, bookingData, false, attemptID, true)
 		default:
 			c.logger.Error().Ctx(ctx).Err(err).Str("date", date).Str("time", t).Str("dir", direction).Msg("failed to buy")
 			return err
 		}
 	}
 
+	// evidence linking this KTMB booking to the card attempt, kept before reporting to zinc
+	c.markBooked(ctx, data.Id.String(), attemptID, purchase.BookingNo)
 	err = c.completeWithZinc(ctx, data.Id, purchase.BookingNo, purchase.TicketNo, purchase.KtmbAmount, purchase.KtmbCurrency, purchase.PDF, attemptID)
 	if err != nil {
 		// the ticket is bought and paid for; losing this item would strand it —
 		// park with the ticket identifiers instead of failing the queue handler
 		c.logger.Error().Ctx(ctx).Err(err).Str("bookingNo", purchase.BookingNo).Str("ticketNo", purchase.TicketNo).Msg("Failed to report completed ticket to zinc, parking booking for recovery")
-		return c.park(ctx, data.Id, direction, date, t, p, purchase.BookingNo, purchase.TicketNo, userData, bookingData, false, attemptID)
+		pctx, pcancel := detached(ctx, parkTimeout)
+		defer pcancel()
+		return c.park(pctx, data.Id, direction, date, t, p, purchase.BookingNo, purchase.TicketNo, userData, bookingData, false, attemptID, false)
 	}
 
 	return nil
@@ -470,7 +486,7 @@ func (c *Client) markWalletLow(ctx context.Context) {
 // Recovering (the recoverer drives the transition itself if this fails), then
 // optionally releases the KTMB reservation (never when the purchase succeeded).
 func (c *Client) park(ctx context.Context, id openapi_types.UUID, direction, date, t string, p Passenger,
-	bookingNo, ticketNo, userData, bookingData string, release bool, attemptID string) error {
+	bookingNo, ticketNo, userData, bookingData string, release bool, attemptID string, uncertain bool) error {
 
 	dto := lib.RecoverDto{
 		BookingId:      id.String(),
@@ -485,6 +501,10 @@ func (c *Client) park(ctx context.Context, id openapi_types.UUID, direction, dat
 		TicketNo:       ticketNo,
 		Attempts:       0,
 		AttemptId:      attemptID,
+		Uncertain:      uncertain,
+	}
+	if uncertain {
+		dto.UncertainAt = c.now().UTC().Format(time.RFC3339)
 	}
 	enc, err := c.recoverEncr.EncryptAny(dto)
 	if err != nil {
@@ -511,11 +531,8 @@ func (c *Client) park(ctx context.Context, id openapi_types.UUID, direction, dat
 	}
 
 	if release {
-		_, e := c.buyer.Release(ctx, userData, bookingData)
-		if e != nil {
-			// best effort: the reservation expires on its own; recovery is queued
-			c.logger.Error().Ctx(ctx).Err(e).Msg("Failed to release KTMB reservation after parking")
-		}
+		// status-aware, with a durable pending release when KTMB cannot confirm
+		c.cleanupSeat(ctx, "parked", ktmbTokens{userData, bookingData}, ktmbTokens{userData, bookingData})
 	}
 	return nil
 }
@@ -564,4 +581,30 @@ func (c *Client) release(ctx context.Context, userData, bookingData string) erro
 		return fmt.Errorf("KTMB refused to cancel the reservation: %v", res.Messages)
 	}
 	return nil
+}
+
+// saveAttempt durably records the attempt zinc bound at Buying, with the stable
+// KTMB hold id, so recovery can find it after a lost queue item
+func (c *Client) saveAttempt(ctx context.Context, bookingId, attemptID, bookingData string) {
+	if c.mainRedis == nil || c.mainRedis.Client == nil {
+		return
+	}
+	sctx, cancel := detached(ctx, parkTimeout)
+	defer cancel()
+	if err := attempt.Save(sctx, c.mainRedis.Client, bookingId, attemptID, holdID(bookingData), c.now()); err != nil {
+		c.logger.Error().Err(err).Str("bookingId", bookingId).Msg("Failed to persist the payment attempt id")
+	}
+}
+
+// markBooked records the KTMB booking number confirmed for the attempt: the
+// evidence recovery needs to link a ticket on our KTMB account to the attempt
+func (c *Client) markBooked(ctx context.Context, bookingId, attemptID, ktmbBookingNo string) {
+	if attemptID == "" || ktmbBookingNo == "" || c.mainRedis == nil || c.mainRedis.Client == nil {
+		return
+	}
+	sctx, cancel := detached(ctx, parkTimeout)
+	defer cancel()
+	if err := attempt.MarkBooked(sctx, c.mainRedis.Client, bookingId, attemptID, ktmbBookingNo); err != nil {
+		c.logger.Error().Err(err).Str("bookingId", bookingId).Msg("Failed to record the KTMB booking number for the attempt")
+	}
 }
