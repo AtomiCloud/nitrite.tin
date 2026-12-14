@@ -307,7 +307,7 @@ func (c *Client) completeOnce(ctx context.Context, id openapi_types.UUID, bookin
 		c.logger.Error().Ctx(ctx).Err(err).Msg("Failed to create form")
 		return err
 	}
-	completed, err := c.zinc.PostApiVVersionBookingCompleteIdWithBody(ctx, "1.0", id, &zinc.PostApiVVersionBookingCompleteIdParams{
+	completed, err := c.zinc.PostApiVVersionBookingMachineCompleteIdWithBody(ctx, "1.0", id, &zinc.PostApiVVersionBookingCompleteIdParams{
 		BookingNo: &bookingNo,
 		TicketNo:  &ticketNo,
 	}, contentType, rr)
@@ -370,7 +370,7 @@ func (c *Client) revert(ctx context.Context, id openapi_types.UUID, latest, orig
 func (c *Client) forceRevertOnce(ctx context.Context, id openapi_types.UUID) error {
 	actx, cancel := context.WithTimeout(ctx, revertAttemptTimeout)
 	defer cancel()
-	resp, err := c.zinc.PostApiVVersionBookingRevertId(actx, "1.0", id, forceRevert)
+	resp, err := c.zinc.PostApiVVersionBookingMachineRevertId(actx, "1.0", id, forceRevert)
 	if err != nil {
 		return err
 	}

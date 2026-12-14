@@ -390,12 +390,12 @@ func isInvalidWithdrawalOperation(status int, body []byte) bool {
 		strings.EqualFold(problem.Title, "Invalid Withdrawal Operation")
 }
 
-// approve calls zinc's POST /api/v1.0/Withdrawal/{id}/approve (same version segment as the generated SDK calls).
+// approve calls zinc's tin-only POST /api/v1.0/Withdrawal/machine/{id}/approve (same version segment as the generated SDK calls).
 func (c *Client) approve(ctx context.Context, id string) error {
 	return c.postWithdrawalAction(ctx, id, "approve", errNotApprovable)
 }
 
-// reconcile calls zinc's POST /api/v1.0/Withdrawal/{id}/reconcile.
+// reconcile calls zinc's POST /api/v1.0/Withdrawal/machine/{id}/reconcile.
 func (c *Client) reconcile(ctx context.Context, id string) error {
 	return c.postWithdrawalAction(ctx, id, "reconcile", errNotReconcilable)
 }
@@ -500,7 +500,7 @@ func (c *Client) fetchSweepSettings(ctx context.Context) settingsResult {
 	return settingsResult{enabled: settings.SweepEnabled}
 }
 
-// postWithdrawalAction calls zinc's POST /api/v1.0/Withdrawal/{id}/{action}
+// postWithdrawalAction calls zinc's POST /api/v1.0/Withdrawal/machine/{id}/{action}
 // with an empty JSON body, mapping zinc's InvalidWithdrawalOperation problem
 // onto the given benign sentinel so callers can tally it as a skip.
 //
@@ -511,7 +511,7 @@ func (c *Client) fetchSweepSettings(ctx context.Context) settingsResult {
 // RequestEditors so auth and otel instrumentation match the generated calls
 // exactly.
 func (c *Client) postWithdrawalAction(ctx context.Context, id, action string, benign error) error {
-	url := fmt.Sprintf("%s/api/v1.0/Withdrawal/%s/%s", strings.TrimSuffix(c.zinc.Server, "/"), id, action)
+	url := fmt.Sprintf("%s/api/v1.0/Withdrawal/machine/%s/%s", strings.TrimSuffix(c.zinc.Server, "/"), id, action)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader([]byte("{}")))
 	if err != nil {
 		return err
