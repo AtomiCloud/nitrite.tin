@@ -1,12 +1,15 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/AtomiCloud/nitrite.tin/lib/ktmb"
 )
 
 // localLandscapes are the laptop/dev profiles: plain http portal and the
@@ -28,6 +31,9 @@ func IsLocalLandscape(landscape string) bool { return localLandscapes[landscape]
 // carry the config key only, never a value, so credentials cannot leak.
 func (c RootConfig) Validate(landscape string) error {
 	if err := c.ErrorPortal.validate(landscape); err != nil {
+		return err
+	}
+	if err := c.Ktmb.validateProxy(); err != nil {
 		return err
 	}
 	names := make([]string, 0, len(c.Cache))
@@ -104,6 +110,27 @@ func (p ErrorPortalConfig) validate(landscape string) error {
 	if u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" ||
 		strings.ContainsAny(raw, "?#") || strings.HasSuffix(raw, "/") || raw != u.Scheme+"://"+u.Host {
 		return fmt.Errorf("errorPortal.url must be a canonical origin (scheme://host[:port]): no path, query, fragment, credentials or trailing delimiter")
+	}
+	return nil
+}
+
+// validateProxy fails closed on a malformed proxy in EVERY landscape (not only
+// fenced local effects): a non-blank setting must hold at least one entry, and
+// every entry must be an absolute URL with a host. Blank or unset is the
+// explicit no-proxy setting. Messages name the key only, never the value.
+func (k KtmbConfig) validateProxy() error {
+	if k.Proxy == nil || strings.TrimSpace(*k.Proxy) == "" {
+		return nil
+	}
+	entries := ktmb.ProxyEntries(*k.Proxy)
+	if len(entries) == 0 {
+		return errors.New("ktmb.proxy has no usable entry (only delimiters)")
+	}
+	for idx, e := range entries {
+		u, err := url.Parse(e)
+		if err != nil || u.Scheme == "" || u.Hostname() == "" {
+			return fmt.Errorf("ktmb.proxy[%d] is not an absolute proxy URL", idx)
+		}
 	}
 	return nil
 }
