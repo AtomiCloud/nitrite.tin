@@ -58,8 +58,8 @@ and reports completed bookings back to `zinc`.
   **Requires a running `zinc` API** — it curls `zinc`'s Swagger endpoint.
 - `pls process-proxy -- <args>` - Split a webshare proxy list into `helium.proxy.txt`
   (first 300) and `tin.proxy.txt` (rest)
-- `pls update-proxy` - Full proxy sync: pull from webshare → split → upload to Infisical
-  per landscape (`ATOMI_KTMB__PROXY` for tin, `ATOMI_APP__SEARCHER__PROXY` for helium)
+- `pls update-proxy` - Full proxy sync: pull from webshare → split → write the local `tin.proxy.txt` / `helium.proxy.txt` (gitignored). It never writes to Infisical;
+  the fleet operator publishes the lists
 - `pls helm:latest` - Latest helm-chart dependency versions; `pls util:*` for OCI versions
 
 ### Infrastructure

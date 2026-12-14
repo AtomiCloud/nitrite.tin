@@ -10,6 +10,9 @@ description: 'Module map: names, boundaries and relationships'
 | auth | `lib/auth`, `system/config` | Logto token acquisition for calls to zinc | [overview](./auth/overview.mdx) |
 | recovery | `lib/recoverer`, `lib/terminator` | Recovering and repairing bookings | [overview](./recovery/overview.mdx) |
 | prober | `lib/prober` | Short-lived probe Jobs | [overview](./prober/overview.mdx) |
+| poller | `lib/poller`, `lib/count` | Triggers, target selection, pollee Jobs | [overview](./poller/overview.mdx) |
+| reserver | `lib/reserver` | Demand diff, KTMB holds | [overview](./reserver/overview.mdx) |
+| buyer | `lib/buyer` | Purchase, ticket reporting | [overview](./buyer/overview.mdx) |
 | cli | `cmds`, `main.go` | Worker entry points | [surfaces](./cli/surfaces/index.mdx) |
 
 Workers depend on `lib/*` modules; `system/*` holds config, telemetry and shutdown.
