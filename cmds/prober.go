@@ -7,7 +7,6 @@ import (
 	"github.com/AtomiCloud/nitrite.tin/lib/encryptor"
 	"github.com/AtomiCloud/nitrite.tin/lib/enricher"
 	"github.com/AtomiCloud/nitrite.tin/lib/ktmb"
-	"github.com/AtomiCloud/nitrite.tin/lib/otelredis"
 	"github.com/AtomiCloud/nitrite.tin/lib/prober"
 	"github.com/AtomiCloud/nitrite.tin/lib/reserver"
 	"github.com/AtomiCloud/nitrite.tin/lib/session"
@@ -29,8 +28,8 @@ func (state *State) Prober(c *cli.Context) error {
 	ctx, cancel := context.WithTimeout(c.Context, time.Duration(interval+120)*time.Second)
 	defer cancel()
 
-	mainRedis := otelredis.New(state.Config.Cache["main"])
-	streamRedis := otelredis.New(state.Config.Cache["stream"])
+	mainRedis := state.Redis("main")
+	streamRedis := state.Redis("stream")
 	ktmbConfig := state.Config.Ktmb
 	warmSize := len(targets)
 	if warmSize < ktmbConfig.WarmPoolSize {

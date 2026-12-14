@@ -90,7 +90,7 @@ func (c *Cdc) loop(ctx context.Context, consumerId string) (bool, error) {
 		return true, err
 	}
 	defer func() {
-		deferErr := shutdown(ctx)
+		deferErr := telemetry.Flush(ctx, shutdown)
 		if deferErr != nil {
 			panic(deferErr)
 		}

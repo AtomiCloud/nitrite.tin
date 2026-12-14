@@ -2,10 +2,13 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"log"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/AtomiCloud/nitrite.tin/cmds"
@@ -13,9 +16,9 @@ import (
 	"github.com/AtomiCloud/nitrite.tin/lib/buyer"
 	"github.com/AtomiCloud/nitrite.tin/lib/encryptor"
 	"github.com/AtomiCloud/nitrite.tin/lib/enricher"
-	"github.com/AtomiCloud/nitrite.tin/lib/otelredis"
 	"github.com/AtomiCloud/nitrite.tin/lib/zinc"
 	"github.com/AtomiCloud/nitrite.tin/system/config"
+	"github.com/AtomiCloud/nitrite.tin/system/shutdown"
 	"github.com/AtomiCloud/nitrite.tin/system/telemetry"
 	"github.com/google/uuid"
 	"github.com/urfave/cli/v2"
@@ -251,7 +254,7 @@ func main() {
 				Name: "resend",
 				Action: func(context *cli.Context) error {
 
-					mainRedis := otelredis.New(state.Config.Cache["main"])
+					mainRedis := state.Redis("main")
 
 					r := mainRedis.LPush(context.Context, "buyqueue", ``)
 					cmd, e := r.Result()
@@ -279,7 +282,14 @@ func main() {
 		},
 	}
 
-	if err := app.Run(os.Args); err != nil {
+	// Termination sequence: SIGTERM/SIGINT cancels ctx (every worker consumes
+	// from it), in-flight work gets the drain budget, then Redis clients close
+	// and the process exits 0.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	if err := shutdown.Run(ctx, shutdown.DefaultDrainBudget, &state.Closers, func(ctx context.Context) error {
+		return app.RunContext(ctx, os.Args)
+	}); err != nil {
 		log.Fatal(err)
 	}
 }

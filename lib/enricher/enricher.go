@@ -97,7 +97,7 @@ func (p *Enricher) loop(ctx context.Context) error {
 		return err
 	}
 	defer func() {
-		deferErr := shutdown(ctx)
+		deferErr := telemetry.Flush(ctx, shutdown)
 		if deferErr != nil {
 			panic(deferErr)
 		}

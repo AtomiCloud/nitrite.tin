@@ -6,7 +6,6 @@ import (
 	"github.com/AtomiCloud/nitrite.tin/lib/buyer"
 	"github.com/AtomiCloud/nitrite.tin/lib/encryptor"
 	"github.com/AtomiCloud/nitrite.tin/lib/ktmb"
-	"github.com/AtomiCloud/nitrite.tin/lib/otelredis"
 	"github.com/AtomiCloud/nitrite.tin/lib/reserver"
 	"github.com/AtomiCloud/nitrite.tin/lib/zinc"
 	"github.com/urfave/cli/v2"
@@ -20,8 +19,8 @@ func (state *State) Buyer(c *cli.Context) error {
 	buyerCfg := state.Config.Buyer
 	ctx := c.Context
 
-	mainRedis := otelredis.New(state.Config.Cache["main"])
-	streamRedis := otelredis.New(state.Config.Cache["stream"])
+	mainRedis := state.Redis("main")
+	streamRedis := state.Redis("stream")
 	k := ktmb.New(ktmbConfig.ApiUrl, ktmbConfig.AppUrl, ktmbConfig.RequestSignature, state.Logger, nil, ktmb.WarmConfig{PoolSize: ktmbConfig.WarmPoolSize, IntervalMs: ktmbConfig.WarmIntervalMs, DnsRefreshMs: ktmbConfig.DnsRefreshMs})
 	encr := encryptor.NewSymEncryptor[reserver.ReserveDto](state.Config.Encryptor.Key, state.Logger)
 

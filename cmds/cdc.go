@@ -2,7 +2,6 @@ package cmds
 
 import (
 	"github.com/AtomiCloud/nitrite.tin/lib/cdc"
-	"github.com/AtomiCloud/nitrite.tin/lib/otelredis"
 	"github.com/rs/xid"
 	"github.com/urfave/cli/v2"
 )
@@ -10,8 +9,8 @@ import (
 func (state *State) Cdc(c *cli.Context) error {
 	state.Logger.Info().Msg("Starting Count Syncer")
 
-	mainRedis := otelredis.New(state.Config.Cache["main"])
-	streamRedis := otelredis.New(state.Config.Cache["stream"])
+	mainRedis := state.Redis("main")
+	streamRedis := state.Redis("stream")
 
 	cdc := cdc.NewCdc(&mainRedis, &streamRedis, state.Config.Cdc, state.Config.Stream, state.Logger, state.OtelConfigurator, state.Psm, state.Ps, state.Credential)
 
