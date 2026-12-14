@@ -19,6 +19,7 @@ import (
 	"github.com/AtomiCloud/nitrite.tin/lib/zinc"
 	"github.com/AtomiCloud/nitrite.tin/system/config"
 	"github.com/AtomiCloud/nitrite.tin/system/fence"
+	"github.com/AtomiCloud/nitrite.tin/system/ready"
 	"github.com/AtomiCloud/nitrite.tin/system/shutdown"
 	"github.com/AtomiCloud/nitrite.tin/system/telemetry"
 	"github.com/google/uuid"
@@ -296,7 +297,15 @@ func main() {
 	// and the process exits 0.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	// report not-ready the moment termination starts
+	go func() {
+		<-ctx.Done()
+		_ = ready.Clear(os.Getenv(ready.EnvFile))
+	}()
 	if err := shutdown.Run(ctx, shutdown.DefaultDrainBudget, &state.Closers, func(ctx context.Context) error {
+		if err := ready.Mark(os.Getenv(ready.EnvFile)); err != nil {
+			return err
+		}
 		return app.RunContext(ctx, os.Args)
 	}); err != nil {
 		log.Fatal(err)

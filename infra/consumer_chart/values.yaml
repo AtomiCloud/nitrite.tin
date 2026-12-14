@@ -29,11 +29,8 @@ image:
   pullPolicy: IfNotPresent
   tag: ''
 
-env:
-  - name: POD_NAME
-    valueFrom:
-      fieldRef:
-        fieldPath: metadata.name
+# extra container env (StatefulSet); POD_NAME/POD_UID/OTEL_* come from the podEnv helper
+env: []
 
 imagePullSecrets: []
 nameOverride: ''
@@ -52,11 +49,13 @@ serviceAccount:
 terminationGracePeriodSeconds: 18
 preStopSleepSeconds: 3
 
-# -- Always rendered. Workers expose no HTTP port, so the default is a process
-# liveness check on PID 1; override per worker once it exposes a real readiness signal.
+# -- Readiness file the app writes once its command runs (and removes on SIGTERM).
+readyFile: /var/run/nitrite/ready
+
+# -- Always rendered: ready when the app has marked itself ready.
 readinessProbe:
   exec:
-    command: ["/bin/sh", "-c", "kill -0 1"]
+    command: ["/bin/sh", "-c", "test -f /var/run/nitrite/ready"]
   periodSeconds: 5
   failureThreshold: 3
 

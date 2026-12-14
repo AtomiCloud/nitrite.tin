@@ -1,41 +1,54 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Asserts every rendered Deployment/StatefulSet carries the drain budget:
-# grace 18, preStop, readiness; Deployments also maxUnavailable 0 / maxSurge 1.
-# Scope: tin workers (golang-chart). The bitnami livecache subchart is excluded: it is tracked as TIN-08.
+# Asserts every rendered tin workload carries the drain budget, for EVERY distinct
+# landscape profile with the optional workloads switched on:
+#   Deployment/StatefulSet: grace 18, preStop, readiness; Deployment also 0/1 surge.
+#   CronJob (job pod template): grace 18, preStop.
+# Presence is asserted per kind so an empty selection cannot pass vacuously.
+# Scope: golang-chart workloads; the bitnami livecache subchart is excluded (TIN-08).
 
 chart="./infra/root_chart"
 status=0
+kinds=("Deployment:.spec.template" "StatefulSet:.spec.template" "CronJob:.spec.jobTemplate.spec.template")
 
-for landscape in lapras pichu; do
+for landscape in lapras tauros pichu pikachu raichu; do
   rendered="$(helm template drain "${chart}" \
     --values "${chart}/values.yaml" \
-    --values "${chart}/values.${landscape}.yaml" 2>/dev/null)"
+    --values "${chart}/values.${landscape}.yaml" \
+    --set ktmbcostbackfill.enabled=true --set spawner.enabled=true 2>/dev/null)" ||
+    { echo "❌ ${landscape}: helm template failed"; status=1; continue; }
 
-  bad="$(yq eval-all '
-    select((.kind == "Deployment" or .kind == "StatefulSet") and .metadata.labels."atomi.cloud/service" == "tin" and .metadata.name != "tin-livecache-master")
-    | select(.spec.template.spec.terminationGracePeriodSeconds != 18
-        or .spec.template.spec.containers[0].lifecycle.preStop == null
-        or .spec.template.spec.containers[0].readinessProbe == null)
-    | .metadata.name' - <<<"${rendered}")"
-  if [[ -n "${bad}" ]]; then
-    echo "❌ ${landscape}: missing grace/preStop/readiness: ${bad}"
-    status=1
-  fi
+  for entry in "${kinds[@]}"; do
+    kind="${entry%%:*}"
+    pod="${entry#*:}"
+    mine="select(.kind == \"${kind}\" and .metadata.labels.\"atomi.cloud/service\" == \"tin\" and (.metadata.name | test(\"livecache\") | not))"
 
-  bad="$(yq eval-all '
-    select(.kind == "Deployment" and .metadata.labels."atomi.cloud/service" == "tin" and .metadata.name != "tin-livecache-master")
-    | select(.spec.strategy.rollingUpdate.maxUnavailable != 0 or .spec.strategy.rollingUpdate.maxSurge != 1)
-    | .metadata.name' - <<<"${rendered}")"
-  if [[ -n "${bad}" ]]; then
-    echo "❌ ${landscape}: Deployment strategy not 0/1: ${bad}"
-    status=1
-  fi
+    count="$(yq eval-all "${mine} | .metadata.name" - <<<"${rendered}" | grep -c . || true)"
+    if [[ "${count}" -eq 0 ]]; then
+      # StatefulSets are optional; Deployments and CronJobs must exist in every profile
+      [[ "${kind}" = "StatefulSet" ]] || { echo "❌ ${landscape}: no ${kind} rendered (selection would pass vacuously)"; status=1; }
+      continue
+    fi
 
-  count="$(yq eval-all 'select((.kind == "Deployment" or .kind == "StatefulSet") and .metadata.labels."atomi.cloud/service" == "tin" and .metadata.name != "tin-livecache-master") | .metadata.name' - <<<"${rendered}" | grep -c . || true)"
-  [[ "${count}" -gt 0 ]] || { echo "❌ ${landscape}: no workloads rendered"; status=1; }
-  echo "ℹ️ ${landscape}: checked ${count} workloads"
+    bad="$(yq eval-all "${mine}
+      | select(${pod}.spec.terminationGracePeriodSeconds != 18 or ${pod}.spec.containers[0].lifecycle.preStop == null)
+      | .metadata.name" - <<<"${rendered}")"
+    [[ -z "${bad}" ]] || { echo "❌ ${landscape}: ${kind} missing grace 18 / preStop: ${bad}"; status=1; }
+
+    if [[ "${kind}" != "CronJob" ]]; then
+      bad="$(yq eval-all "${mine} | select(${pod}.spec.containers[0].readinessProbe == null) | .metadata.name" - <<<"${rendered}")"
+      [[ -z "${bad}" ]] || { echo "❌ ${landscape}: ${kind} missing readiness: ${bad}"; status=1; }
+    fi
+
+    if [[ "${kind}" = "Deployment" ]]; then
+      bad="$(yq eval-all "${mine}
+        | select(.spec.strategy.rollingUpdate.maxUnavailable != 0 or .spec.strategy.rollingUpdate.maxSurge != 1)
+        | .metadata.name" - <<<"${rendered}")"
+      [[ -z "${bad}" ]] || { echo "❌ ${landscape}: Deployment strategy not 0/1: ${bad}"; status=1; }
+    fi
+    echo "ℹ️ ${landscape}: ${kind} x${count} checked"
+  done
 done
 
 exit "${status}"

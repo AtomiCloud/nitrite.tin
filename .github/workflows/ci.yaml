@@ -2,6 +2,8 @@ name: CI-CD
 
 on:
   push:
+    branches: ['**']
+    tags: ['v[0-9]+.[0-9]+.[0-9]+*']
 
 env:
   # Docker
@@ -33,8 +35,32 @@ jobs:
       - name: Run pre-commit
         run: nix develop .#ci -c ./scripts/ci/pre-commit.sh
 
+  test:
+    name: Test (unit + integration tiers)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: AtomiCloud/actions.setup-nix@v1.2.1
+        with:
+          namespacelabs: 'false'
+      - uses: AtomiCloud/actions.cache-go@v1.0.1
+        with:
+          namespacelabs: 'false'
+      # deterministic tiers only: unit, then integration (reports/<tier>/coverage.out); never -tags live
+      - name: Run test tiers
+        run: nix develop .#ci -c pls test
+      - name: Render gates (effect fences, drain budget, observability envelope)
+        run: |
+          nix develop .#ci -c ./scripts/ci/check-effect-fences.sh
+          nix develop .#ci -c ./scripts/ci/check-drain-budget.sh
+          nix develop .#ci -c ./scripts/ci/check-observability-envelope.sh
+          nix develop .#ci -c ./scripts/ci/test-verify-version-tag.sh
+
   build:
     name: Build Docker
+    needs:
+      - precommit
+      - test
     permissions:
       contents: read
       id-token: write
@@ -84,6 +110,7 @@ jobs:
     name: Semantic Release
     needs:
       - precommit
+      - test
       - build
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-22.04
@@ -114,3 +141,38 @@ jobs:
           DOCKER_USER: ${{ env.DOCKER_USER }}
 
         run: nix develop .#releaser -c scripts/ci/release.sh
+
+  # CD: publish the Helm chart ONLY from a verified version tag (never from the
+  # branch release job). The tag must be a plain semver tag whose commit is on main.
+  publish-chart:
+    name: Publish Helm chart (version tag)
+    needs:
+      - precommit
+      - test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify version tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: ./scripts/ci/verify-version-tag.sh "${TAG}"
+      - uses: AtomiCloud/actions.setup-nix@v1.2.1
+        with:
+          namespacelabs: 'false'
+      - uses: rlespinasse/github-slug-action@v3.x
+      - name: Publish chart
+        env:
+          GITHUB_REPO_REF: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_BRANCH: ${{ env.GITHUB_REF_SLUG_URL }}
+          DOMAIN: ${{ env.DOCKER_DOMAIN }}
+          DOCKER_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+          DOCKER_USER: ${{ env.DOCKER_USER }}
+          TAG: ${{ github.ref_name }}
+        run: nix develop .#releaser -c ./scripts/ci/publish.sh "${TAG#v}"
