@@ -8,6 +8,7 @@ package zinc
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -77,6 +78,56 @@ func (c *Client) GetApiVVersionWithdrawalMachine(ctx context.Context, version st
 	req, err := NewGetApiVVersionWithdrawalRequest(c.Server, version, params)
 	if err == nil {
 		req, err = machinePath(req, "Withdrawal")
+	}
+	return c.doMachine(ctx, req, err, reqEditors)
+}
+
+// CodeStaleAttempt is the card problem code zinc answers (409) when a recovery
+// transition or completion names an attempt that is not the booking's current
+// live one: nothing moved, the caller drops the item.
+const CodeStaleAttempt = "stale_attempt"
+
+// WithAttemptId adds the card payment attempt id as the attemptId query
+// parameter (recovering, recover-revert, machine/revert). Sends nothing for a
+// wallet booking (empty id).
+func WithAttemptId(attemptId string) RequestEditorFn {
+	return func(_ context.Context, req *http.Request) error {
+		if attemptId == "" {
+			return nil
+		}
+		q := req.URL.Query()
+		q.Set("attemptId", attemptId)
+		req.URL.RawQuery = q.Encode()
+		return nil
+	}
+}
+
+// IsStaleAttempt reports whether a zinc answer is the 409 stale_attempt card problem
+func IsStaleAttempt(status int, body []byte) bool {
+	if status != http.StatusConflict {
+		return false
+	}
+	var p struct {
+		Data struct {
+			Code string `json:"code"`
+		} `json:"data"`
+	}
+	return json.Unmarshal(body, &p) == nil && p.Data.Code == CodeStaleAttempt
+}
+
+// GetApiVVersionBookingMachineBookingId is GET Booking/machine/booking/{id}: the
+// tin-only read that carries paymentAttemptId (the current live attempt, or
+// null) and paymentAttemptUncertain.
+func (c *Client) GetApiVVersionBookingMachineBookingId(ctx context.Context, version string, id openapi_types.UUID, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGetApiVVersionBookingIdRequest(c.Server, version, id, &GetApiVVersionBookingIdParams{})
+	if err == nil {
+		marker := "/Booking/"
+		if !strings.Contains(req.URL.Path, marker) {
+			err = fmt.Errorf("zinc machine route: unexpected path %q", req.URL.Path)
+		} else {
+			req.URL.Path = strings.Replace(req.URL.Path, marker, marker+"machine/booking/", 1)
+			req.URL.RawPath = ""
+		}
 	}
 	return c.doMachine(ctx, req, err, reqEditors)
 }

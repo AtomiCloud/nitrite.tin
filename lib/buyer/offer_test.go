@@ -17,6 +17,7 @@ import (
 	"github.com/AtomiCloud/nitrite.tin/lib/reserver"
 	"github.com/AtomiCloud/nitrite.tin/lib/zinc"
 	"github.com/AtomiCloud/nitrite.tin/system/config"
+	"github.com/AtomiCloud/nitrite.tin/system/shutdown"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
 	"github.com/rs/zerolog"
@@ -46,15 +47,17 @@ type world struct {
 	mu sync.Mutex
 
 	// zinc
-	queue     []string       // booking ids in queue order
-	buying    map[string]int // booking id -> buying status (default 200)
-	codes     map[string]string
-	attempts  map[string]string // booking id -> paymentAttemptId returned by buying (card only)
-	skip      map[string]bool
-	repeat    bool          // keep returning failed bookings (zinc NotSent bug)
-	getDelay  time.Duration // GET reserve answers after this long
-	getStatus int           // when set, GET reserve answers this status
-	onEvent   func(string)
+	queue      []string       // booking ids in queue order
+	buying     map[string]int // booking id -> buying status (default 200)
+	codes      map[string]string
+	stale      bool              // guarded POSTs answer 409 stale_attempt
+	gotAttempt []string          // attemptId query of each guarded POST
+	attempts   map[string]string // booking id -> paymentAttemptId returned by buying (card only)
+	skip       map[string]bool
+	repeat     bool          // keep returning failed bookings (zinc NotSent bug)
+	getDelay   time.Duration // GET reserve answers after this long
+	getStatus  int           // when set, GET reserve answers this status
+	onEvent    func(string)
 
 	// ktmb
 	bookStartOK  bool
@@ -118,6 +121,23 @@ func (w *world) advance(d time.Duration) {
 
 func short(s string) string { return s[len(s)-2:] }
 
+// staleGuard records the attemptId query of a guarded POST and, when the world
+// is set stale, answers 409 stale_attempt (reporting true)
+func (w *world) staleGuard(rw http.ResponseWriter, r *http.Request) bool {
+	w.mu.Lock()
+	w.gotAttempt = append(w.gotAttempt, r.URL.Query().Get("attemptId"))
+	stale := w.stale
+	w.mu.Unlock()
+	if !stale {
+		return false
+	}
+	w.rec("stale-refused")
+	rw.Header().Set("Content-Type", "application/json")
+	rw.WriteHeader(http.StatusConflict)
+	_, _ = rw.Write([]byte(`{"data":{"code":"stale_attempt"}}`))
+	return true
+}
+
 func (w *world) zincHandler() http.Handler {
 	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
@@ -125,6 +145,7 @@ func (w *world) zincHandler() http.Handler {
 		switch {
 		case r.Method == http.MethodGet && strings.Contains(p, "/Booking/reserve/"):
 			if w.getDelay > 0 {
+				w.rec("reserve-start")
 				select {
 				case <-time.After(w.getDelay):
 				case <-r.Context().Done():
@@ -192,6 +213,8 @@ func (w *world) zincHandler() http.Handler {
 				return
 			}
 			_ = json.NewEncoder(rw).Encode(map[string]any{"type": "x", "data": map[string]any{"code": code}})
+		case r.Method == http.MethodPost && (strings.Contains(p, "/Booking/machine/revert/") || strings.Contains(p, "/Booking/recovering/")) && w.staleGuard(rw, r):
+			// 409 stale_attempt answered by staleGuard
 		case r.Method == http.MethodPost && strings.Contains(p, "/Booking/machine/revert/"):
 			w.rec("revert:" + short(last) + ":force=" + r.URL.Query().Get("force"))
 			rw.Header().Set("Content-Type", "application/json")
@@ -226,6 +249,9 @@ func (w *world) ktmbHandler() http.Handler {
 			out(w.passengerOK, map[string]any{"bookingData": "bd2", "userData": "ud2", "paymentAmount": 10})
 		case "UpdatePayment":
 			switch w.payMode {
+			case "hang":
+				<-r.Context().Done() // KTMB never answers: the buy is stuck inside Pay
+				return
 			case "http500":
 				rw.WriteHeader(http.StatusInternalServerError)
 			case "refuse":
@@ -891,5 +917,167 @@ func TestAttemptPersistedAtBuyingAndParkFlaggedUncertain(t *testing.T) {
 	raw, _ := w.rc.LRange(context.Background(), "recover", 0, -1).Result()
 	if len(raw) != 1 || !strings.Contains(raw[0], `\"uncertain\":true`) {
 		t.Errorf("recover record must be flagged uncertain: %v", raw)
+	}
+}
+
+// runUnderShutdown runs fn inside the REAL shutdown sequence with a tight budget,
+// with Redis registered as a closer that snapshots what it still held when it
+// closed. The signal arrives once fn is in flight, so the drain is exhausted.
+func (w *world) runUnderShutdown(c *Client, fn func(ctx context.Context)) (pendingAtClose int, recoverAtClose int) {
+	reg := &shutdown.Registry{}
+	reg.Add(func(context.Context) error {
+		pendingAtClose = len(zmembers(w))
+		recoverAtClose = len(listOf(w, "recover"))
+		w.mr.Close()
+		return nil
+	})
+	c.WithTracker(reg.Track)
+	// slow durable writes: without the tracker Redis would close before they land
+	c.durableHook = func() { time.Sleep(400 * time.Millisecond) }
+	ctx, signal := context.WithCancel(context.Background())
+	started := make(chan struct{})
+	var once sync.Once
+	w.onEvent = func(e string) {
+		if e == "reserve-start" || strings.HasPrefix(e, "ktmb:UpdatePayment") {
+			once.Do(func() { close(started) })
+		}
+	}
+	go func() { <-started; signal() }()
+	_ = shutdown.Run(ctx, 3*time.Second, reg, func(wctx context.Context) error {
+		ictx, done := shutdown.InFlight(wctx)
+		defer done()
+		fn(ictx)
+		return nil
+	})
+	return
+}
+
+func zmembers(w *world) []string         { m, _ := w.mr.ZMembers("buyer-pending-release"); return m }
+func listOf(w *world, k string) []string { l, _ := w.mr.List(k); return l }
+
+// (1) a hard drain must not close Redis before the in-flight cleanup wrote its
+// durable pending-release record
+func TestHardDrainKeepsRedisOpenUntilSeatReleaseRecordIsWritten(t *testing.T) {
+	w := newWorld(t)
+	w.queue = []string{id("01")}
+	w.getDelay = 3 * time.Second // zinc hangs past the drain: only the hard cancel ends the call
+	w.cancelStatus = false       // and KTMB will not confirm the cancel
+	c := w.client(config.BuyerConfig{})
+	pending, _ := w.runUnderShutdown(c, func(ctx context.Context) {
+		_ = c.handleHold(ctx, dto())
+	})
+	if pending != 1 {
+		t.Fatalf("the durable release record must exist when Redis closes, got %d", pending)
+	}
+}
+
+// (2) same for a known-paid park: the recovery record is written before Redis closes
+func TestHardDrainKeepsRedisOpenUntilRecoveryRecordIsWritten(t *testing.T) {
+	w := newWorld(t)
+	w.queue = []string{id("01")}
+	w.payMode = "hang"
+	c := w.client(config.BuyerConfig{ParkRetries: 1})
+	_, recovered := w.runUnderShutdown(c, func(ctx context.Context) {
+		_ = c.handleHold(ctx, dto())
+	})
+	if recovered != 1 {
+		t.Fatalf("the recovery record must exist when Redis closes, got %d", recovered)
+	}
+}
+
+// (3) if the attempt cannot be persisted the buy never reaches Pay: release + recycle
+func TestAttemptSaveFailureIsAPrePurchaseFailure(t *testing.T) {
+	w := newWorld(t)
+	w.queue = []string{id("01")}
+	w.attempts[id("01")] = attempt01
+	w.onEvent = func(e string) {
+		if e == "buying:01=OK" {
+			w.mr.SetError("READONLY simulated") // the attempt write fails
+		}
+	}
+	c := w.client(config.BuyerConfig{})
+	if err := w.buy(c, context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if w.count("ktmb:UpdatePayment") != 0 || w.count("ktmb:GetBookingForUpdate") != 0 {
+		t.Errorf("must not reach KTMB Buy/Pay: %s", w.log())
+	}
+	if w.cancels() != 1 || w.count("revert:01:force=true") != 1 {
+		t.Errorf("want seat release + recycle: %s", w.log())
+	}
+}
+
+// (4) the uncertain flag is persisted with the attempt
+func TestUncertainFlagPersistedInAttemptStore(t *testing.T) {
+	w := newWorld(t)
+	w.queue = []string{id("01")}
+	w.attempts[id("01")] = attempt01
+	w.payMode = "http500"
+	if err := w.buy(w.client(config.BuyerConfig{ParkRetries: 1}), context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rec, ok, _ := attempt.Get(context.Background(), w.rc, id("01"), "")
+	if !ok || !rec.Uncertain || rec.UncertainAt.IsZero() {
+		t.Fatalf("record = %+v", rec)
+	}
+}
+
+// the attempt id rides on recovering and machine/revert; a wallet sends none
+func TestAttemptIdSentOnRevertAndRecoveringForCardOnly(t *testing.T) {
+	for _, tc := range []struct{ name, attempt string }{{"card", attempt01}, {"wallet", ""}} {
+		t.Run(tc.name+"/prepay-revert", func(t *testing.T) {
+			w := newWorld(t)
+			w.queue = []string{id("01")}
+			if tc.attempt != "" {
+				w.attempts[id("01")] = tc.attempt
+			}
+			w.bookStartOK = false
+			if err := w.buy(w.client(config.BuyerConfig{}), context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if len(w.gotAttempt) != 1 || w.gotAttempt[0] != tc.attempt {
+				t.Errorf("revert attemptId = %q, want %q", w.gotAttempt, tc.attempt)
+			}
+		})
+		t.Run(tc.name+"/park-recovering", func(t *testing.T) {
+			w := newWorld(t)
+			w.queue = []string{id("01")}
+			if tc.attempt != "" {
+				w.attempts[id("01")] = tc.attempt
+			}
+			w.payMode = "http500"
+			if err := w.buy(w.client(config.BuyerConfig{ParkRetries: 1}), context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if len(w.gotAttempt) != 1 || w.gotAttempt[0] != tc.attempt {
+				t.Errorf("recovering attemptId = %q, want %q", w.gotAttempt, tc.attempt)
+			}
+		})
+	}
+}
+
+// 409 stale_attempt on the guarded POSTs is dropped: no error, no retry
+func TestStaleAttemptOnRevertAndRecoveringIsDropped(t *testing.T) {
+	w := newWorld(t)
+	w.queue = []string{id("01")}
+	w.attempts[id("01")] = attempt01
+	w.stale = true
+	w.bookStartOK = false
+	if err := w.buy(w.client(config.BuyerConfig{}), context.Background()); err != nil {
+		t.Fatalf("stale revert must not error: %v", err)
+	}
+	if w.count("stale-refused") != 1 || w.count("revert:") != 0 {
+		t.Errorf("one refused attempt, no retry: %s", w.log())
+	}
+	w2 := newWorld(t)
+	w2.queue = []string{id("01")}
+	w2.attempts[id("01")] = attempt01
+	w2.stale = true
+	w2.payMode = "http500"
+	if err := w2.buy(w2.client(config.BuyerConfig{ParkRetries: 3}), context.Background()); err != nil {
+		t.Fatalf("stale recovering must not error: %v", err)
+	}
+	if w2.count("stale-refused") != 1 {
+		t.Errorf("recovering must not be retried after stale: %s", w2.log())
 	}
 }

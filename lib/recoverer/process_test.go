@@ -31,6 +31,12 @@ type zincStub struct {
 	recycleBody string
 	// bookingBody is what GET Booking/{id} answers (nil → 404)
 	bookingBody *zinc.BookingRes
+	// machineBody is what GET Booking/machine/booking/{id} answers (nil → 404)
+	machineBody *zinc.BookingPrincipalRes
+	// staleStatus makes recovering/recover-revert/complete answer 409 stale_attempt
+	staleAttempt bool
+	// gotAttempt records the attemptId query/form value of each guarded POST
+	gotAttempt []string
 	// expireBody is what POST Booking/recovery-expire answers
 	expireBody []zinc.BookingPrincipalRes
 	// checkResults records every POST Booking/ktmb-check/{id}/result body
@@ -46,6 +52,25 @@ type zincStub struct {
 
 func (s *zincStub) server() *httptest.Server {
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			for _, g := range []string{"/Booking/recovering/", "/Booking/recover-revert/"} {
+				if strings.Contains(r.URL.Path, g) {
+					s.gotAttempt = append(s.gotAttempt, r.URL.Query().Get("attemptId"))
+					if s.staleAttempt {
+						w.WriteHeader(http.StatusConflict)
+						_, _ = w.Write([]byte(`{"data":{"code":"stale_attempt"}}`))
+						return
+					}
+				}
+			}
+			if strings.Contains(r.URL.Path, "/Booking/machine/complete/") && s.staleAttempt {
+				_ = r.ParseMultipartForm(1 << 20)
+				s.gotAttempt = append(s.gotAttempt, r.FormValue("attemptId"))
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"data":{"code":"stale_attempt"}}`))
+				return
+			}
+		}
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1.0/Booking":
 			if s.searchStatus != 0 && s.searchStatus != http.StatusOK {
@@ -78,6 +103,12 @@ func (s *zincStub) server() *httptest.Server {
 			} else if status == http.StatusOK {
 				_, _ = w.Write([]byte(`{}`))
 			}
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1.0/Booking/machine/booking/"):
+			if s.machineBody == nil {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(s.machineBody)
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1.0/Booking/"):
 			if s.bookingBody == nil {
 				w.WriteHeader(http.StatusNotFound)
@@ -531,7 +562,7 @@ func TestRecycleOrDuplicateRecycles(t *testing.T) {
 	defer closeSrv()
 
 	l := zerolog.Nop()
-	if err := c.recycleOrDuplicate(context.Background(), l, testBookingId, true); err != nil {
+	if err := c.recycleOrDuplicate(context.Background(), l, testBookingId, true, ""); err != nil {
 		t.Fatalf("expected nil error on a successful recycle, got %v", err)
 	}
 	if len(stub.recycled) != 1 || stub.recycled[0] != testBookingId {
@@ -551,7 +582,7 @@ func TestRecycleOrDuplicateExhaustedFallsBackToDuplicate(t *testing.T) {
 	defer closeSrv()
 
 	l := zerolog.Nop()
-	if err := c.recycleOrDuplicate(context.Background(), l, testBookingId, true); err != nil {
+	if err := c.recycleOrDuplicate(context.Background(), l, testBookingId, true, ""); err != nil {
 		t.Fatalf("expected nil error when falling back to duplicate, got %v", err)
 	}
 	if len(stub.duplicated) != 1 || stub.duplicated[0] != testBookingId {
@@ -568,7 +599,7 @@ func TestRecycleOrDuplicateBadRequestDropsItem(t *testing.T) {
 	defer closeSrv()
 
 	l := zerolog.Nop()
-	if err := c.recycleOrDuplicate(context.Background(), l, testBookingId, true); err != nil {
+	if err := c.recycleOrDuplicate(context.Background(), l, testBookingId, true, ""); err != nil {
 		t.Fatalf("expected nil error (drop) on 400, got %v", err)
 	}
 	if len(stub.duplicated) != 0 {
@@ -585,7 +616,7 @@ func TestRecycleOrDuplicateOtherStatusErrors(t *testing.T) {
 		c, closeSrv := conflictClient(t, stub)
 
 		l := zerolog.Nop()
-		err := c.recycleOrDuplicate(context.Background(), l, testBookingId, true)
+		err := c.recycleOrDuplicate(context.Background(), l, testBookingId, true, "")
 		closeSrv()
 		if err == nil {
 			t.Errorf("expected error on recycle status %d, got nil", status)

@@ -30,6 +30,10 @@ type Record struct {
 	// KtmbBookingNo is set once KTMB confirmed the purchase for this attempt
 	KtmbBookingNo string    `json:"ktmbBookingNo,omitempty"`
 	At            time.Time `json:"at"`
+	// Uncertain/UncertainAt: a Pay/Complete whose outcome is unknown; kept here
+	// so a recovery item rebuilt from zinc still holds off recycling
+	Uncertain   bool      `json:"uncertain,omitempty"`
+	UncertainAt time.Time `json:"uncertainAt,omitempty"`
 }
 
 func key(bookingId string) string { return keyPrefix + bookingId }
@@ -83,9 +87,33 @@ func MarkBooked(ctx context.Context, r redis.Cmdable, bookingId, attemptId, ktmb
 		rec = Record{AttemptId: attemptId, At: time.Now().UTC()}
 	}
 	rec.KtmbBookingNo = ktmbBookingNo
+	return write(ctx, r, bookingId, attemptId, rec)
+}
+
+// MarkUncertain flags the attempt's Pay/Complete outcome as unknown
+func MarkUncertain(ctx context.Context, r redis.Cmdable, bookingId, attemptId string, at time.Time) error {
+	rec, ok, err := Get(ctx, r, bookingId, attemptId)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		rec = Record{AttemptId: attemptId, At: at.UTC()}
+	}
+	rec.Uncertain = true
+	rec.UncertainAt = at.UTC()
+	return write(ctx, r, bookingId, attemptId, rec)
+}
+
+// write stores the record and restores the current pointer when it is absent
+func write(ctx context.Context, r redis.Cmdable, bookingId, attemptId string, rec Record) error {
 	b, err := json.Marshal(rec)
 	if err != nil {
 		return err
 	}
-	return r.HSet(ctx, key(bookingId), attemptId, string(b)).Err()
+	pipe := r.TxPipeline()
+	pipe.HSet(ctx, key(bookingId), attemptId, string(b))
+	pipe.HSetNX(ctx, key(bookingId), current, attemptId)
+	pipe.Expire(ctx, key(bookingId), ttl)
+	_, err = pipe.Exec(ctx)
+	return err
 }

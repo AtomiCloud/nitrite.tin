@@ -124,7 +124,7 @@ func TestRevertReleasesFirstForcesAndRaisesHold(t *testing.T) {
 	h := &revertHarness{revertStatus: []int{http.StatusOK}}
 	c := h.client(t)
 
-	if err := c.revert(context.Background(), revertId(t), latest, original); err != nil {
+	if err := c.revert(context.Background(), revertId(t), latest, original, ""); err != nil {
 		t.Fatalf("revert must never error, got %v", err)
 	}
 	want := []string{"release:bd2", "revert force=true"}
@@ -146,7 +146,7 @@ func TestRevertZincRefusalIsNotAnError(t *testing.T) {
 	h := &revertHarness{revertStatus: []int{http.StatusBadRequest}}
 	c := h.client(t)
 
-	if err := c.revert(context.Background(), revertId(t), latest, original); err != nil {
+	if err := c.revert(context.Background(), revertId(t), latest, original, ""); err != nil {
 		t.Fatalf("a refused revert must be logged, not returned (crash loop), got %v", err)
 	}
 	if h.snapshot()[0] != "release:bd2" {
@@ -170,7 +170,7 @@ func TestRevertIsNeverResentOnTransientFailure(t *testing.T) {
 	h := &revertHarness{revertStatus: []int{http.StatusBadGateway, http.StatusOK}}
 	c := h.client(t)
 
-	if err := c.revert(context.Background(), revertId(t), latest, original); err != nil {
+	if err := c.revert(context.Background(), revertId(t), latest, original, ""); err != nil {
 		t.Fatal(err)
 	}
 	if got := strings.Join(h.snapshot(), ","); got != "release:bd2,revert force=true" {
@@ -184,7 +184,7 @@ func TestRevertContinuesWhenReleaseFails(t *testing.T) {
 	h := &revertHarness{revertStatus: []int{http.StatusOK}, releaseErr: errors.New("ktmb down")}
 	c := h.client(t)
 
-	if err := c.revert(context.Background(), revertId(t), latest, original); err != nil {
+	if err := c.revert(context.Background(), revertId(t), latest, original, ""); err != nil {
 		t.Fatal(err)
 	}
 	if got := strings.Join(h.snapshot(), ","); got != "release:bd2,release:bd,revert force=true" {
@@ -202,7 +202,7 @@ func TestRevertDefaultsHoldWhenUnset(t *testing.T) {
 	c := h.client(t)
 	c.buyerCfg.WalletLowHoldMinutes = 0
 
-	_ = c.revert(context.Background(), revertId(t), latest, original)
+	_ = c.revert(context.Background(), revertId(t), latest, original, "")
 	if ttl := h.mr.TTL(walletlow.Key); ttl != defaultWalletLowHold {
 		t.Errorf("hold TTL = %v, want default %v", ttl, defaultWalletLowHold)
 	}
@@ -216,7 +216,7 @@ func TestRevertReleasesWithLatestTokensThenFallsBack(t *testing.T) {
 	h := &revertHarness{revertStatus: []int{http.StatusOK}, refuse: map[string]bool{"bd2": true}}
 	c := h.client(t)
 
-	_ = c.revert(context.Background(), revertId(t), latest, original)
+	_ = c.revert(context.Background(), revertId(t), latest, original, "")
 	if got := strings.Join(h.snapshot(), ","); got != "release:bd2,release:bd,revert force=true" {
 		t.Errorf("events = %s, want latest tokens first, then the original ones", got)
 	}
@@ -228,7 +228,7 @@ func TestRevertWithoutLatestTokensUsesOriginal(t *testing.T) {
 	h := &revertHarness{revertStatus: []int{http.StatusOK}}
 	c := h.client(t)
 
-	_ = c.revert(context.Background(), revertId(t), ktmbTokens{}, original)
+	_ = c.revert(context.Background(), revertId(t), ktmbTokens{}, original, "")
 	if got := strings.Join(h.snapshot(), ","); got != "release:bd,revert force=true" {
 		t.Errorf("events = %s", got)
 	}
@@ -241,7 +241,7 @@ func TestRevertProceedsWhenTheFlagCannotBeWritten(t *testing.T) {
 	c := h.client(t)
 	h.mr.Close()
 
-	if err := c.revert(context.Background(), revertId(t), latest, original); err != nil {
+	if err := c.revert(context.Background(), revertId(t), latest, original, ""); err != nil {
 		t.Fatal(err)
 	}
 	if got := strings.Join(h.snapshot(), ","); got != "release:bd2,revert force=true" {
@@ -259,7 +259,7 @@ func TestRevertAttemptIsBounded(t *testing.T) {
 	c := h.client(t)
 
 	start := time.Now()
-	if err := c.revert(context.Background(), revertId(t), latest, original); err != nil {
+	if err := c.revert(context.Background(), revertId(t), latest, original, ""); err != nil {
 		t.Fatal(err)
 	}
 	if d := time.Since(start); d > 2*time.Second {

@@ -49,6 +49,30 @@ type Registry struct {
 	onStop  []func()
 	closed  bool
 	ctx     context.Context
+	// durable counts work that must finish writing its durable records (a
+	// seat-release record, a recovery record) before any dependency closes
+	durable sync.WaitGroup
+}
+
+// Track marks the start of work whose durable writes must complete before the
+// closers run (so Redis stays open for them); call the returned func when the
+// work is done. CloseAll waits for every tracked unit, bounded by its deadline.
+func (r *Registry) Track() func() {
+	r.durable.Add(1)
+	var once sync.Once
+	return func() { once.Do(r.durable.Done) }
+}
+
+// waitDurable waits for tracked work, stopping at ctx's deadline
+func (r *Registry) waitDurable(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() { r.durable.Wait(); close(done) }()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // OnStop registers a hook that runs synchronously the moment termination
@@ -94,6 +118,8 @@ func (r *Registry) CloseAll(ctx context.Context) error {
 	r.mu.Unlock()
 
 	var errs []error
+	// tracked work first: its durable records need the dependencies still open
+	errs = append(errs, r.waitDurable(ctx))
 	for i := len(closers) - 1; i >= 0; i-- {
 		errs = append(errs, runBounded(ctx, closers[i]))
 	}

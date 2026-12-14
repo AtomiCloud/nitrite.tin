@@ -74,6 +74,9 @@ type BookingPrincipalRes struct {
 	// machine/complete must send it back as the attemptId form field.
 	// NOTE: manually added for the card attempt-binding contract (zinc PR #18).
 	PaymentAttemptId *openapi_types.UUID `json:"paymentAttemptId,omitempty"`
+	// PaymentAttemptUncertain is true while the card attempt is Authorizing or
+	// Unknown (GET Booking/machine/booking/{id} only).
+	PaymentAttemptUncertain *bool `json:"paymentAttemptUncertain,omitempty"`
 }
 
 // BookingRes defines model for BookingRes.

@@ -46,6 +46,10 @@ type Client struct {
 	nowFn func() time.Time
 	// pendEncr encrypts durable pending seat-release records (nil = none kept)
 	pendEncr encryptor.Encryptor[PendingRelease]
+	// track registers in-flight hold work with the shutdown sequence (nil = none)
+	track func() func()
+	// durableHook runs before a durable write starts (tests only: simulates slow Redis)
+	durableHook func()
 }
 
 var baseDelay = 1 * time.Second
@@ -201,6 +205,9 @@ func (c *Client) loop(ctx context.Context) (bool, error) {
 // handleHold claims the hold by its stable id (so a duplicated queue message
 // can never reach KTMB Buy twice, even across workers) and buys for it
 func (c *Client) handleHold(ctx context.Context, reserveDto reserver.ReserveDto) error {
+	if c.track != nil {
+		defer c.track()()
+	}
 	hid := holdID(reserveDto.BookingData)
 	claimed, cerr := c.claimHold(ctx, hid)
 	if cerr != nil {
@@ -240,7 +247,18 @@ func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingD
 	}
 
 	if attemptID != "" {
-		c.saveAttempt(ctx, data.Id.String(), attemptID, bookingData)
+		if serr := c.saveAttempt(ctx, data.Id.String(), attemptID, bookingData); serr != nil {
+			// without the durable attempt record recovery cannot be made safe: do not
+			// reach KTMB Buy/Pay. Treat it as a pre-purchase failure.
+			c.logger.Error().Ctx(ctx).Err(serr).Str("bookingId", data.Id.String()).Msg("Could not persist the payment attempt, releasing the seat and recycling the booking instead of buying")
+			c.cleanupSeat(ctx, "attempt not persisted", ktmbTokens{userData, bookingData}, ktmbTokens{userData, bookingData})
+			rctx, cancel := detached(ctx, revertAttemptTimeout)
+			defer cancel()
+			if e := c.forceRevertOnce(rctx, data.Id, attemptID); e != nil {
+				c.logger.Error().Ctx(ctx).Err(e).Str("bookingId", data.Id.String()).Msg("Failed to revert booking to Pending (helium reverter cron recycles it after 5 min)")
+			}
+			return nil
+		}
 	}
 
 	p := Passenger{
@@ -265,7 +283,7 @@ func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingD
 			// release the KTMB reservation, raise the wallet-low hold and put the
 			// booking back to Pending. Safe: no ticket exists. Never errors.
 			c.logger.Warn().Ctx(ctx).Err(err).Str("date", date).Str("time", t).Str("dir", direction).Msg("Transient buy failure, reverting booking to Pending")
-			return c.revert(ctx, data.Id, ktmbTokens{revertErr.UserData, revertErr.BookingData}, ktmbTokens{userData, bookingData})
+			return c.revert(ctx, data.Id, ktmbTokens{revertErr.UserData, revertErr.BookingData}, ktmbTokens{userData, bookingData}, attemptID)
 		case errors.As(err, &conflictErr):
 			// this passenger already holds a ticket for this slot — park the
 			// booking for the recoverer and free the KTMB reservation
@@ -288,7 +306,7 @@ func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingD
 			c.cleanupSeat(ctx, "pre-payment failure", prePayErr.Tokens, ktmbTokens{userData, bookingData})
 			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), revertAttemptTimeout)
 			defer cancel()
-			if e := c.forceRevertOnce(rctx, data.Id); e != nil {
+			if e := c.forceRevertOnce(rctx, data.Id, attemptID); e != nil {
 				c.logger.Error().Ctx(ctx).Err(e).Str("bookingId", data.Id.String()).Msg("Failed to revert booking to Pending (helium reverter cron recycles it after 5 min)")
 			}
 			return nil
@@ -298,6 +316,7 @@ func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingD
 			c.logger.Error().Ctx(ctx).Err(err).Str("stage", uncertainErr.Stage).Msg("Payment outcome uncertain, parking booking for reconciliation (seat NOT released)")
 			pctx, pcancel := detached(ctx, parkTimeout)
 			defer pcancel()
+			c.markUncertain(pctx, data.Id.String(), attemptID)
 			return c.park(pctx, data.Id, direction, date, t, p, "", "", userData, bookingData, false, attemptID, true)
 		default:
 			c.logger.Error().Ctx(ctx).Err(err).Str("date", date).Str("time", t).Str("dir", direction).Msg("failed to buy")
@@ -359,6 +378,11 @@ func (c *Client) completeOnce(ctx context.Context, id openapi_types.UUID, bookin
 
 	if completed.StatusCode != 200 {
 		body, _ := io.ReadAll(completed.Body)
+		if zinc.IsStaleAttempt(completed.StatusCode, body) {
+			// a newer attempt owns the booking; completing would capture the wrong authorisation
+			c.logger.Warn().Ctx(ctx).Str("bookingId", id.String()).Msg("Complete refused: stale payment attempt, not retrying")
+			return nil
+		}
 		return fmt.Errorf("failed to mark booking as complete: status %d: %s", completed.StatusCode, string(body))
 	}
 	return nil
@@ -388,7 +412,7 @@ func (c *Client) completeOnce(ctx context.Context, id openapi_types.UUID, bookin
 // latest are the KTMB tokens of the refused Pay (KTMB re-issues them at every
 // step); the reservation is cancelled with those first and with the original
 // queue tokens only if KTMB refuses that.
-func (c *Client) revert(ctx context.Context, id openapi_types.UUID, latest, original ktmbTokens) error {
+func (c *Client) revert(ctx context.Context, id openapi_types.UUID, latest, original ktmbTokens, attemptID string) error {
 	c.releaseLatest(ctx, latest, original)
 	c.markWalletLow(ctx)
 
@@ -399,7 +423,7 @@ func (c *Client) revert(ctx context.Context, id openapi_types.UUID, latest, orig
 	// non-force revert only touches bookings in Buying for > 5 minutes, which
 	// a fresh attempt never is. The attempt is bounded so a hung zinc cannot
 	// stall the queue.
-	if err := c.forceRevertOnce(ctx, id); err != nil {
+	if err := c.forceRevertOnce(ctx, id, attemptID); err != nil {
 		c.logger.Error().Ctx(ctx).Err(err).Str("bookingId", id.String()).Msg("Failed to revert booking to Pending (helium reverter cron recycles it after 5 min)")
 		return nil
 	}
@@ -408,15 +432,20 @@ func (c *Client) revert(ctx context.Context, id openapi_types.UUID, latest, orig
 }
 
 // forceRevertOnce sends a single bounded force-revert to zinc
-func (c *Client) forceRevertOnce(ctx context.Context, id openapi_types.UUID) error {
+func (c *Client) forceRevertOnce(ctx context.Context, id openapi_types.UUID, attemptID string) error {
 	actx, cancel := context.WithTimeout(ctx, revertAttemptTimeout)
 	defer cancel()
-	resp, err := c.zinc.PostApiVVersionBookingMachineRevertId(actx, "1.0", id, forceRevert)
+	resp, err := c.zinc.PostApiVVersionBookingMachineRevertId(actx, "1.0", id, forceRevert, zinc.WithAttemptId(attemptID))
 	if err != nil {
 		return err
 	}
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
+	if zinc.IsStaleAttempt(resp.StatusCode, body) {
+		// a newer attempt owns the booking: nothing moved, nothing to retry
+		c.logger.Warn().Ctx(ctx).Str("bookingId", id.String()).Msg("Revert refused: stale payment attempt, dropping")
+		return nil
+	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("failed to revert booking: status %d: %s", resp.StatusCode, string(body))
 	}
@@ -487,6 +516,9 @@ func (c *Client) markWalletLow(ctx context.Context) {
 // optionally releases the KTMB reservation (never when the purchase succeeded).
 func (c *Client) park(ctx context.Context, id openapi_types.UUID, direction, date, t string, p Passenger,
 	bookingNo, ticketNo, userData, bookingData string, release bool, attemptID string, uncertain bool) error {
+	if c.durableHook != nil {
+		c.durableHook()
+	}
 
 	dto := lib.RecoverDto{
 		BookingId:      id.String(),
@@ -526,7 +558,7 @@ func (c *Client) park(ctx context.Context, id openapi_types.UUID, direction, dat
 	// indistinguishable from an in-flight purchase). If this ultimately fails,
 	// the recoverer drives Buying -> Recovering itself when it drains the queued
 	// record.
-	if err = c.transitionRecovering(ctx, id); err != nil {
+	if err = c.transitionRecovering(ctx, id, attemptID); err != nil {
 		c.logger.Warn().Ctx(ctx).Err(err).Str("bookingId", id.String()).Msg("Failed to transition booking to recovering after retries (recoverer will drive it from the queue)")
 	}
 
@@ -539,15 +571,19 @@ func (c *Client) park(ctx context.Context, id openapi_types.UUID, direction, dat
 
 // transitionRecovering moves the booking Buying -> Recovering with a short
 // retry so it does not linger in the un-sweepable Buying state.
-func (c *Client) transitionRecovering(ctx context.Context, id openapi_types.UUID) error {
+func (c *Client) transitionRecovering(ctx context.Context, id openapi_types.UUID, attemptID string) error {
 	return retryBackoff(c.buyerCfg.ParkRetries, func(int) error {
-		resp, err := c.zinc.PostApiVVersionBookingRecoveringId(ctx, "1.0", id)
+		resp, err := c.zinc.PostApiVVersionBookingRecoveringId(ctx, "1.0", id, zinc.WithAttemptId(attemptID))
 		if err != nil {
 			return err
 		}
 		body, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		if resp.StatusCode == 200 {
+			return nil
+		}
+		if zinc.IsStaleAttempt(resp.StatusCode, body) {
+			c.logger.Warn().Ctx(ctx).Str("bookingId", id.String()).Msg("Recovering transition refused: stale payment attempt, dropping")
 			return nil
 		}
 		return fmt.Errorf("transition to recovering: status %d: %s", resp.StatusCode, string(body))
@@ -585,14 +621,25 @@ func (c *Client) release(ctx context.Context, userData, bookingData string) erro
 
 // saveAttempt durably records the attempt zinc bound at Buying, with the stable
 // KTMB hold id, so recovery can find it after a lost queue item
-func (c *Client) saveAttempt(ctx context.Context, bookingId, attemptID, bookingData string) {
+func (c *Client) saveAttempt(ctx context.Context, bookingId, attemptID, bookingData string) error {
 	if c.mainRedis == nil || c.mainRedis.Client == nil {
+		return nil
+	}
+	sctx, cancel := detached(ctx, parkTimeout)
+	defer cancel()
+	return attempt.Save(sctx, c.mainRedis.Client, bookingId, attemptID, holdID(bookingData), c.now())
+}
+
+// markUncertain persists the uncertain flag with the attempt, so a recovery
+// item reconstructed after a lost queue item keeps it
+func (c *Client) markUncertain(ctx context.Context, bookingId, attemptID string) {
+	if attemptID == "" || c.mainRedis == nil || c.mainRedis.Client == nil {
 		return
 	}
 	sctx, cancel := detached(ctx, parkTimeout)
 	defer cancel()
-	if err := attempt.Save(sctx, c.mainRedis.Client, bookingId, attemptID, holdID(bookingData), c.now()); err != nil {
-		c.logger.Error().Err(err).Str("bookingId", bookingId).Msg("Failed to persist the payment attempt id")
+	if err := attempt.MarkUncertain(sctx, c.mainRedis.Client, bookingId, attemptID, c.now()); err != nil {
+		c.logger.Error().Err(err).Str("bookingId", bookingId).Msg("Failed to persist the uncertain-outcome flag")
 	}
 }
 

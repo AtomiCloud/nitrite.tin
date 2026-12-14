@@ -29,7 +29,7 @@ func TestRecycleExhaustedWhileWalletLowParksInsteadOfDuplicate(t *testing.T) {
 	c.walletLow = held
 
 	l := zerolog.Nop()
-	if err := c.recycleOrDuplicate(context.Background(), l, testBookingId, true); err != nil {
+	if err := c.recycleOrDuplicate(context.Background(), l, testBookingId, true, ""); err != nil {
 		t.Fatal(err)
 	}
 	if len(stub.duplicated) != 0 {
@@ -48,7 +48,7 @@ func TestRecycleWhileWalletLowStillRecycles(t *testing.T) {
 	c.walletLow = held
 
 	l := zerolog.Nop()
-	if err := c.recycleOrDuplicate(context.Background(), l, testBookingId, true); err != nil {
+	if err := c.recycleOrDuplicate(context.Background(), l, testBookingId, true, ""); err != nil {
 		t.Fatal(err)
 	}
 	if len(stub.recycled) != 1 || len(stub.duplicated) != 0 || len(stub.parked) != 0 {
@@ -91,7 +91,7 @@ func TestHoldFollowsTheSharedRedisFlag(t *testing.T) {
 	}
 	mr.Del(walletlow.Key)
 	l := zerolog.Nop()
-	if err := c.recycleOrDuplicate(ctx, l, testBookingId, true); err != nil {
+	if err := c.recycleOrDuplicate(ctx, l, testBookingId, true, ""); err != nil {
 		t.Fatal(err)
 	}
 	if len(stub.duplicated) != 1 {

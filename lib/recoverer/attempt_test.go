@@ -8,6 +8,7 @@ import (
 	"github.com/AtomiCloud/nitrite.tin/lib"
 	"github.com/AtomiCloud/nitrite.tin/lib/attempt"
 	"github.com/AtomiCloud/nitrite.tin/lib/otelredis"
+	"github.com/AtomiCloud/nitrite.tin/lib/zinc"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
 	"github.com/rs/zerolog"
@@ -155,5 +156,42 @@ func TestUncertainHoldRules(t *testing.T) {
 	}
 	if !c.uncertainHold(lib.RecoverDto{Uncertain: true, UncertainAt: "garbage"}) {
 		t.Error("an unparsable time must hold")
+	}
+}
+
+// (4) a reconstructed item (lost queue item) keeps the uncertain flag from the store
+func TestWithAttemptRestoresUncertainFlag(t *testing.T) {
+	c, closeSrv := conflictClient(t, &zincStub{t: t})
+	defer closeSrv()
+	rc := withRedis(t, c)
+	at := time.Now().Add(-2 * time.Minute)
+	_ = attempt.Save(context.Background(), rc, testBookingId, attemptA, "hold", time.Now())
+	_ = attempt.MarkUncertain(context.Background(), rc, testBookingId, attemptA, at)
+
+	got := c.withAttempt(context.Background(), lib.RecoverDto{BookingId: testBookingId})
+	if !got.Uncertain || got.UncertainAt == "" || !c.uncertainHold(got) {
+		t.Fatalf("uncertain flag lost: %+v", got)
+	}
+}
+
+// (5) an item of an older attempt is dropped before ANY zinc write
+func TestStaleAttemptItemIsDroppedWithoutZincWrites(t *testing.T) {
+	stub := &zincStub{t: t}
+	status := "Buying"
+	stub.bookingBody = &zinc.BookingRes{Principal: zinc.BookingPrincipalRes{Status: &status}}
+	c, closeSrv := conflictClient(t, stub)
+	defer closeSrv()
+	rc := withRedis(t, c)
+	attemptB := "99999999-2222-4333-8444-555555555555"
+	_ = attempt.Save(context.Background(), rc, testBookingId, attemptA, "hA", time.Now())
+	_ = attempt.Save(context.Background(), rc, testBookingId, attemptB, "hB", time.Now()) // B is current
+	dto := recoverDto()
+	dto.AttemptId = attemptA
+
+	if err := c.ProcessItem(context.Background(), dto); err != nil {
+		t.Fatalf("a stale item is dropped, not retried: %v", err)
+	}
+	if len(stub.recycled)+len(stub.completed)+len(stub.parked)+len(stub.duplicated) != 0 {
+		t.Fatalf("no zinc write allowed: %v %v %v %v", stub.recycled, stub.completed, stub.parked, stub.duplicated)
 	}
 }

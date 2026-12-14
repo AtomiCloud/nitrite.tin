@@ -101,6 +101,14 @@ type PendingRelease struct {
 	Attempts       int    `json:"attempts"`
 }
 
+// WithTracker wires the shutdown tracker: each hold being processed is tracked
+// so Redis stays open until its durable records (pending release, recovery
+// record) have been written
+func (c *Client) WithTracker(track func() func()) *Client {
+	c.track = track
+	return c
+}
+
 // WithPendingReleases wires the encryptor for the durable pending-release records
 func (c *Client) WithPendingReleases(enc encryptor.Encryptor[PendingRelease]) *Client {
 	c.pendEncr = enc
@@ -168,6 +176,9 @@ func (c *Client) removePending(ctx context.Context, member string) error {
 // A record whose cancel is unconfirmed stays queued and the drain loop retries
 // it. It reports whether the seat is confirmed released.
 func (c *Client) cleanupSeat(ctx context.Context, why string, latest, original ktmbTokens) bool {
+	if c.durableHook != nil {
+		c.durableHook()
+	}
 	first := tokensOr(latest, original)
 	wctx, wcancel := detached(ctx, cleanupWriteTimeout)
 	member, werr := c.addPending(wctx, PendingRelease{
