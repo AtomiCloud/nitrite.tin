@@ -40,6 +40,7 @@ func (state *State) Terminator(c *cli.Context) error {
 	term := terminator.NewTerminator(&k, &s, zClient, state.Logger, enricherConfig)
 	client := terminator.New(&term, &streamRedis, state.OtelConfigurator, termConfig, state.Logger, state.Psm)
 
+	state.MarkReady()
 	err = client.Start(ctx)
 	if err != nil {
 		state.Logger.Error().Err(err).Msg("Terminator failed")

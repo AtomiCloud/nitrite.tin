@@ -16,6 +16,7 @@ func (state *State) Cdc(c *cli.Context) error {
 
 	uniqueID := xid.New().String()
 
+	state.MarkReady()
 	err := cdc.Start(c.Context, uniqueID)
 	if err != nil {
 		return err

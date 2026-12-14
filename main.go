@@ -94,12 +94,16 @@ func main() {
 		Location:         loc,
 	}
 
+	// readiness is marked by each command after init; cleared first thing when termination starts
+	state.Ready = ready.NewGate(os.Getenv(ready.EnvFile))
+	state.Closers.OnStop(func() { _ = state.Ready.Stop() })
+
 	app := &cli.App{
 		Name: "nitrite-tin",
 		// fail closed before any command starts: local effect fence, then the cache clients it needs
 		Before: func(c *cli.Context) error {
 			command := c.Args().First()
-			if err := fence.Check(landscape, command, cfg.Ktmb.ApiUrl, os.Getenv); err != nil {
+			if err := fence.Check(landscape, command, cfg, cmds.RequiredCaches[command], os.Getenv); err != nil {
 				return err
 			}
 			return cfg.ValidateCaches(cmds.RequiredCaches[command]...)
@@ -297,15 +301,7 @@ func main() {
 	// and the process exits 0.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	// report not-ready the moment termination starts
-	go func() {
-		<-ctx.Done()
-		_ = ready.Clear(os.Getenv(ready.EnvFile))
-	}()
 	if err := shutdown.Run(ctx, shutdown.DefaultDrainBudget, &state.Closers, func(ctx context.Context) error {
-		if err := ready.Mark(os.Getenv(ready.EnvFile)); err != nil {
-			return err
-		}
 		return app.RunContext(ctx, os.Args)
 	}); err != nil {
 		log.Fatal(err)

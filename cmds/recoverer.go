@@ -57,6 +57,7 @@ func (state *State) Recoverer(c *cli.Context) error {
 		return err
 	}
 
+	state.MarkReady()
 	err = client.Start(c.Context)
 	if err != nil {
 		state.Logger.Error().Err(err).Msg("Recoverer failed")

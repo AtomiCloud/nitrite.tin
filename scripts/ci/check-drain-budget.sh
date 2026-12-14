@@ -3,8 +3,8 @@ set -euo pipefail
 
 # Asserts every rendered tin workload carries the drain budget, for EVERY distinct
 # landscape profile with the optional workloads switched on:
-#   Deployment/StatefulSet: grace 18, preStop, readiness; Deployment also 0/1 surge.
-#   CronJob (job pod template): grace 18, preStop.
+#   Deployment/StatefulSet/CronJob (job pod template): grace 18, preStop, readiness
+#   wiring (probe, ready file, emptyDir); Deployment also 0/1 surge.
 # Presence is asserted per kind so an empty selection cannot pass vacuously.
 # Scope: golang-chart workloads; the bitnami livecache subchart is excluded (TIN-08).
 
@@ -36,10 +36,14 @@ for landscape in lapras tauros pichu pikachu raichu; do
       | .metadata.name" - <<<"${rendered}")"
     [[ -z "${bad}" ]] || { echo "❌ ${landscape}: ${kind} missing grace 18 / preStop: ${bad}"; status=1; }
 
-    if [[ "${kind}" != "CronJob" ]]; then
-      bad="$(yq eval-all "${mine} | select(${pod}.spec.containers[0].readinessProbe == null) | .metadata.name" - <<<"${rendered}")"
-      [[ -z "${bad}" ]] || { echo "❌ ${landscape}: ${kind} missing readiness: ${bad}"; status=1; }
-    fi
+    # readiness: probe present, NITRITE_READY_FILE set, and the file's directory is a writable emptyDir
+    bad="$(yq eval-all "${mine}
+      | select(${pod}.spec.containers[0].readinessProbe == null
+            or ([${pod}.spec.containers[0].env[] | select(.name == \"NITRITE_READY_FILE\")] | length) != 1
+            or ([${pod}.spec.volumes[] | select(.name == \"nitrite-run\" and .emptyDir != null)] | length) != 1
+            or ([${pod}.spec.containers[0].volumeMounts[] | select(.name == \"nitrite-run\")] | length) != 1)
+      | .metadata.name" - <<<"${rendered}")"
+    [[ -z "${bad}" ]] || { echo "❌ ${landscape}: ${kind} readiness wiring (probe/file/emptyDir) missing: ${bad}"; status=1; }
 
     if [[ "${kind}" = "Deployment" ]]; then
       bad="$(yq eval-all "${mine}

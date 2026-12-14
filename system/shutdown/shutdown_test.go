@@ -1,10 +1,14 @@
 package shutdown
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"os/signal"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -57,11 +61,11 @@ func TestStuckWorkerIsAbandonedAfterBudgetAndDependenciesStillClose(t *testing.T
 	cancel()
 
 	// Act
-	err := Run(ctx, 20*time.Millisecond, reg, work)
+	err := Run(ctx, 200*time.Millisecond, reg, work)
 
 	// Assert
-	if err != nil {
-		t.Fatalf("budget exhaustion is still an orderly exit, got %v", err)
+	if !errors.Is(err, ErrDrainExhausted) {
+		t.Fatalf("an exhausted drain must be reported, got %v", err)
 	}
 	if !closed.Load() {
 		t.Fatal("dependencies must close even when the worker is stuck")
@@ -205,5 +209,190 @@ func TestSigtermIntegrationDrainsInFlightWorkThenCloses(t *testing.T) {
 	}
 	if !finished.Load() || !closed.Load() {
 		t.Fatalf("finished=%v closed=%v", finished.Load(), closed.Load())
+	}
+}
+
+func TestExhaustedDrainCancelsInFlightIOBeforeClosingResources(t *testing.T) {
+	// Arrange
+	ctx, cancel := context.WithCancel(context.Background())
+	var events []string
+	var mu sync.Mutex
+	record := func(e string) { mu.Lock(); events = append(events, e); mu.Unlock() }
+	reg := &Registry{}
+	reg.Add(func(context.Context) error { record("closed"); return nil })
+	started := make(chan struct{})
+	work := func(ctx context.Context) error {
+		inflight, done := InFlight(ctx)
+		defer done()
+		close(started)
+		<-ctx.Done() // consumers stop at the signal
+		record("consumers-stopped")
+		<-inflight.Done() // in-flight I/O only ends at drain exhaustion
+		record("inflight-cancelled")
+		return inflight.Err()
+	}
+	go func() { <-started; cancel() }()
+
+	// Act
+	err := Run(ctx, 200*time.Millisecond, reg, work)
+
+	// Assert
+	if !errors.Is(err, ErrDrainExhausted) {
+		t.Fatalf("expected exhausted drain, got %v", err)
+	}
+	want := "consumers-stopped,inflight-cancelled,closed"
+	if got := strings.Join(events, ","); got != want {
+		t.Fatalf("order = %s, want %s", got, want)
+	}
+}
+
+func TestInFlightSurvivesTheSignalWhenWorkFinishesInTime(t *testing.T) {
+	// Arrange
+	ctx, cancel := context.WithCancel(context.Background())
+	var survived atomic.Bool
+	started := make(chan struct{})
+	work := func(ctx context.Context) error {
+		inflight, done := InFlight(ctx)
+		defer done()
+		close(started)
+		<-ctx.Done()
+		time.Sleep(30 * time.Millisecond)
+		survived.Store(inflight.Err() == nil)
+		return nil
+	}
+	go func() { <-started; cancel() }()
+
+	// Act
+	err := Run(ctx, time.Second, &Registry{}, work)
+
+	// Assert
+	if err != nil || !survived.Load() {
+		t.Fatalf("err=%v survived=%v", err, survived.Load())
+	}
+}
+
+func TestInFlightOutsideRunReturnsTheContext(t *testing.T) {
+	// Arrange
+	ctx := context.Background()
+
+	// Act
+	got, done := InFlight(ctx)
+	defer done()
+
+	// Assert
+	if got != ctx {
+		t.Fatal("outside Run the context must be unchanged")
+	}
+}
+
+func TestStopHooksRunBeforeTheDrain(t *testing.T) {
+	// Arrange
+	ctx, cancel := context.WithCancel(context.Background())
+	var order []string
+	reg := &Registry{}
+	reg.OnStop(func() { order = append(order, "stop-hook") })
+	started := make(chan struct{})
+	work := func(ctx context.Context) error {
+		close(started)
+		<-ctx.Done()
+		order = append(order, "worker")
+		return nil
+	}
+	go func() { <-started; cancel() }()
+
+	// Act
+	err := Run(ctx, time.Second, reg, work)
+
+	// Assert
+	if err != nil || strings.Join(order, ",") != "stop-hook,worker" {
+		t.Fatalf("err=%v order=%v", err, order)
+	}
+}
+
+// Process-signal fixture: re-executes the test binary as a real process, sends
+// it a real SIGTERM and checks the ordering it prints and its exit status.
+func TestMain(m *testing.M) {
+	if mode := os.Getenv("SHUTDOWN_FIXTURE"); mode != "" {
+		os.Exit(runFixture(mode))
+	}
+	os.Exit(m.Run())
+}
+
+func runFixture(mode string) int {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
+	defer stop()
+	say := func(s string) { os.Stdout.WriteString(s + "\n") }
+	reg := &Registry{}
+	reg.OnStop(func() { say("not-ready") })
+	reg.Add(func(context.Context) error { say("redis-closed"); return nil })
+	err := Run(ctx, 600*time.Millisecond, reg, func(ctx context.Context) error {
+		inflight, done := InFlight(ctx)
+		defer done()
+		say("ready")
+		<-ctx.Done()
+		say("consumers-stopped")
+		if mode == "stuck" {
+			<-make(chan struct{}) // never returns
+		}
+		time.Sleep(100 * time.Millisecond) // in-flight item finishes
+		if inflight.Err() == nil {
+			say("inflight-finished")
+		}
+		return ctx.Err()
+	})
+	if err != nil {
+		say("error: " + err.Error())
+		return 3
+	}
+	say("exit-0")
+	return 0
+}
+
+func runProcess(t *testing.T, mode string) (lines []string, exit int) {
+	t.Helper()
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), "SHUTDOWN_FIXTURE="+mode)
+	out, _ := cmd.StdoutPipe()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	sc := bufio.NewScanner(out)
+	for sc.Scan() {
+		line := sc.Text()
+		lines = append(lines, line)
+		if line == "ready" {
+			_ = cmd.Process.Signal(syscall.SIGTERM)
+		}
+	}
+	err := cmd.Wait()
+	exit = 0
+	if ee, ok := err.(*exec.ExitError); ok {
+		exit = ee.ExitCode()
+	}
+	return lines, exit
+}
+
+func TestProcessSignalGracefulOrdering(t *testing.T) {
+	// Arrange / Act
+	lines, exit := runProcess(t, "graceful")
+
+	// Assert
+	want := "ready,not-ready,consumers-stopped,inflight-finished,redis-closed,exit-0"
+	if got := strings.Join(lines, ","); got != want || exit != 0 {
+		t.Fatalf("lines=%s exit=%d, want %s exit 0", got, exit, want)
+	}
+}
+
+func TestProcessSignalStuckWorkerReportsExhaustedDrainAndStillCloses(t *testing.T) {
+	// Arrange / Act
+	lines, exit := runProcess(t, "stuck")
+
+	// Assert
+	joined := strings.Join(lines, ",")
+	if exit != 3 || !strings.Contains(joined, "redis-closed") || !strings.Contains(joined, "error: drain budget exhausted") {
+		t.Fatalf("lines=%s exit=%d", joined, exit)
+	}
+	if strings.Index(joined, "not-ready") > strings.Index(joined, "consumers-stopped") {
+		t.Fatalf("not-ready must precede the drain: %s", joined)
 	}
 }

@@ -49,6 +49,7 @@ func (state *State) Loginer(c *cli.Context) error {
 	// The pool is reconciled once on startup. The golang-chart only renders a
 	// Deployment (a process that exits would restart-loop), so idle here until
 	// the pod is signalled. Restart the deployment to re-sync after a config change.
+	state.MarkReady()
 	state.Logger.Info().Msg("Loginer complete; pool synced. Idling until shutdown (restart to re-sync)")
 	<-ctx.Done()
 	state.Logger.Info().Msg("Loginer shutting down")

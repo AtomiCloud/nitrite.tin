@@ -56,6 +56,7 @@ func (state *State) KtmbCostBackfill(c *cli.Context) error {
 		PageSize:    c.Int("page-size"),
 		SleepBuffer: time.Duration(buyerConfig.SleepBuffer) * time.Second,
 	})
+	state.MarkReady()
 	summary, err := client.Run(c.Context)
 	state.Logger.Info().
 		Int("fetched", summary.Fetched).

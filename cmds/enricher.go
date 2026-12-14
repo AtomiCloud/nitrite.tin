@@ -35,6 +35,7 @@ func (state *State) Enricher(c *cli.Context) error {
 	en := enricher.NewEnricher(&client, trigger, state.Logger, encr, &mainRedis, &streamRedis,
 		state.Config.Enricher, state.Config.Stream, state.Psm, ch, state.OtelConfigurator, counterReader)
 
+	state.MarkReady()
 	err := en.Start(ctx, uniqueID)
 	if err != nil {
 		state.Logger.Error().Err(err).Msg("Enricher failed")
