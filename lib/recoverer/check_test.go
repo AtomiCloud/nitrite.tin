@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/AtomiCloud/snatcherseal-tin/lib/zinc"
+	"github.com/AtomiCloud/nitrite.tin/lib/zinc"
 	"github.com/google/uuid"
 )
 

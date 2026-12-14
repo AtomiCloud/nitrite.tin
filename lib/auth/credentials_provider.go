@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/AtomiCloud/snatcherseal-tin/system/config"
+	"github.com/AtomiCloud/nitrite.tin/system/config"
 )
 
 // CredentialsProvider injects a bearer token into outbound requests.

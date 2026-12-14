@@ -10,10 +10,10 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/AtomiCloud/snatcherseal-tin/lib"
-	"github.com/AtomiCloud/snatcherseal-tin/lib/buyer"
-	"github.com/AtomiCloud/snatcherseal-tin/lib/ktmb"
-	"github.com/AtomiCloud/snatcherseal-tin/lib/zinc"
+	"github.com/AtomiCloud/nitrite.tin/lib"
+	"github.com/AtomiCloud/nitrite.tin/lib/buyer"
+	"github.com/AtomiCloud/nitrite.tin/lib/ktmb"
+	"github.com/AtomiCloud/nitrite.tin/lib/zinc"
 	"github.com/google/uuid"
 )
 

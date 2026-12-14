@@ -114,7 +114,7 @@ withdrawer:
 
 app:
   landscape: lapras
-  platform: snatcherseal
+  platform: nitrite
   service: tin
   module: cdc
   version: 1.0.0
@@ -183,7 +183,7 @@ poller:
   generationKey: 'ktmb:poller-generation'
   minGenerationSeconds: 55
   pollee:
-    namespace: 'snatcherseal'
+    namespace: 'nitrite'
     image: ''
     version: ''
     secretRef: ''

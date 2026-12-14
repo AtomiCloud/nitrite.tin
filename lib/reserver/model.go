@@ -1,7 +1,7 @@
 package reserver
 
 import (
-	"github.com/AtomiCloud/snatcherseal-tin/lib/enricher"
+	"github.com/AtomiCloud/nitrite.tin/lib/enricher"
 )
 
 type Count map[string]map[string]map[string]int

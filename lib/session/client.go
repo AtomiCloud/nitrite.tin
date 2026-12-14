@@ -6,9 +6,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/AtomiCloud/snatcherseal-tin/lib/encryptor"
-	"github.com/AtomiCloud/snatcherseal-tin/lib/ktmb"
-	"github.com/AtomiCloud/snatcherseal-tin/lib/otelredis"
+	"github.com/AtomiCloud/nitrite.tin/lib/encryptor"
+	"github.com/AtomiCloud/nitrite.tin/lib/ktmb"
+	"github.com/AtomiCloud/nitrite.tin/lib/otelredis"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"github.com/rs/zerolog"

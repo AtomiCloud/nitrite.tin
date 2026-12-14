@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/AtomiCloud/snatcherseal-tin/lib/ktmb"
+	"github.com/AtomiCloud/nitrite.tin/lib/ktmb"
 )
 
 const ktmbDateTimeLayout = "2006-01-02T15:04:05"

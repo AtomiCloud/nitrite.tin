@@ -8,7 +8,7 @@ tin calls **zinc** with a Logto access token obtained via OAuth2 `client_credent
 `POST <tokenEndpoint>` with `Authorization: Basic base64(clientId:clientSecret)`,
 `Content-Type: application/x-www-form-urlencoded`, body
 `grant_type=client_credentials&resource=<resource>` + `scope=<scopes>`.
-Local defaults: endpoint `http://localhost:3001/oidc/token`, resource `https://api.snatcherseal.local`,
+Local defaults: endpoint `http://localhost:3001/oidc/token`, resource `https://api.nitrite.local`,
 issuer `http://localhost:3001/oidc`. **Scope defaults to `tin`**: the Logto M2M role `tin` owns the zinc API permission `tin`, and the token customizer maps the final token scope `tin` to `roles:["tin"]` (revoke the role and new tokens carry no roles).
 
 ## Behaviour
@@ -31,22 +31,22 @@ File keys `auth.logto.{tokenEndpoint,clientId,clientSecret,resource,scopes,timeo
 
 | env | meaning |
 |---|---|
-| `SNATCHERSEAL_AUTH__TOKEN_ENDPOINT` | token URL |
-| `SNATCHERSEAL_AUTH__CLIENT_ID` | M2M app id |
-| `SNATCHERSEAL_AUTH__CLIENT_SECRET` | M2M app secret (secret store only) |
-| `SNATCHERSEAL_AUTH__RESOURCE` | API resource indicator |
-| `SNATCHERSEAL_AUTH__SCOPES` | space-separated scopes, default `tin` |
-| `SNATCHERSEAL_AUTH__TIMEOUT_SECONDS` | HTTP timeout |
+| `NITRITE_AUTH__TOKEN_ENDPOINT` | token URL |
+| `NITRITE_AUTH__CLIENT_ID` | M2M app id |
+| `NITRITE_AUTH__CLIENT_SECRET` | M2M app secret (secret store only) |
+| `NITRITE_AUTH__RESOURCE` | API resource indicator |
+| `NITRITE_AUTH__SCOPES` | space-separated scopes, default `tin` |
+| `NITRITE_AUTH__TIMEOUT_SECONDS` | HTTP timeout |
 
 Local run: map the zinc seed `.env` values `LOGTO_TIN_CLIENT_ID` / `LOGTO_TIN_CLIENT_SECRET` to
-`SNATCHERSEAL_AUTH__CLIENT_ID` / `SNATCHERSEAL_AUTH__CLIENT_SECRET`. Never commit them.
+`NITRITE_AUTH__CLIENT_ID` / `NITRITE_AUTH__CLIENT_SECRET`. Never commit them.
 
 ## Deployment wiring
 
-- `infra/consumer_chart` renders optional `secretKeyRef` env for all six `SNATCHERSEAL_AUTH__*`
+- `infra/consumer_chart` renders optional `secretKeyRef` env for all six `NITRITE_AUTH__*`
   variables (values `logtoAuth.{enabled,secretName,keys}`; secret defaults to `envFromSecret`, i.e. the
   Infisical/ExternalSecret-synced secret). Real values live only in that secret
-  (keys `SNATCHERSEAL_AUTH__CLIENT_ID` / `__CLIENT_SECRET` are the required ones); non-secret defaults are in
+  (keys `NITRITE_AUTH__CLIENT_ID` / `__CLIENT_SECRET` are the required ones); non-secret defaults are in
   `app/settings.*.yaml` (`auth.logto.*`). Nothing secret is written to the chart.
 - The poller's helium Jobs (`lib/poller/job.go`) get the same six variables as optional `secretKeyRef`s
   from `poller.pollee.authSecretRef` (default `poller.pollee.secretRef`, the helium secret).

@@ -1,11 +1,11 @@
 package cmds
 
 import (
-	"github.com/AtomiCloud/snatcherseal-tin/lib/count"
-	"github.com/AtomiCloud/snatcherseal-tin/lib/encryptor"
-	"github.com/AtomiCloud/snatcherseal-tin/lib/otelredis"
-	"github.com/AtomiCloud/snatcherseal-tin/lib/poller"
-	"github.com/AtomiCloud/snatcherseal-tin/lib/pool"
+	"github.com/AtomiCloud/nitrite.tin/lib/count"
+	"github.com/AtomiCloud/nitrite.tin/lib/encryptor"
+	"github.com/AtomiCloud/nitrite.tin/lib/otelredis"
+	"github.com/AtomiCloud/nitrite.tin/lib/poller"
+	"github.com/AtomiCloud/nitrite.tin/lib/pool"
 	"github.com/rs/xid"
 	"github.com/urfave/cli/v2"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"

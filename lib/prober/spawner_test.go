@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/AtomiCloud/snatcherseal-tin/lib/count"
-	"github.com/AtomiCloud/snatcherseal-tin/system/config"
+	"github.com/AtomiCloud/nitrite.tin/lib/count"
+	"github.com/AtomiCloud/nitrite.tin/system/config"
 	"github.com/rs/zerolog"
 )
 

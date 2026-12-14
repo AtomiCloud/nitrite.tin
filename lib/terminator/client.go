@@ -3,9 +3,9 @@ package terminator
 import (
 	"context"
 	"encoding/json"
-	"github.com/AtomiCloud/snatcherseal-tin/lib/otelredis"
-	"github.com/AtomiCloud/snatcherseal-tin/system/config"
-	"github.com/AtomiCloud/snatcherseal-tin/system/telemetry"
+	"github.com/AtomiCloud/nitrite.tin/lib/otelredis"
+	"github.com/AtomiCloud/nitrite.tin/system/config"
+	"github.com/AtomiCloud/nitrite.tin/system/telemetry"
 	"github.com/rs/zerolog"
 	"go.opentelemetry.io/otel"
 	"math"

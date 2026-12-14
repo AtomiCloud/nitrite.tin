@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/AtomiCloud/snatcherseal-tin/system/config"
+	"github.com/AtomiCloud/nitrite.tin/system/config"
 )
 
 const secret = "s3cr3t-value"
@@ -21,7 +21,7 @@ const secret = "s3cr3t-value"
 func cfgFor(u string) config.LogtoConfig {
 	return config.LogtoConfig{
 		TokenEndpoint: u, ClientId: "cid", ClientSecret: secret,
-		Resource: "https://api.snatcherseal.local", Scopes: "tin", TimeoutSeconds: 2,
+		Resource: "https://api.nitrite.local", Scopes: "tin", TimeoutSeconds: 2,
 	}
 }
 
@@ -58,7 +58,7 @@ func TestRequestShapeAndBearer(t *testing.T) {
 	if gotAuth != want {
 		t.Fatalf("basic auth: %q", gotAuth)
 	}
-	if form.Get("grant_type") != "client_credentials" || form.Get("resource") != "https://api.snatcherseal.local" {
+	if form.Get("grant_type") != "client_credentials" || form.Get("resource") != "https://api.nitrite.local" {
 		t.Fatalf("form: %v", form)
 	}
 	if form.Get("client_secret") != "" {

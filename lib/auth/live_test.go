@@ -17,7 +17,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/AtomiCloud/snatcherseal-tin/system/config"
+	"github.com/AtomiCloud/nitrite.tin/system/config"
 )
 
 func seedEnv(t *testing.T) map[string]string {

@@ -2,12 +2,12 @@ package enricher
 
 import (
 	"context"
-	"github.com/AtomiCloud/snatcherseal-tin/lib"
-	"github.com/AtomiCloud/snatcherseal-tin/lib/count"
-	"github.com/AtomiCloud/snatcherseal-tin/lib/encryptor"
-	"github.com/AtomiCloud/snatcherseal-tin/lib/otelredis"
-	"github.com/AtomiCloud/snatcherseal-tin/system/config"
-	"github.com/AtomiCloud/snatcherseal-tin/system/telemetry"
+	"github.com/AtomiCloud/nitrite.tin/lib"
+	"github.com/AtomiCloud/nitrite.tin/lib/count"
+	"github.com/AtomiCloud/nitrite.tin/lib/encryptor"
+	"github.com/AtomiCloud/nitrite.tin/lib/otelredis"
+	"github.com/AtomiCloud/nitrite.tin/system/config"
+	"github.com/AtomiCloud/nitrite.tin/system/telemetry"
 	"github.com/rs/zerolog"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/trace"

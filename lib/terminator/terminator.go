@@ -7,9 +7,9 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/AtomiCloud/snatcherseal-tin/lib/ktmb"
-	"github.com/AtomiCloud/snatcherseal-tin/lib/zinc"
-	"github.com/AtomiCloud/snatcherseal-tin/system/config"
+	"github.com/AtomiCloud/nitrite.tin/lib/ktmb"
+	"github.com/AtomiCloud/nitrite.tin/lib/zinc"
+	"github.com/AtomiCloud/nitrite.tin/system/config"
 	openapi_types "github.com/deepmap/oapi-codegen/pkg/types"
 	"github.com/rs/zerolog"
 )

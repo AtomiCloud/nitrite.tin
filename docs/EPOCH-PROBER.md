@@ -74,8 +74,8 @@ group) — and each Job expires by its own deadline:
         fan out `fanout` (default 1) copies of each group:
           JOBS THIS EPOCH = breadth × fanout
         create each Job "tin-prober-<E>-<shard>-<f>"   ← deterministic (idempotent; 409 = ok)
-          image: snatcherseal-tin (same image as every module)
-          cmd: /app/snatcherseal-tin prober
+          image: nitrite-tin (same image as every module)
+          cmd: /app/nitrite-tin prober
                -d '[{dir,date,time,needed}, ...]'      (THIS shard's slots ONLY)
                -i <jobMinutes × 60>                    (probe deadline; default 120 s)
           backoffLimit: 0, TTLSecondsAfterFinished: 300, no ephemeral ownerRef

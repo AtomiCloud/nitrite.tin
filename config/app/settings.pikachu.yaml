@@ -13,7 +13,7 @@ auth:
     tokenEndpoint: 'http://localhost:3001/oidc/token'
     clientId: ''
     clientSecret: ''
-    resource: 'https://api.snatcherseal.local'
+    resource: 'https://api.nitrite.local'
     scopes: 'tin'
     timeoutSeconds: 10
 
@@ -32,8 +32,8 @@ cdc:
 poller:
   backoffLimit: 3
   pollee:
-    namespace: 'snatcherseal'
-    image: 'ghcr.io/atomicloud/snatcherseal.helium/snatcherseal-helium'
+    namespace: 'nitrite'
+    image: 'ghcr.io/atomicloud/nitrite.helium/nitrite-helium'
     version: '1.9.2'
     secretRef: 'helium'
     configRef: 'helium-pollee-config'

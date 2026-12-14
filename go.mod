@@ -1,4 +1,4 @@
-module github.com/AtomiCloud/snatcherseal-tin
+module github.com/AtomiCloud/nitrite.tin
 
 go 1.21.4
 
