@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/AtomiCloud/snatcherseal-tin/lib"
-	"github.com/AtomiCloud/snatcherseal-tin/lib/zinc"
+	"github.com/AtomiCloud/nitrite.tin/lib"
+	"github.com/AtomiCloud/nitrite.tin/lib/zinc"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 )

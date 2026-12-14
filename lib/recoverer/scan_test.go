@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/AtomiCloud/snatcherseal-tin/lib/ktmb"
+	"github.com/AtomiCloud/nitrite.tin/lib/ktmb"
 )
 
 func sgLoc(t *testing.T) *time.Location {

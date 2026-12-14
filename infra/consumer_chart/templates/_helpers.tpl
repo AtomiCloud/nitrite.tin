@@ -94,8 +94,8 @@ Create the name of the service account to use
 {{- end }}
 {{- if and .Values.logtoAuth.enabled $secret }}
 {{- range $name, $key := .Values.logtoAuth.keys }}
-{{- if not (hasKey $explicit (printf "SNATCHERSEAL_AUTH__%s" $name)) }}
-- name: SNATCHERSEAL_AUTH__{{ $name }}
+{{- if not (hasKey $explicit (printf "NITRITE_AUTH__%s" $name)) }}
+- name: NITRITE_AUTH__{{ $name }}
   valueFrom:
     secretKeyRef:
       name: {{ $secret | quote }}

@@ -30,9 +30,9 @@ A Chart to deploy Golang Microservice
 | imagePullSecrets | list | `[]` |  |
 | jobRbac.annotations | object | `{}` |  |
 | jobRbac.create | bool | `false` |  |
-| logtoAuth | object | `{"enabled":true,"keys":{"CLIENT_ID":"SNATCHERSEAL_AUTH__CLIENT_ID","CLIENT_SECRET":"SNATCHERSEAL_AUTH__CLIENT_SECRET","RESOURCE":"SNATCHERSEAL_AUTH__RESOURCE","SCOPES":"SNATCHERSEAL_AUTH__SCOPES","TIMEOUT_SECONDS":"SNATCHERSEAL_AUTH__TIMEOUT_SECONDS","TOKEN_ENDPOINT":"SNATCHERSEAL_AUTH__TOKEN_ENDPOINT"},"secretName":""}` | Logto M2M auth wiring (SNATCHERSEAL_AUTH__*). Values are referenced from a Secret, never written here. Non-secret defaults live in app/settings.*.yaml (auth.logto.*). |
+| logtoAuth | object | `{"enabled":true,"keys":{"CLIENT_ID":"NITRITE_AUTH__CLIENT_ID","CLIENT_SECRET":"NITRITE_AUTH__CLIENT_SECRET","RESOURCE":"NITRITE_AUTH__RESOURCE","SCOPES":"NITRITE_AUTH__SCOPES","TIMEOUT_SECONDS":"NITRITE_AUTH__TIMEOUT_SECONDS","TOKEN_ENDPOINT":"NITRITE_AUTH__TOKEN_ENDPOINT"},"secretName":""}` | Logto M2M auth wiring (NITRITE_AUTH__*). Values are referenced from a Secret, never written here. Non-secret defaults live in app/settings.*.yaml (auth.logto.*). |
 | logtoAuth.enabled | bool | `true` | Render explicit secretKeyRef env (optional keys). The same variables are also picked up by envFromSecret when the secret carries them. |
-| logtoAuth.keys | object | `{"CLIENT_ID":"SNATCHERSEAL_AUTH__CLIENT_ID","CLIENT_SECRET":"SNATCHERSEAL_AUTH__CLIENT_SECRET","RESOURCE":"SNATCHERSEAL_AUTH__RESOURCE","SCOPES":"SNATCHERSEAL_AUTH__SCOPES","TIMEOUT_SECONDS":"SNATCHERSEAL_AUTH__TIMEOUT_SECONDS","TOKEN_ENDPOINT":"SNATCHERSEAL_AUTH__TOKEN_ENDPOINT"}` | Secret key per variable (override to match a differently named secret) |
+| logtoAuth.keys | object | `{"CLIENT_ID":"NITRITE_AUTH__CLIENT_ID","CLIENT_SECRET":"NITRITE_AUTH__CLIENT_SECRET","RESOURCE":"NITRITE_AUTH__RESOURCE","SCOPES":"NITRITE_AUTH__SCOPES","TIMEOUT_SECONDS":"NITRITE_AUTH__TIMEOUT_SECONDS","TOKEN_ENDPOINT":"NITRITE_AUTH__TOKEN_ENDPOINT"}` | Secret key per variable (override to match a differently named secret) |
 | logtoAuth.secretName | string | `""` | Secret name; empty = envFromSecret |
 | nameOverride | string | `""` |  |
 | nodeSelector | object | `{}` |  |
@@ -46,7 +46,7 @@ A Chart to deploy Golang Microservice
 | serviceAccount.name | string | `""` |  |
 | serviceTree.landscape | string | `"lapras"` |  |
 | serviceTree.module | string | `"consumer"` |  |
-| serviceTree.platform | string | `"snatcherseal"` |  |
+| serviceTree.platform | string | `"nitrite"` |  |
 | serviceTree.service | string | `"tin"` |  |
 | stateful | bool | `false` |  |
 | tolerations | list | `[]` |  |

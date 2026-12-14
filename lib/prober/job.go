@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/AtomiCloud/snatcherseal-tin/system/config"
+	"github.com/AtomiCloud/nitrite.tin/system/config"
 	"github.com/rs/zerolog"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -48,7 +48,7 @@ func (c *JobCreator) Create(ctx context.Context, epoch int64, shard, fanout int,
 	name := JobName(epoch, shard, fanout)
 	container := c.container.DeepCopy()
 	container.Name = "prober"
-	container.Command = []string{"/app/snatcherseal-tin", "prober"}
+	container.Command = []string{"/app/nitrite-tin", "prober"}
 	container.Args = []string{"--data", string(data), "--interval", fmt.Sprint(c.jobMinutes * 60), "--epoch", fmt.Sprint(epoch), "--job", name}
 	container.LivenessProbe = nil
 	container.ReadinessProbe = nil
@@ -79,7 +79,7 @@ func (c *JobCreator) Create(ctx context.Context, epoch int64, shard, fanout int,
 		"atomi.cloud/service":            c.app.Service,
 		"atomi.cloud/module":             "prober",
 		"atomi.cloud/layer":              "2",
-		"snatcherseal.atomi.cloud/epoch": fmt.Sprint(epoch),
+		"nitrite.atomi.cloud/epoch": fmt.Sprint(epoch),
 	}
 	backoff := int32(0)
 	ttl := int32(300)

@@ -1,11 +1,11 @@
 version: '3'
 
 vars:
-  PLATFORM: snatcherseal
+  PLATFORM: nitrite
   SERVICE: zinc
 
   CHART_PATH: infra/root_chart
-  RELEASE_NAME: snatcherseal-zinc
+  RELEASE_NAME: nitrite-zinc
 
 includes:
   helm: Taskfile.helm.yml
@@ -52,7 +52,7 @@ tasks:
       - task: util:latest-oci
         vars:
           NAME: zinc
-          OCI: ghcr.io/atomicloud/snatcherseal.zinc/root-chart
+          OCI: ghcr.io/atomicloud/nitrite.zinc/root-chart
   process-proxy:
     desc: Process proxy from webshare
     cmds:

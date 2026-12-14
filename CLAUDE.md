@@ -4,9 +4,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What This Is
 
-**SnatcherSeal** is a KTMB (Malaysian railway) train-ticket booking automation platform for
+**Nitrite** (customer brand: SnatcherSeal) is a KTMB (Malaysian railway) train-ticket booking automation platform for
 Singapore↔Malaysia routes. It is composed of four sibling services under
-`platforms/snatcherseal/`:
+`platforms/nitrite/`:
 
 - **zinc** — .NET 8 backend API (bookings, payments, wallets). The system of record.
 - **tin** — _this repo_. Go CLI that orchestrates the automated booking pipeline.
@@ -42,7 +42,7 @@ and reports completed bookings back to `zinc`.
 
 ### Build & Development
 
-- `pls build` - Build the binary. **Output is `bin/snatcherseal-zinc`**, not `snatcherseal-tin` —
+- `pls build` - Build the binary. **Output is `bin/nitrite-zinc`**, not `nitrite-tin` —
   the `Taskfile.yaml` `SERVICE` var is still `zinc`, a scaffolding leftover from when this
   repo was copied from `zinc`. The app's real identity is `service: tin` (see `config/app/settings.yaml`).
 - `pls setup` - Setup the repository (runs `scripts/local/secrets.sh`, then `go mod tidy`)
@@ -85,7 +85,7 @@ built once in `main.go` and passed to every command.
 The booking pipeline (stages 1→6):
 
 1. **cdc** (`lib/cdc`) — Pipeline entry point. Polls `zinc` for current booking counts,
-   stores them in Redis key `snatcherseal.tin:count`, and emits a signal on the **`Update`**
+   stores them in Redis key `nitrite.tin:count`, and emits a signal on the **`Update`**
    stream to wake downstream stages.
 2. **poller** (`lib/poller`) — Triggered by cron (`@every 1m`), the `Update` stream, or
    manual resend. Creates **helium** pollee **Kubernetes Jobs** to scrape availability for
@@ -145,7 +145,7 @@ Operational / utility subcommands:
 
 - **lib/auth** — Logto OAuth2 `client_credentials` provider (Basic client auth, `resource`, `scope` (default `tin`)
   form fields, token cached until 30s before expiry, single-flight refresh, request timeout, errors never
-  contain secrets). Env overlay `SNATCHERSEAL_AUTH__{TOKEN_ENDPOINT,CLIENT_ID,CLIENT_SECRET,RESOURCE,SCOPES,TIMEOUT_SECONDS}`
+  contain secrets). Env overlay `NITRITE_AUTH__{TOKEN_ENDPOINT,CLIENT_ID,CLIENT_SECRET,RESOURCE,SCOPES,TIMEOUT_SECONDS}`
   (config keys `auth.logto.*`). Zinc reads the `roles` claim; the M2M app needs the `tin` role. `RequestEditor()` injects
   a Bearer header on outbound HTTP.
 - **lib/ktmb** — Hand-written HTTP client for the KTMB API (login, search, trip, reserve,

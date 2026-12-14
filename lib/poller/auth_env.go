@@ -8,12 +8,12 @@ import (
 // Each maps to a key of the same name in the helium secret; all are optional so
 // a missing key falls back to the mounted config file (auth.logto.*).
 var authEnvVars = []string{
-	"SNATCHERSEAL_AUTH__TOKEN_ENDPOINT",
-	"SNATCHERSEAL_AUTH__CLIENT_ID",
-	"SNATCHERSEAL_AUTH__CLIENT_SECRET",
-	"SNATCHERSEAL_AUTH__RESOURCE",
-	"SNATCHERSEAL_AUTH__SCOPES",
-	"SNATCHERSEAL_AUTH__TIMEOUT_SECONDS",
+	"NITRITE_AUTH__TOKEN_ENDPOINT",
+	"NITRITE_AUTH__CLIENT_ID",
+	"NITRITE_AUTH__CLIENT_SECRET",
+	"NITRITE_AUTH__RESOURCE",
+	"NITRITE_AUTH__SCOPES",
+	"NITRITE_AUTH__TIMEOUT_SECONDS",
 }
 
 // authEnv builds secretKeyRef env entries for the helium Job. Secret values
@@ -36,7 +36,7 @@ func authEnv(secretName string) []v1.EnvVar {
 	return out
 }
 
-// authSecretRef is the secret holding SNATCHERSEAL_AUTH__* for helium Jobs:
+// authSecretRef is the secret holding NITRITE_AUTH__* for helium Jobs:
 // pollee.authSecretRef, defaulting to pollee.secretRef.
 func (h HeliumJobCreator) authSecretRef() string {
 	if h.authSecret != "" {

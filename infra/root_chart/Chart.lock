@@ -39,10 +39,10 @@ dependencies:
   repository: oci://ghcr.io/atomicloud/sulfoxide.bromine
   version: 1.8.0
 - name: root-chart
-  repository: oci://ghcr.io/atomicloud/nitroso.zinc
+  repository: oci://ghcr.io/atomicloud/nitrite.zinc
   version: 1.18.0
 - name: root-chart
-  repository: oci://ghcr.io/atomicloud/nitroso.helium
+  repository: oci://ghcr.io/atomicloud/nitrite.helium
   version: 1.9.3
 digest: sha256:9c71f55f090d3705740ab6bec30bcb6ed049628227bacfd06bbf4949d4b675b3
 generated: "2026-10-09T23:57:23.468662805Z"

@@ -84,7 +84,7 @@ spawner:
   serviceTree:
     landscape: *landscape
   image:
-    repository: ghcr.io/atomicloud/snatcherseal.tin/snatcherseal-tin
+    repository: ghcr.io/atomicloud/nitrite.tin/nitrite-tin
   imagePullSecrets: []
   podSecurityContext:
     runAsUser: 1000
@@ -165,7 +165,7 @@ zinc:
       enabled: true
       className: traefik
       hosts:
-        - host: api.zinc.snatcherseal.lapras.lvh.me
+        - host: api.zinc.nitrite.lapras.lvh.me
           paths:
             - path: /
               pathType: ImplementationSpecific

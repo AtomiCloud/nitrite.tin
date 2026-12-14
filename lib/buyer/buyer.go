@@ -2,7 +2,7 @@ package buyer
 
 import (
 	"fmt"
-	"github.com/AtomiCloud/snatcherseal-tin/lib/ktmb"
+	"github.com/AtomiCloud/nitrite.tin/lib/ktmb"
 	"github.com/rs/zerolog"
 	"strings"
 	"time"

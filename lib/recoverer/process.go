@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/AtomiCloud/snatcherseal-tin/lib"
-	"github.com/AtomiCloud/snatcherseal-tin/lib/buyer"
-	"github.com/AtomiCloud/snatcherseal-tin/lib/zinc"
+	"github.com/AtomiCloud/nitrite.tin/lib"
+	"github.com/AtomiCloud/nitrite.tin/lib/buyer"
+	"github.com/AtomiCloud/nitrite.tin/lib/zinc"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 )

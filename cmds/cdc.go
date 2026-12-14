@@ -1,8 +1,8 @@
 package cmds
 
 import (
-	"github.com/AtomiCloud/snatcherseal-tin/lib/cdc"
-	"github.com/AtomiCloud/snatcherseal-tin/lib/otelredis"
+	"github.com/AtomiCloud/nitrite.tin/lib/cdc"
+	"github.com/AtomiCloud/nitrite.tin/lib/otelredis"
 	"github.com/rs/xid"
 	"github.com/urfave/cli/v2"
 )

@@ -276,7 +276,7 @@ type PolleeConfig struct {
 	Image     string
 	Version   string
 	SecretRef string
-	// AuthSecretRef optionally names a different secret for SNATCHERSEAL_AUTH__* (default SecretRef)
+	// AuthSecretRef optionally names a different secret for NITRITE_AUTH__* (default SecretRef)
 	AuthSecretRef string
 	ConfigRef     string
 }
