@@ -47,7 +47,10 @@ with packages;
   ];
 
   ci = [
-
+    pls
+    git
+    helm
+    skopeo
   ];
 
   releaser = [
