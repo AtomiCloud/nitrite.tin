@@ -1,24 +1,25 @@
 package config
 
 type RootConfig struct {
-	Cache      map[string]CacheConfig
-	App        AppConfig
-	Otel       OtelConfig
-	Cdc        CdcConfig
-	Stream     StreamConfig
-	Auth       AuthConfig
-	Poller     PollerConfig
-	Prober     ProberConfig
-	Reserver   ReserverConfig
-	Encryptor  EncryptorConfig
-	Enricher   EnricherConfig
-	Ktmb       KtmbConfig
-	Buyer      BuyerConfig
-	Terminator TerminatorConfig
-	Recoverer  RecovererConfig
-	Withdrawer WithdrawerConfig
-	Buffer     BufferConfig
-	Pool       PoolConfig
+	ErrorPortal ErrorPortalConfig
+	Cache       map[string]CacheConfig
+	App         AppConfig
+	Otel        OtelConfig
+	Cdc         CdcConfig
+	Stream      StreamConfig
+	Auth        AuthConfig
+	Poller      PollerConfig
+	Prober      ProberConfig
+	Reserver    ReserverConfig
+	Encryptor   EncryptorConfig
+	Enricher    EnricherConfig
+	Ktmb        KtmbConfig
+	Buyer       BuyerConfig
+	Terminator  TerminatorConfig
+	Recoverer   RecovererConfig
+	Withdrawer  WithdrawerConfig
+	Buffer      BufferConfig
+	Pool        PoolConfig
 }
 
 // Credential is a single KTMB account login.
@@ -423,4 +424,9 @@ type MetricExporterConsoleConfig struct {
 type MetricReaderConfig struct {
 	Interval *int `mapstructure:",omitempty"`
 	Timeout  *int `mapstructure:",omitempty"`
+}
+
+// ErrorPortalConfig is the public origin of the error portal (errors-and-problems §3).
+type ErrorPortalConfig struct {
+	Url string
 }

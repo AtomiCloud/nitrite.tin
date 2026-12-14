@@ -62,6 +62,7 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            {{- include "golang-chart.otelEnv" . | nindent 12 }}
             {{- include "golang-chart.logtoEnv" . | nindent 12 }}
           volumeMounts:
             - mountPath: "{{ .Values.configMountPath }}/settings.yaml"
