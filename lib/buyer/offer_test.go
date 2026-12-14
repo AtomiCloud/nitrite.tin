@@ -525,7 +525,7 @@ func TestOfferPassesEveryOfferedIdAsRepeatedExclude(t *testing.T) {
 		zs.ServeHTTP(rw, r)
 	}))
 	defer srv.Close()
-	c := w.client(config.BuyerConfig{})
+	c := w.client(config.BuyerConfig{PassOfferedIds: true})
 	c.zinc, _ = zinc.NewClient(srv.URL)
 	if _, ok, err := w.offer(c, context.Background(), ""); err != nil || !ok {
 		t.Fatalf("ok=%v err=%v", ok, err)
@@ -671,7 +671,7 @@ func TestOfferExcludeReachesNextBookingEvenIfZincKeepsFailedOnesPickable(t *test
 	w.queue = []string{id("01"), id("02")}
 	w.buying[id("01")] = 409
 	w.repeat = true
-	data, ok, err := w.offer(w.client(config.BuyerConfig{}), context.Background(), "")
+	data, ok, err := w.offer(w.client(config.BuyerConfig{PassOfferedIds: true}), context.Background(), "")
 	if err != nil || !ok || data.Id.String() != id("02") {
 		t.Fatalf("want booking 02, got ok=%v err=%v id=%v: %s", ok, err, data.Id, w.log())
 	}
@@ -686,5 +686,24 @@ func TestExcludeIdsCappedAtTwenty(t *testing.T) {
 	_ = excludeIds(ids)(context.Background(), req)
 	if n := len(req.URL.Query()["exclude"]); n != 20 {
 		t.Errorf("sent %d exclude params, want 20", n)
+	}
+}
+
+// with the flag off tin sends no exclude params (old zinc)
+func TestOfferSendsNoExcludeWhenFlagOff(t *testing.T) {
+	w := newWorld(t)
+	w.queue = []string{id("01"), id("02")}
+	w.buying[id("01")] = 402
+	var seen int
+	zs := w.zincHandler()
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		seen += len(r.URL.Query()["exclude"])
+		zs.ServeHTTP(rw, r)
+	}))
+	defer srv.Close()
+	c := w.client(config.BuyerConfig{})
+	c.zinc, _ = zinc.NewClient(srv.URL)
+	if _, ok, err := w.offer(c, context.Background(), ""); err != nil || !ok || seen != 0 {
+		t.Fatalf("ok=%v err=%v exclude params=%d", ok, err, seen)
 	}
 }

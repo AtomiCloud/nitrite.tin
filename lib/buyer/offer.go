@@ -132,7 +132,7 @@ func excludeIds(ids []string) zinc.RequestEditorFn {
 // getReserve asks zinc for the next pending booking of the slot; found=false on 404
 func (c *Client) getReserve(ctx context.Context, direction, date, t string, offered []string) (data zinc.BookingPrincipalRes, found bool, err error) {
 	var editors []zinc.RequestEditorFn
-	if len(offered) > 0 {
+	if c.buyerCfg.PassOfferedIds && len(offered) > 0 {
 		editors = append(editors, excludeIds(offered))
 	}
 	resp, err := c.zinc.GetApiVVersionBookingReserveDirectionDateTime(ctx, "1.0", direction, date, t, editors...)

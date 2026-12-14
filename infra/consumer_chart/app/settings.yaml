@@ -73,6 +73,8 @@ buyer:
   zincCallTimeoutSeconds: 15
   # seat releases KTMB could not confirm before shutdown are queued here and retried
   pendingReleaseQueue: 'buyer-pending-release'
+  # send every already-offered booking id to GET reserve as repeated exclude=<id> params (max 20)
+  passOfferedIds: true
 
 terminator:
   backoffLimit: 3
