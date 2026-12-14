@@ -1,22 +1,22 @@
 #!/usr/bin/env bash
+set -euo pipefail
 
 # check for necessary env vars
-[ "${DOMAIN}" = '' ] && echo "❌ 'DOMAIN' env var not set" && exit 1
-[ "${GITHUB_REPO_REF}" = '' ] && echo "❌ 'GITHUB_REPO_REF' env var not set" && exit 1
-[ "${GITHUB_SHA}" = '' ] && echo "❌ 'GITHUB_SHA' env var not set" && exit 1
-[ "${GITHUB_BRANCH}" = '' ] && echo "❌ 'GITHUB_BRANCH' env var not set" && exit 1
+[ "${DOMAIN:-}" = '' ] && echo "❌ 'DOMAIN' env var not set" && exit 1
+[ "${GITHUB_REPO_REF:-}" = '' ] && echo "❌ 'GITHUB_REPO_REF' env var not set" && exit 1
+[ "${GITHUB_SHA:-}" = '' ] && echo "❌ 'GITHUB_SHA' env var not set" && exit 1
+[ "${GITHUB_BRANCH:-}" = '' ] && echo "❌ 'GITHUB_BRANCH' env var not set" && exit 1
 
-[ "${CI_DOCKER_IMAGE}" = '' ] && echo "❌ 'CI_DOCKER_IMAGE' env var not set" && exit 1
-[ "${CI_DOCKER_CONTEXT}" = '' ] && echo "❌ 'CI_DOCKER_CONTEXT' env var not set" && exit 1
-[ "${CI_DOCKERFILE}" = '' ] && echo "❌ 'CI_DOCKERFILE' env var not set" && exit 1
-[ "${CI_DOCKER_PLATFORM}" = '' ] && echo "❌ 'CI_DOCKER_PLATFORM' env var not set" && exit 1
+[ "${CI_DOCKER_IMAGE:-}" = '' ] && echo "❌ 'CI_DOCKER_IMAGE' env var not set" && exit 1
+[ "${CI_DOCKER_CONTEXT:-}" = '' ] && echo "❌ 'CI_DOCKER_CONTEXT' env var not set" && exit 1
+[ "${CI_DOCKERFILE:-}" = '' ] && echo "❌ 'CI_DOCKERFILE' env var not set" && exit 1
+[ "${CI_DOCKER_PLATFORM:-}" = '' ] && echo "❌ 'CI_DOCKER_PLATFORM' env var not set" && exit 1
 
-[ "${DOCKER_PASSWORD}" = '' ] && echo "❌ 'DOCKER_PASSWORD' env var not set" && exit 1
-[ "${DOCKER_USER}" = '' ] && echo "❌ 'DOCKER_USER' env var not set" && exit 1
+[ "${DOCKER_PASSWORD:-}" = '' ] && echo "❌ 'DOCKER_PASSWORD' env var not set" && exit 1
+[ "${DOCKER_USER:-}" = '' ] && echo "❌ 'DOCKER_USER' env var not set" && exit 1
 
-[ "${LATEST_BRANCH}" = '' ] && echo "❌ 'LATEST_BRANCH' env var not set" && exit 1
+[ "${LATEST_BRANCH:-}" = '' ] && echo "❌ 'LATEST_BRANCH' env var not set" && exit 1
 
-set -eou pipefail
 
 onExit() {
   rc="$?"

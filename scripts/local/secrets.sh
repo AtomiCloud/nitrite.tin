@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
+set -euo pipefail
 
-set -eou pipefail
 
 echo "🔏 Setting up secrets for local development..."
 set +e

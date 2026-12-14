@@ -115,3 +115,49 @@ func TestQueuePushPropagatesCommandError(t *testing.T) {
 		t.Fatal("expected the returned command to carry its error")
 	}
 }
+
+func TestConnectRejectsBadEndpointsWithoutLeakingCredentials(t *testing.T) {
+	const pw = "p@ss:w0rd/secret"
+	cases := map[string]map[int]string{
+		"nil endpoints":   nil,
+		"missing index 0": {1: "host:6379"},
+		"blank":           {0: "  "},
+		"no port":         {0: "zinc-maincache"},
+		"bad port":        {0: "host:notaport"},
+	}
+	for name, endpoints := range cases {
+		t.Run(name, func(t *testing.T) {
+			// Arrange
+			cfg := config.CacheConfig{Password: pw, Endpoints: endpoints}
+
+			// Act
+			_, err := Connect(cfg)
+
+			// Assert
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			if strings.Contains(err.Error(), pw) || strings.Contains(err.Error(), "p@ss") {
+				t.Fatalf("error leaks the password: %v", err)
+			}
+		})
+	}
+}
+
+func TestConnectEncodesPasswordWithReservedCharacters(t *testing.T) {
+	// Arrange
+	const pw = "p@ss:w0rd/sec ret+"
+	cfg := config.CacheConfig{Password: pw, Endpoints: map[int]string{0: "zinc-maincache:6379"}}
+
+	// Act
+	rdb, err := Connect(cfg)
+
+	// Assert
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rdb.Close() })
+	if got := rdb.Options().Password; got != pw {
+		t.Fatalf("password round-trip = %q, want %q", got, pw)
+	}
+}

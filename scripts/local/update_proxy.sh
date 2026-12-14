@@ -1,13 +1,20 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
-set -eou pipefail
+# Refreshes the LOCAL proxy lists (tin.proxy.txt, helium.proxy.txt) only.
+# This script never writes to Infisical: publishing the lists to an
+# environment is done by the owning operator, not by a developer command.
+# The Webshare API token is read from the environment (ATOMI_WEBPROXY__API__TOKEN),
+# never from a shared secret store write path.
 
-echo "⬇️ Retrieving token from webshare..."
-token="$(infisical secrets --plain --env=raichu get ATOMI_WEBPROXY__API__TOKEN)"
-echo "✅ Token retrieved"
+token="${ATOMI_WEBPROXY__API__TOKEN:-}"
+if [[ -z "${token}" ]]; then
+  echo "❌ ATOMI_WEBPROXY__API__TOKEN is not set (export it from a read-only seed or fixture)"
+  exit 1
+fi
 
 echo "⬇️ Retrieving proxy config from webshare..."
-config="$(curl "https://proxy.webshare.io/api/v2/proxy/config/" -H "Authorization: Token ${token}")"
+config="$(curl -fsS "https://proxy.webshare.io/api/v2/proxy/config/" -H "Authorization: Token ${token}")"
 echo "✅ Proxy config retrieved"
 
 echo "⬇️ Processing proxy config..."
@@ -16,22 +23,5 @@ echo "✅ Proxy token retrieved"
 
 echo "⬇️ Downloading proxy list..."
 ./scripts/local/process_proxy.sh "https://proxy.webshare.io/api/v2/proxy/list/download/${proxy_token}/-/any/username/direct/-/"
-echo "✅ Proxy list downloaded"
-
-echo "⬆️ Uploading proxy list for tin..."
-# TODO(nitrite): new Infisical project (this is still the BunnyBooker (nitroso) tin project id)
-tin_project="--projectId=df53bb81-dee0-4479-b515-3cab9af7386f"
-infisical secrets set --env=lapras "${tin_project}" "ATOMI_KTMB__PROXY=$(cat ./tin.proxy.txt)"
-infisical secrets set --env=pichu "${tin_project}" "ATOMI_KTMB__PROXY=$(cat ./tin.proxy.txt)"
-infisical secrets set --env=pikachu "${tin_project}" "ATOMI_KTMB__PROXY=$(cat ./tin.proxy.txt)"
-infisical secrets set --env=raichu "${tin_project}" "ATOMI_KTMB__PROXY=$(cat ./tin.proxy.txt)"
-echo "✅ Proxy list uploaded"
-
-echo "⬆️ Uploading proxy list for helium..."
-# TODO(nitrite): new Infisical project (this is still the BunnyBooker (nitroso) helium project id)
-helium_project="--projectId=cc897910-0fe7-4784-ac3d-be9847fca2d9"
-infisical secrets set --env=lapras "${helium_project}" "ATOMI_APP__SEARCHER__PROXY=$(cat ./helium.proxy.txt)"
-infisical secrets set --env=pichu "${helium_project}" "ATOMI_APP__SEARCHER__PROXY=$(cat ./helium.proxy.txt)"
-infisical secrets set --env=pikachu "${helium_project}" "ATOMI_APP__SEARCHER__PROXY=$(cat ./helium.proxy.txt)"
-infisical secrets set --env=raichu "${helium_project}" "ATOMI_APP__SEARCHER__PROXY=$(cat ./helium.proxy.txt)"
-echo "✅ Proxy list uploaded"
+echo "✅ Proxy lists written to ./tin.proxy.txt and ./helium.proxy.txt (gitignored)"
+echo "ℹ️ Hand these files to the fleet operator to publish; this script does not upload them."

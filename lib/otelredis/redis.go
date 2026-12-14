@@ -3,8 +3,10 @@ package otelredis
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"strings"
 
 	"github.com/AtomiCloud/nitrite.tin/system/config"
@@ -51,18 +53,39 @@ func normalizeRedisOptions(opt *redis.Options) {
 	}
 }
 
-func New(cfg config.CacheConfig) OtelRedis {
-
-	ssl := ""
-	if cfg.Ssl {
-		ssl = "s"
+// Connect builds the Redis client from the first configured endpoint. Errors
+// never include the password or the endpoint URL.
+func Connect(cfg config.CacheConfig) (OtelRedis, error) {
+	endpoint, ok := cfg.Endpoints[0]
+	if !ok || strings.TrimSpace(endpoint) == "" {
+		return OtelRedis{}, errors.New("cache has no endpoint configured (endpoints.0 is required)")
+	}
+	if _, _, err := net.SplitHostPort(endpoint); err != nil {
+		return OtelRedis{}, errors.New("cache endpoint is not a valid host:port")
 	}
 
-	ep := fmt.Sprintf("redis%s://default:%s@%s", ssl, cfg.Password, cfg.Endpoints[0])
-	opt, _ := redis.ParseURL(ep)
+	scheme := "redis"
+	if cfg.Ssl {
+		scheme = "rediss"
+	}
+
+	ep := url.URL{Scheme: scheme, User: url.UserPassword("default", cfg.Password), Host: endpoint}
+	opt, err := redis.ParseURL(ep.String())
+	if err != nil {
+		return OtelRedis{}, errors.New("cache endpoint configuration could not be parsed")
+	}
 	normalizeRedisOptions(opt)
-	rdb := redis.NewClient(opt)
-	return OtelRedis{rdb}
+	return OtelRedis{redis.NewClient(opt)}, nil
+}
+
+// New is Connect for startup paths: an invalid cache configuration stops the
+// process before any worker consumes work.
+func New(cfg config.CacheConfig) OtelRedis {
+	r, err := Connect(cfg)
+	if err != nil {
+		panic(err)
+	}
+	return r
 }
 
 func (r OtelRedis) QueuePush(ctx context.Context, tracer trace.Tracer, queue string, any interface{}) (*redis.IntCmd, error) {

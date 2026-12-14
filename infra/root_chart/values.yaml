@@ -402,6 +402,8 @@ enricher:
   topologySpreadConstraints: {}
 
 loginer:
+  # Ticket-effect worker: OFF unless a landscape explicitly enables it (see scripts/ci/check-effect-fences.sh)
+  enabled: false
   stateful: false
   annotations:
     argocd.argoproj.io/sync-wave: '4'
@@ -455,6 +457,8 @@ loginer:
   topologySpreadConstraints: {}
 
 reserver:
+  # Ticket-effect worker: OFF unless a landscape explicitly enables it (see scripts/ci/check-effect-fences.sh)
+  enabled: false
   stateful: true
   env:
     - name: ATOMI_RESERVER__GROUP
@@ -513,6 +517,8 @@ reserver:
   topologySpreadConstraints: {}
 
 buyer:
+  # Ticket-effect worker: OFF unless a landscape explicitly enables it (see scripts/ci/check-effect-fences.sh)
+  enabled: false
   annotations:
     argocd.argoproj.io/sync-wave: '4'
 

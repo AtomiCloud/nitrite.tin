@@ -65,6 +65,12 @@ func (l *Loader) Load() (RootConfig, error) {
 
 	var c RootConfig
 
-	err = base.Unmarshal(&c)
-	return c, err
+	if err = base.Unmarshal(&c); err != nil {
+		return c, err
+	}
+	if err = c.Validate(); err != nil {
+		log.Println("🚨invalid config:", err)
+		return RootConfig{}, err
+	}
+	return c, nil
 }

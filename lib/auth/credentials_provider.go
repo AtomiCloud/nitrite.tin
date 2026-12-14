@@ -77,6 +77,9 @@ func newLogtoProvider(cfg config.LogtoConfig, hc *http.Client) (*LogtoM2MCredent
 	if cfg.ClientId == "" || cfg.ClientSecret == "" {
 		return nil, errors.New("auth.logto.clientId and auth.logto.clientSecret are required")
 	}
+	if err := validateResource(cfg.Resource); err != nil {
+		return nil, err
+	}
 	timeout := defaultTimeout
 	if cfg.TimeoutSeconds > 0 {
 		timeout = time.Duration(cfg.TimeoutSeconds) * time.Second
@@ -105,9 +108,7 @@ func (l *LogtoM2MCredentialProvider) fetch(ctx context.Context) (string, time.Du
 	form := url.Values{}
 	form.Set("grant_type", "client_credentials")
 	form.Set("scope", l.scope)
-	if l.resource != "" {
-		form.Set("resource", l.resource)
-	}
+	form.Set("resource", l.resource)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, l.endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
 		return "", 0, errors.New("logto token request could not be built")
@@ -227,4 +228,18 @@ var oauthErrorCodes = map[string]bool{
 	"unauthorized_client":    true,
 	"unsupported_grant_type": true,
 	"invalid_scope":          true,
+}
+
+// validateResource requires an approved, coordinate-specific API resource
+// (RFC 8707 audience): an absolute http(s) URI with a host, no fragment and no
+// credentials. A token without the Zinc audience must never be requested.
+func validateResource(resource string) error {
+	if strings.TrimSpace(resource) == "" {
+		return errors.New("auth.logto.resource is required (the Zinc API audience)")
+	}
+	u, err := url.Parse(resource)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.Fragment != "" || u.User != nil {
+		return errors.New("auth.logto.resource must be an absolute http(s) URI without fragment or credentials")
+	}
+	return nil
 }
