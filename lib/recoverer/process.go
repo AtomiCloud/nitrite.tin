@@ -378,7 +378,7 @@ func (c *Client) print(ctx context.Context, bookingNo, ticketNo string) ([]byte,
 	if err != nil {
 		return nil, err
 	}
-	return c.ktmb.PrintTicket(userData, bookingNo, ticketNo)
+	return c.ktmb.PrintTicketContext(ctx, userData, bookingNo, ticketNo)
 }
 
 // forceComplete downloads the ticket PDF from KTMB and reports it to zinc

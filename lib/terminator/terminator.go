@@ -15,9 +15,9 @@ import (
 )
 
 type refundClient interface {
-	ListTicket(userData string, page int64) (ktmb.GenericRes[ktmb.TicketListRes], error)
-	GetRefundPolicy(userData, bookingData, ticketData string) (ktmb.GenericRes[ktmb.RefundPolicyRes], error)
-	RefundTicket(userData, password, bookingData, ticketData string) (ktmb.GenericRes[*interface{}], error)
+	ListTicketContext(ctx context.Context, userData string, page int64) (ktmb.GenericRes[ktmb.TicketListRes], error)
+	GetRefundPolicyContext(ctx context.Context, userData, bookingData, ticketData string) (ktmb.GenericRes[ktmb.RefundPolicyRes], error)
+	RefundTicketContext(ctx context.Context, userData, password, bookingData, ticketData string) (ktmb.GenericRes[*interface{}], error)
 }
 
 type sessionProvider interface {
@@ -46,9 +46,9 @@ func NewTerminator(ktmb refundClient, s sessionProvider, zinc refundReporter, lo
 	}
 }
 
-func (t *Terminator) find(userData, bookingNo, ticketNo string, page int64) (string, string, error) {
+func (t *Terminator) find(ctx context.Context, userData, bookingNo, ticketNo string, page int64) (string, string, error) {
 	t.logger.Info().Int64("page", page).Msg("Listing tickets")
-	first, err := t.ktmb.ListTicket(userData, page)
+	first, err := t.ktmb.ListTicketContext(ctx, userData, page)
 	if err != nil {
 		t.logger.Error().Err(err).Msg("Failed to list tickets")
 		return "", "", err
@@ -72,7 +72,7 @@ func (t *Terminator) find(userData, bookingNo, ticketNo string, page int64) (str
 	}
 
 	if first.Data.TotalPage > page {
-		return t.find(userData, bookingNo, ticketNo, page+1)
+		return t.find(ctx, userData, bookingNo, ticketNo, page+1)
 	}
 
 	t.logger.Error().Msg("Ticket not found")
@@ -91,14 +91,14 @@ func (t *Terminator) Terminate(ctx context.Context, termination BookingTerminati
 	t.logger.Info().Msg("Logging succeeded")
 
 	t.logger.Info().Msg("Getting ticket information")
-	bookingData, ticketData, err := t.find(cred, termination.BookingNo, termination.TicketNo, 1)
+	bookingData, ticketData, err := t.find(ctx, cred, termination.BookingNo, termination.TicketNo, 1)
 	if err != nil {
 		t.logger.Error().Err(err).Msg("Failed to get ticket information")
 		return err
 	}
 
 	t.logger.Info().Msg("Obtain Refund Policy")
-	refundPolicy, err := t.ktmb.GetRefundPolicy(cred, bookingData, ticketData)
+	refundPolicy, err := t.ktmb.GetRefundPolicyContext(ctx, cred, bookingData, ticketData)
 	if err != nil {
 		t.logger.Error().Err(err).Msg("Failed to get refund policy")
 		return err
@@ -115,7 +115,7 @@ func (t *Terminator) Terminate(ctx context.Context, termination BookingTerminati
 		t.logger.Error().Err(err).Msg("Refund policy did not contain the requested ticket")
 		return err
 	}
-	r, err := t.ktmb.RefundTicket(cred, t.enrichConfig.Password, refundPolicy.Data.BookingData, policyTicket.TicketData)
+	r, err := t.ktmb.RefundTicketContext(ctx, cred, t.enrichConfig.Password, refundPolicy.Data.BookingData, policyTicket.TicketData)
 	if err != nil {
 		t.logger.Error().Err(err).Msg("Failed to refund tickets")
 		return err

@@ -1,6 +1,7 @@
 package buyer
 
 import (
+	"context"
 	"fmt"
 	"github.com/AtomiCloud/nitrite.tin/lib/ktmb"
 	"github.com/rs/zerolog"
@@ -36,11 +37,11 @@ type PurchaseResult struct {
 	KtmbCurrency string
 }
 
-func (c *Buyer) Buy(userData, bookingData string, p Passenger, direction, date, t string) (PurchaseResult, error) {
+func (c *Buyer) Buy(ctx context.Context, userData, bookingData string, p Passenger, direction, date, t string) (PurchaseResult, error) {
 
 	sd := time.Duration(c.sleepBuffer) * time.Second
 	c.logger.Info().Msg("Initialize booking...")
-	start, err := c.ktmb.BookStart(userData, bookingData)
+	start, err := c.ktmb.BookStartContext(ctx, userData, bookingData)
 	if err != nil {
 		c.logger.Error().Err(err).Msg("Failed to start booking process")
 		return PurchaseResult{}, err
@@ -66,7 +67,7 @@ func (c *Buyer) Buy(userData, bookingData string, p Passenger, direction, date, 
 	ud1 := start.Data.UserData
 	pd := start.Data.Passengers[0].PassengerData
 
-	passenger, err := c.ktmb.SetPassenger(ud1, bd1, []ktmb.PassengerReq{
+	passenger, err := c.ktmb.SetPassengerContext(ctx, ud1, bd1, []ktmb.PassengerReq{
 		{
 			ContactNo:          c.contactNumber,
 			FullName:           p.FullName,
@@ -110,7 +111,7 @@ func (c *Buyer) Buy(userData, bookingData string, p Passenger, direction, date, 
 	bd2 := passenger.Data.BookingData
 	ud2 := passenger.Data.UserData
 
-	pay, err := c.ktmb.Pay(ud2, bd2, "KtmbEWallet", passenger.Data.PaymentAmount)
+	pay, err := c.ktmb.PayContext(ctx, ud2, bd2, "KtmbEWallet", passenger.Data.PaymentAmount)
 	if err != nil {
 		c.logger.Error().Err(err).Msg("Failed to pay")
 		return PurchaseResult{}, err
@@ -132,7 +133,7 @@ func (c *Buyer) Buy(userData, bookingData string, p Passenger, direction, date, 
 
 	bd3 := pay.Data.BookingData
 
-	complete, err := c.ktmb.Complete(ud2, bd3)
+	complete, err := c.ktmb.CompleteContext(ctx, ud2, bd3)
 	if err != nil {
 		c.logger.Error().Err(err).Msg("Failed to complete")
 		return PurchaseResult{}, err
@@ -158,7 +159,7 @@ func (c *Buyer) Buy(userData, bookingData string, p Passenger, direction, date, 
 		return PurchaseResult{}, e
 	}
 
-	ticket, err := c.ktmb.PrintTicket(complete.Data.UserData, bookingNo, ticketNo)
+	ticket, err := c.ktmb.PrintTicketContext(ctx, complete.Data.UserData, bookingNo, ticketNo)
 	if err != nil {
 		// the purchase already succeeded — surface the ticket identifiers so the
 		// caller can recover instead of treating this as a failed buy
@@ -204,6 +205,6 @@ func ticketIdsOf(complete ktmb.CompleteRes) (string, string, error) {
 	return bookingNo, complete.Booking.Trips[0].Tickets[0].TicketNo, nil
 }
 
-func (c *Buyer) Release(userData, bookingData string) (ktmb.GenericRes[*interface{}], error) {
-	return c.ktmb.Cancel(userData, bookingData)
+func (c *Buyer) Release(ctx context.Context, userData, bookingData string) (ktmb.GenericRes[*interface{}], error) {
+	return c.ktmb.CancelContext(ctx, userData, bookingData)
 }

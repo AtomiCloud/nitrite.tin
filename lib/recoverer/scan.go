@@ -24,7 +24,7 @@ type pageFetcher func(page int64) (ktmb.TicketListRes, error)
 // KTMB's upcoming-ticket list. Returns (nil, nil) only when the ticket is
 // definitively absent; an error means the scan was inconclusive (the caller
 // must retry rather than treat it as "not ours", which would refund a user
-// who actually holds a valid ticket). The KTMB client takes no context (each
+// who actually holds a valid ticket). The KTMB client now takes the context on every call (each
 // request has its own timeout), so the scan stops between pages once ctx is
 // done — an aborted scan is inconclusive like any other error.
 func (c *Client) findTicket(ctx context.Context, userData string, target time.Time, direction, passport string) (*foundTicket, error) {
@@ -32,7 +32,7 @@ func (c *Client) findTicket(ctx context.Context, userData string, target time.Ti
 		if err := ctx.Err(); err != nil {
 			return ktmb.TicketListRes{}, err
 		}
-		return c.listPage(userData, page)
+		return c.listPage(ctx, userData, page)
 	}, target, direction, passport, c.loc)
 }
 
@@ -43,7 +43,7 @@ func (c *Client) findTickets(ctx context.Context, userData string, target time.T
 		if err := ctx.Err(); err != nil {
 			return ktmb.TicketListRes{}, err
 		}
-		return c.listPage(userData, page)
+		return c.listPage(ctx, userData, page)
 	}, target, direction, passport, c.loc)
 }
 
@@ -263,8 +263,8 @@ func findTicketIn(fetch pageFetcher, target time.Time, direction, passport strin
 	return nil, nil
 }
 
-func (c *Client) listPage(userData string, page int64) (ktmb.TicketListRes, error) {
-	res, err := c.ktmb.ListTicket(userData, page)
+func (c *Client) listPage(ctx context.Context, userData string, page int64) (ktmb.TicketListRes, error) {
+	res, err := c.ktmb.ListTicketContext(ctx, userData, page)
 	if err != nil {
 		return ktmb.TicketListRes{}, err
 	}

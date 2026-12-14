@@ -23,7 +23,7 @@ type fakeRefundClient struct {
 	refunded    string
 }
 
-func (f *fakeRefundClient) ListTicket(string, int64) (ktmb.GenericRes[ktmb.TicketListRes], error) {
+func (f *fakeRefundClient) ListTicketContext(context.Context, string, int64) (ktmb.GenericRes[ktmb.TicketListRes], error) {
 	if f.list != nil {
 		return *f.list, nil
 	}
@@ -39,11 +39,11 @@ func (f *fakeRefundClient) ListTicket(string, int64) (ktmb.GenericRes[ktmb.Ticke
 	}}, nil
 }
 
-func (f *fakeRefundClient) GetRefundPolicy(string, string, string) (ktmb.GenericRes[ktmb.RefundPolicyRes], error) {
+func (f *fakeRefundClient) GetRefundPolicyContext(context.Context, string, string, string) (ktmb.GenericRes[ktmb.RefundPolicyRes], error) {
 	return f.policy, nil
 }
 
-func (f *fakeRefundClient) RefundTicket(_, _, _, ticketData string) (ktmb.GenericRes[*interface{}], error) {
+func (f *fakeRefundClient) RefundTicketContext(_ context.Context, _, _, _, ticketData string) (ktmb.GenericRes[*interface{}], error) {
 	f.refundCalls++
 	f.refunded = ticketData
 	return f.refund, nil

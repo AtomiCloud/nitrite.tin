@@ -58,7 +58,7 @@ func (c *Client) Repair(ctx context.Context) error {
 		return err
 	}
 	print := func(bookingNo, ticketNo string) ([]byte, error) {
-		return c.ktmb.PrintTicket(userData, bookingNo, ticketNo)
+		return c.ktmb.PrintTicketContext(ctx, userData, bookingNo, ticketNo)
 	}
 
 	c.repairBookings(ctx, bookings, print)

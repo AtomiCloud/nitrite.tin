@@ -48,7 +48,7 @@ func (state *State) PrintTicket(c *cli.Context) error {
 		return err
 	}
 
-	pdf, err := k.PrintTicket(userData, bookingNo, ticketNo)
+	pdf, err := k.PrintTicketContext(c.Context, userData, bookingNo, ticketNo)
 	if err != nil {
 		state.Logger.Error().Err(err).Msg("Failed to re-download ticket PDF")
 		return err

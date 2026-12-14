@@ -122,10 +122,6 @@ func newHTTPClient(proxy *string, dc *dnsCache, maxIdlePerHost int) *http.Client
 	return &http.Client{Transport: transport, Timeout: 60 * time.Second}
 }
 
-func (k HttpClient[T, Y]) Send(method string, path string, headers ...map[string]string) (Y, error) {
-	return k.SendContext(context.Background(), method, path, headers...)
-}
-
 func (k HttpClient[T, Y]) SendContext(ctx context.Context, method string, path string, headers ...map[string]string) (Y, error) {
 	url := fmt.Sprintf("%s/%s", k.Url, path)
 
@@ -184,10 +180,6 @@ func (k HttpClient[T, Y]) SendContext(ctx context.Context, method string, path s
 	return y, nil
 }
 
-func (k HttpClient[T, Y]) SendWith(method string, path string, payload T, headers ...map[string]string) (Y, error) {
-	return k.SendWithContext(context.Background(), method, path, payload, headers...)
-}
-
 func (k HttpClient[T, Y]) SendWithContext(ctx context.Context, method string, path string, payload T, headers ...map[string]string) (Y, error) {
 	url := fmt.Sprintf("%s/%s", k.Url, path)
 
@@ -244,7 +236,7 @@ func (k HttpClient[T, Y]) SendWithContext(ctx context.Context, method string, pa
 	return y, nil
 }
 
-func (k HttpClient[T, Y]) BinarySendWith(method string, path string, payload T, headers ...map[string]string) ([]byte, error) {
+func (k HttpClient[T, Y]) BinarySendWithContext(ctx context.Context, method string, path string, payload T, headers ...map[string]string) ([]byte, error) {
 	url := fmt.Sprintf("%s/%s", k.Url, path)
 
 	marshal, err := json.Marshal(payload)
@@ -254,7 +246,7 @@ func (k HttpClient[T, Y]) BinarySendWith(method string, path string, payload T, 
 	}
 
 	body := bytes.NewReader(marshal)
-	req, err := http.NewRequest(method, url, body)
+	req, err := http.NewRequestWithContext(ctx, method, url, body)
 	if err != nil {
 		k.logger.Error().Err(err).Msg("Failed to create request")
 		return nil, err
