@@ -5,8 +5,16 @@ import (
 	"net"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 )
+
+// localLandscapes are the laptop/dev profiles: plain http portal and the
+// effect fences apply here.
+var localLandscapes = map[string]bool{"lapras": true, "tauros": true, "pinsir": true, "absol": true, "rotom": true}
+
+// IsLocalLandscape reports whether the landscape is a local profile.
+func IsLocalLandscape(landscape string) bool { return localLandscapes[landscape] }
 
 // Validate checks the merged configuration at the process boundary. Messages
 // carry the config key only, never a value, so credentials cannot leak.
@@ -21,35 +29,73 @@ func (c RootConfig) Validate(landscape string) error {
 	sort.Strings(names)
 	for _, name := range names {
 		for idx, ep := range c.Cache[name].Endpoints {
-			if strings.TrimSpace(ep) == "" {
-				return fmt.Errorf("cache.%s.endpoints.%d is empty", name, idx)
-			}
-			if _, _, err := net.SplitHostPort(ep); err != nil {
-				return fmt.Errorf("cache.%s.endpoints.%d is not a valid host:port", name, idx)
+			if err := validateEndpoint(fmt.Sprintf("cache.%s.endpoints.%d", name, idx), ep); err != nil {
+				return err
 			}
 		}
 	}
 	return nil
 }
 
-// localLandscapes may use plain http for the portal origin.
-var localLandscapes = map[string]bool{"lapras": true, "tauros": true, "pinsir": true, "absol": true}
+// ValidateCaches requires each named cache to exist with a valid endpoint 0.
+// Names are matched case-insensitively (viper lower-cases keys).
+func (c RootConfig) ValidateCaches(required ...string) error {
+	for _, name := range required {
+		var found *CacheConfig
+		for k, v := range c.Cache {
+			if strings.EqualFold(k, name) {
+				v := v
+				found = &v
+				break
+			}
+		}
+		if found == nil {
+			return fmt.Errorf("cache.%s is required but not configured", name)
+		}
+		ep, ok := found.Endpoints[0]
+		if !ok {
+			return fmt.Errorf("cache.%s.endpoints.0 is required", name)
+		}
+		if err := validateEndpoint(fmt.Sprintf("cache.%s.endpoints.0", name), ep); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
-// validate enforces the §3 contract: an https origin (http only in a local
-// landscape), host required, no path, query, fragment or credentials.
+func validateEndpoint(key, ep string) error {
+	if strings.TrimSpace(ep) == "" {
+		return fmt.Errorf("%s is empty", key)
+	}
+	host, port, err := net.SplitHostPort(ep)
+	if err != nil || host == "" {
+		return fmt.Errorf("%s is not a valid host:port", key)
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return fmt.Errorf("%s has an invalid port", key)
+	}
+	return nil
+}
+
+// validate enforces the §3 contract with a canonical origin: scheme://host[:port]
+// exactly, https (http only in a local landscape), no path (not even "/"),
+// query or fragment (not even an empty delimiter) and no credentials.
 func (p ErrorPortalConfig) validate(landscape string) error {
-	if strings.TrimSpace(p.Url) == "" {
+	raw := p.Url
+	if strings.TrimSpace(raw) == "" {
 		return fmt.Errorf("errorPortal.url is required")
 	}
-	u, err := url.Parse(p.Url)
+	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" {
 		return fmt.Errorf("errorPortal.url is not a valid origin")
 	}
 	if u.Scheme != "https" && !(u.Scheme == "http" && localLandscapes[landscape]) {
 		return fmt.Errorf("errorPortal.url must be https (http only in a local landscape)")
 	}
-	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
-		return fmt.Errorf("errorPortal.url must be an origin only: no path, query, fragment or credentials")
+	if u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" ||
+		strings.ContainsAny(raw, "?#") || strings.HasSuffix(raw, "/") || raw != u.Scheme+"://"+u.Host {
+		return fmt.Errorf("errorPortal.url must be a canonical origin (scheme://host[:port]): no path, query, fragment, credentials or trailing delimiter")
 	}
 	return nil
 }

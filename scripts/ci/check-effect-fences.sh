@@ -2,10 +2,10 @@
 set -euo pipefail
 
 # Asserts that the local landscapes render NO ticket-effect workers
-# (buyer, reserver, loginer). Offline: only `helm template`, no cluster.
+# (buyer, reserver, loginer, withdrawer, terminator, recoverer). Offline: only `helm template`, no cluster.
 
 chart="./infra/root_chart"
-effects=("buyer" "reserver" "loginer")
+effects=("buyer" "reserver" "loginer" "withdrawer" "terminator" "recoverer")
 status=0
 
 for landscape in lapras tauros; do

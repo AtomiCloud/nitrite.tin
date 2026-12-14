@@ -18,6 +18,7 @@ import (
 	"github.com/AtomiCloud/nitrite.tin/lib/enricher"
 	"github.com/AtomiCloud/nitrite.tin/lib/zinc"
 	"github.com/AtomiCloud/nitrite.tin/system/config"
+	"github.com/AtomiCloud/nitrite.tin/system/fence"
 	"github.com/AtomiCloud/nitrite.tin/system/shutdown"
 	"github.com/AtomiCloud/nitrite.tin/system/telemetry"
 	"github.com/google/uuid"
@@ -94,6 +95,14 @@ func main() {
 
 	app := &cli.App{
 		Name: "nitrite-tin",
+		// fail closed before any command starts: local effect fence, then the cache clients it needs
+		Before: func(c *cli.Context) error {
+			command := c.Args().First()
+			if err := fence.Check(landscape, command, cfg.Ktmb.ApiUrl, os.Getenv); err != nil {
+				return err
+			}
+			return cfg.ValidateCaches(cmds.RequiredCaches[command]...)
+		},
 		Commands: []*cli.Command{
 			{
 				Name:   "ktmb-cost-backfill",
