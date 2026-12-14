@@ -3,7 +3,10 @@ package shutdown
 import (
 	"context"
 	"errors"
+	"os"
+	"os/signal"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -117,5 +120,90 @@ func TestCloserErrorsAreJoinedAndCloseContextOutlivesCancelledSignal(t *testing.
 	}
 	if closeCtxErr != nil {
 		t.Fatalf("closers must get a live context, got %v", closeCtxErr)
+	}
+}
+
+func TestBlockingCloserCannotHoldTheProcessPastTheSingleDeadline(t *testing.T) {
+	// Arrange
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	block := make(chan struct{})
+	defer close(block)
+	reg := &Registry{}
+	reg.Add(func(context.Context) error { <-block; return nil }) // ignores its context
+	start := time.Now()
+
+	// Act
+	err := Run(ctx, 100*time.Millisecond, reg, func(context.Context) error { return nil })
+
+	// Assert
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a stuck closer must be reported as a deadline error, got %v", err)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatal("termination must finish within the budget")
+	}
+}
+
+func TestDrainPlusCloseShareOneDeadline(t *testing.T) {
+	// Arrange
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	block := make(chan struct{})
+	defer close(block)
+	start := time.Now()
+
+	// Act
+	_ = Run(ctx, 200*time.Millisecond, &Registry{}, func(context.Context) error { <-block; return nil })
+
+	// Assert
+	if elapsed := time.Since(start); elapsed > 400*time.Millisecond {
+		t.Fatalf("stuck work + close took %v, want about the single 200ms budget", elapsed)
+	}
+}
+
+func TestLateRegisteredCloserStillRunsUnderTheDeadline(t *testing.T) {
+	// Arrange
+	reg := &Registry{}
+	_ = reg.CloseAll(context.Background())
+	var ran atomic.Bool
+
+	// Act
+	reg.Add(func(context.Context) error { ran.Store(true); return nil })
+
+	// Assert
+	if !ran.Load() {
+		t.Fatal("a closer registered during closing must not leak")
+	}
+}
+
+// Real SIGTERM to this test process: the worker finishes its in-flight item
+// during the drain and every closer runs; the result is an orderly nil.
+func TestSigtermIntegrationDrainsInFlightWorkThenCloses(t *testing.T) {
+	// Arrange
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
+	defer stop()
+	var finished, closed atomic.Bool
+	reg := &Registry{}
+	reg.Add(func(context.Context) error { closed.Store(true); return nil })
+	started := make(chan struct{})
+	work := func(ctx context.Context) error {
+		close(started)
+		<-ctx.Done()
+		time.Sleep(50 * time.Millisecond) // in-flight item completes after the signal
+		finished.Store(true)
+		return ctx.Err()
+	}
+	go func() { <-started; _ = syscall.Kill(os.Getpid(), syscall.SIGTERM) }()
+
+	// Act
+	err := Run(ctx, 2*time.Second, reg, work)
+
+	// Assert
+	if err != nil {
+		t.Fatalf("orderly termination expected, got %v", err)
+	}
+	if !finished.Load() || !closed.Load() {
+		t.Fatalf("finished=%v closed=%v", finished.Load(), closed.Load())
 	}
 }

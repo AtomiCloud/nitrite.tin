@@ -40,19 +40,24 @@ func TestValidateErrorPortalOrigin(t *testing.T) {
 		landscape string
 		wantErr   bool
 	}{
-		"https origin":    {"https://errors.example.test", "pichu", false},
-		"https with port": {"https://errors.example.test:8443", "pichu", false},
-		"trailing slash":  {"https://errors.example.test/", "pichu", false},
-		"missing":         {"", "pichu", true},
-		"blank":           {"  ", "pichu", true},
-		"http in cluster": {"http://errors.example.test", "pichu", true},
-		"http local":      {"http://errors.example.test", "lapras", false},
-		"path prefix":     {"https://errors.example.test/docs", "pichu", true},
-		"query":           {"https://errors.example.test?x=1", "pichu", true},
-		"fragment":        {"https://errors.example.test#x", "pichu", true},
-		"credentials":     {"https://u:p@errors.example.test", "pichu", true},
-		"no host":         {"https://", "pichu", true},
-		"relative":        {"errors.example.test", "pichu", true},
+		"https origin":     {"https://errors.example.test", "pichu", false},
+		"https with port":  {"https://errors.example.test:8443", "pichu", false},
+		"trailing slash":   {"https://errors.example.test/", "pichu", true},
+		"empty query":      {"https://errors.example.test?", "pichu", true},
+		"empty fragment":   {"https://errors.example.test#", "pichu", true},
+		"uppercase scheme": {"HTTPS://errors.example.test", "pichu", true},
+		"http rotom":       {"http://errors.example.test", "rotom", false},
+		"http absol":       {"http://errors.example.test", "absol", false},
+		"missing":          {"", "pichu", true},
+		"blank":            {"  ", "pichu", true},
+		"http in cluster":  {"http://errors.example.test", "pichu", true},
+		"http local":       {"http://errors.example.test", "lapras", false},
+		"path prefix":      {"https://errors.example.test/docs", "pichu", true},
+		"query":            {"https://errors.example.test?x=1", "pichu", true},
+		"fragment":         {"https://errors.example.test#x", "pichu", true},
+		"credentials":      {"https://u:p@errors.example.test", "pichu", true},
+		"no host":          {"https://", "pichu", true},
+		"relative":         {"errors.example.test", "pichu", true},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -67,5 +72,50 @@ func TestValidateErrorPortalOrigin(t *testing.T) {
 				t.Fatalf("url=%q err=%v wantErr=%v", c.url, err, c.wantErr)
 			}
 		})
+	}
+}
+
+func TestValidateCachesRequiresNamedClientWithNumericPort(t *testing.T) {
+	good := CacheConfig{Endpoints: map[int]string{0: "zinc-maincache:6379"}}
+	cases := map[string]struct {
+		cache   map[string]CacheConfig
+		wantErr bool
+	}{
+		"present":          {map[string]CacheConfig{"main": good}, false},
+		"case-insensitive": {map[string]CacheConfig{"MAIN": good}, false},
+		"absent":           {map[string]CacheConfig{"stream": good}, true},
+		"no endpoint 0":    {map[string]CacheConfig{"main": {Endpoints: map[int]string{1: "h:6379"}}}, true},
+		"empty endpoints":  {map[string]CacheConfig{"main": {}}, true},
+		"alpha port":       {map[string]CacheConfig{"main": {Endpoints: map[int]string{0: "h:redis"}}}, true},
+		"port zero":        {map[string]CacheConfig{"main": {Endpoints: map[int]string{0: "h:0"}}}, true},
+		"port too big":     {map[string]CacheConfig{"main": {Endpoints: map[int]string{0: "h:70000"}}}, true},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			// Arrange
+			cfg := RootConfig{Cache: c.cache}
+
+			// Act
+			err := cfg.ValidateCaches("main")
+
+			// Assert
+			if (err != nil) != c.wantErr {
+				t.Fatalf("err=%v wantErr=%v", err, c.wantErr)
+			}
+		})
+	}
+}
+
+func TestIsLocalLandscape(t *testing.T) {
+	// Arrange / Act / Assert
+	for _, l := range []string{"lapras", "tauros", "pinsir", "absol", "rotom"} {
+		if !IsLocalLandscape(l) {
+			t.Errorf("%s must be local", l)
+		}
+	}
+	for _, l := range []string{"pichu", "pikachu", "raichu", ""} {
+		if IsLocalLandscape(l) {
+			t.Errorf("%s must not be local", l)
+		}
 	}
 }

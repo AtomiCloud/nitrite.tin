@@ -64,3 +64,9 @@ reserver:
   enabled: false
 loginer:
   enabled: false
+terminator:
+  enabled: false
+recoverer:
+  enabled: false
+withdrawer:
+  enabled: false
