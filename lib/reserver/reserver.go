@@ -279,7 +279,7 @@ func (c *Client) maintenanceOver(t time.Time) (time.Time, error) {
 
 func (c *Client) reserve(ctx context.Context, direction, date, t, userData, searchData, tripData string) error {
 
-	reserve, err := c.ktmb.Reserve(userData, c.appInfo, searchData, tripData)
+	reserve, err := c.ktmb.ReserveContext(ctx, userData, c.appInfo, searchData, tripData)
 	if err != nil {
 		c.logger.Error().Err(err).Str("date", date).Str("time", t).Str("dir", direction).Msg("Failed to reserve")
 		return err

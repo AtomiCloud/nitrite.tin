@@ -68,7 +68,7 @@ func (s *Session) Login(ctx context.Context, email, password string) (string, er
 		return token, err
 	}
 	l.Info().Msg("Login session not found in cache, logging in...")
-	login, err := s.ktmb.Login(email, password)
+	login, err := s.ktmb.LoginContext(ctx, email, password)
 	if err != nil {
 		s.logger.Error().Err(err).Msg("Failed to login")
 		return "", err

@@ -80,13 +80,13 @@ func (k *Ktmb) NewApp() HttpConfig {
 	}
 }
 
-func (k *Ktmb) Login(email string, password string) (GenericRes[LoginRes], error) {
+func (k *Ktmb) LoginContext(ctx context.Context, email string, password string) (GenericRes[LoginRes], error) {
 	client := NewHttp[LoginReq, GenericRes[LoginRes]](k.NewApi())
 	req := LoginReq{
 		Email:    email,
 		Password: password,
 	}
-	r, err := client.SendWith("POST", "v1/account/EmailLogin", req)
+	r, err := client.SendWithContext(ctx, "POST", "v1/account/EmailLogin", req)
 	if err != nil {
 		k.logger.Error().Err(err).Msg("Failed to login")
 		return GenericRes[LoginRes]{}, err
@@ -98,9 +98,9 @@ func (k *Ktmb) Login(email string, password string) (GenericRes[LoginRes], error
 // POST online-api.ktmb.com.my/v1/account/Logout → {"status":true,"messages":[]}.
 // Always call after a manual poll/booking flow to free the single-session lock
 // (KTMB allows only one active session per account).
-func (k *Ktmb) Logout(userData string) (GenericRes[*interface{}], error) {
+func (k *Ktmb) LogoutContext(ctx context.Context, userData string) (GenericRes[*interface{}], error) {
 	client := NewHttp[string, GenericRes[*interface{}]](k.NewApi())
-	r, err := client.Send("POST", "v1/account/Logout", map[string]string{
+	r, err := client.SendContext(ctx, "POST", "v1/account/Logout", map[string]string{
 		"userData": userData,
 	})
 	if err != nil {
@@ -108,10 +108,6 @@ func (k *Ktmb) Logout(userData string) (GenericRes[*interface{}], error) {
 		return GenericRes[*interface{}]{}, err
 	}
 	return r, nil
-}
-
-func (k *Ktmb) StationsAll(userData string) (GenericRes[StationsAllRes], error) {
-	return k.StationsAllContext(context.Background(), userData)
 }
 
 func (k *Ktmb) StationsAllContext(ctx context.Context, userData string) (GenericRes[StationsAllRes], error) {
@@ -124,10 +120,6 @@ func (k *Ktmb) StationsAllContext(ctx context.Context, userData string) (Generic
 		return GenericRes[StationsAllRes]{}, err
 	}
 	return r, nil
-}
-
-func (k *Ktmb) SearchStations(userData, fromStationId, fromStationData, toStationId, toStationData, onwardDate string, passengerCount int64) (GenericRes[SearchStationsRes], error) {
-	return k.SearchStationsContext(context.Background(), userData, fromStationId, fromStationData, toStationId, toStationData, onwardDate, passengerCount)
 }
 
 func (k *Ktmb) SearchStationsContext(ctx context.Context, userData, fromStationId, fromStationData, toStationId, toStationData, onwardDate string, passengerCount int64) (GenericRes[SearchStationsRes], error) {
@@ -150,10 +142,6 @@ func (k *Ktmb) SearchStationsContext(ctx context.Context, userData, fromStationI
 	return r, nil
 }
 
-func (k *Ktmb) Trip(userData, departDate, searchData string) (GenericRes[TripAllRes], error) {
-	return k.TripContext(context.Background(), userData, departDate, searchData)
-}
-
 func (k *Ktmb) TripContext(ctx context.Context, userData, departDate, searchData string) (GenericRes[TripAllRes], error) {
 	client := NewHttp[TripReq, GenericRes[TripAllRes]](k.NewApp())
 	req := TripReq{
@@ -169,10 +157,6 @@ func (k *Ktmb) TripContext(ctx context.Context, userData, departDate, searchData
 		return GenericRes[TripAllRes]{}, err
 	}
 	return r, nil
-}
-
-func (k *Ktmb) Reserve(userData, appInformation, searchData, tripData string) (GenericRes[ReserveRes], error) {
-	return k.ReserveContext(context.Background(), userData, appInformation, searchData, tripData)
 }
 
 func (k *Ktmb) ReserveContext(ctx context.Context, userData, appInformation, searchData, tripData string) (GenericRes[ReserveRes], error) {
@@ -196,14 +180,14 @@ func (k *Ktmb) ReserveContext(ctx context.Context, userData, appInformation, sea
 	return r, nil
 }
 
-func (k *Ktmb) BookStart(userData, bookingData string) (GenericRes[BookStartRes], error) {
+func (k *Ktmb) BookStartContext(ctx context.Context, userData, bookingData string) (GenericRes[BookStartRes], error) {
 	client := NewHttp[BookStartReq, GenericRes[BookStartRes]](k.NewApp())
 
 	req := BookStartReq{
 		BookingData: bookingData,
 	}
 
-	r, err := client.SendWith("POST", "/v1/bookshuttle/GetBookingForUpdate", req, apiHost, map[string]string{
+	r, err := client.SendWithContext(ctx, "POST", "/v1/bookshuttle/GetBookingForUpdate", req, apiHost, map[string]string{
 		"userData": userData,
 	})
 	if err != nil {
@@ -213,7 +197,7 @@ func (k *Ktmb) BookStart(userData, bookingData string) (GenericRes[BookStartRes]
 	return r, nil
 }
 
-func (k *Ktmb) SetPassenger(userData, bookingData string, passengers []PassengerReq) (GenericRes[SetPassengerRes], error) {
+func (k *Ktmb) SetPassengerContext(ctx context.Context, userData, bookingData string, passengers []PassengerReq) (GenericRes[SetPassengerRes], error) {
 	client := NewHttp[SetPassengerReq, GenericRes[SetPassengerRes]](k.NewApp())
 
 	req := SetPassengerReq{
@@ -221,7 +205,7 @@ func (k *Ktmb) SetPassenger(userData, bookingData string, passengers []Passenger
 		Passengers:  passengers,
 	}
 
-	r, err := client.SendWith("POST", "/v1/bookshuttle/UpdatePassenger", req, apiHost, map[string]string{
+	r, err := client.SendWithContext(ctx, "POST", "/v1/bookshuttle/UpdatePassenger", req, apiHost, map[string]string{
 		"userData": userData,
 	})
 	if err != nil {
@@ -231,7 +215,7 @@ func (k *Ktmb) SetPassenger(userData, bookingData string, passengers []Passenger
 	return r, nil
 }
 
-func (k *Ktmb) Pay(userData, bookingData, method string, amount float32) (GenericRes[PaymentRes], error) {
+func (k *Ktmb) PayContext(ctx context.Context, userData, bookingData, method string, amount float32) (GenericRes[PaymentRes], error) {
 	client := NewHttp[PayReq, GenericRes[PaymentRes]](k.NewApp())
 
 	req := PayReq{
@@ -243,7 +227,7 @@ func (k *Ktmb) Pay(userData, bookingData, method string, amount float32) (Generi
 		TotalAmount:    amount,
 	}
 
-	r, err := client.SendWith("POST", "/v1/bookshuttle/UpdatePayment", req, apiHost, map[string]string{
+	r, err := client.SendWithContext(ctx, "POST", "/v1/bookshuttle/UpdatePayment", req, apiHost, map[string]string{
 		"userData": userData,
 	})
 	if err != nil {
@@ -253,14 +237,14 @@ func (k *Ktmb) Pay(userData, bookingData, method string, amount float32) (Generi
 	return r, nil
 }
 
-func (k *Ktmb) Complete(userData, bookingData string) (GenericRes[CompleteRes], error) {
+func (k *Ktmb) CompleteContext(ctx context.Context, userData, bookingData string) (GenericRes[CompleteRes], error) {
 	client := NewHttp[CompleteReq, GenericRes[CompleteRes]](k.NewApp())
 
 	req := CompleteReq{
 		BookingData: bookingData,
 	}
 
-	r, err := client.SendWith("POST", "/v1/bookshuttle/Summary", req, apiHost, map[string]string{
+	r, err := client.SendWithContext(ctx, "POST", "/v1/bookshuttle/Summary", req, apiHost, map[string]string{
 		"userData": userData,
 	})
 	if err != nil {
@@ -270,7 +254,7 @@ func (k *Ktmb) Complete(userData, bookingData string) (GenericRes[CompleteRes], 
 	return r, nil
 }
 
-func (k *Ktmb) PrintTicket(userData, bookingNo, ticketNo string) ([]byte, error) {
+func (k *Ktmb) PrintTicketContext(ctx context.Context, userData, bookingNo, ticketNo string) ([]byte, error) {
 	client := NewHttp[PrintTicketReq, string](k.NewApi())
 
 	req := PrintTicketReq{
@@ -281,7 +265,7 @@ func (k *Ktmb) PrintTicket(userData, bookingNo, ticketNo string) ([]byte, error)
 			},
 		},
 	}
-	r, err := client.BinarySendWith("POST", "/v1/booking/PrintTicketPdf", req, appHost, map[string]string{
+	r, err := client.BinarySendWithContext(ctx, "POST", "/v1/booking/PrintTicketPdf", req, appHost, map[string]string{
 		"userData": userData,
 	})
 	if err != nil {
@@ -289,10 +273,6 @@ func (k *Ktmb) PrintTicket(userData, bookingNo, ticketNo string) ([]byte, error)
 		return r, err
 	}
 	return r, nil
-}
-
-func (k *Ktmb) Cancel(userData, bookingData string) (GenericRes[*interface{}], error) {
-	return k.CancelContext(context.Background(), userData, bookingData)
 }
 
 func (k *Ktmb) CancelContext(ctx context.Context, userData, bookingData string) (GenericRes[*interface{}], error) {
@@ -311,7 +291,7 @@ func (k *Ktmb) CancelContext(ctx context.Context, userData, bookingData string) 
 	return r, nil
 }
 
-func (k *Ktmb) GetTicket(userData, bookingNo, ticketNo string) (GenericRes[GetTicketRes], error) {
+func (k *Ktmb) GetTicketContext(ctx context.Context, userData, bookingNo, ticketNo string) (GenericRes[GetTicketRes], error) {
 	client := NewHttp[GetTicketReq, GenericRes[GetTicketRes]](k.NewApi())
 
 	req := GetTicketReq{
@@ -322,7 +302,7 @@ func (k *Ktmb) GetTicket(userData, bookingNo, ticketNo string) (GenericRes[GetTi
 			},
 		},
 	}
-	r, err := client.SendWith("POST", "v1/booking/PrintTicket", req, appHost, map[string]string{
+	r, err := client.SendWithContext(ctx, "POST", "v1/booking/PrintTicket", req, appHost, map[string]string{
 		"userData": userData,
 	})
 	if err != nil {
@@ -335,7 +315,7 @@ func (k *Ktmb) GetTicket(userData, bookingNo, ticketNo string) (GenericRes[GetTi
 // GetTicketRaw preserves KTMB fields that have not yet been modeled. It is
 // used by the refund backfill probe to inspect already-refunded tickets without
 // silently discarding potential refund metadata during JSON decoding.
-func (k *Ktmb) GetTicketRaw(userData, bookingNo, ticketNo string) (GenericRes[json.RawMessage], error) {
+func (k *Ktmb) GetTicketRawContext(ctx context.Context, userData, bookingNo, ticketNo string) (GenericRes[json.RawMessage], error) {
 	client := NewHttp[GetTicketReq, GenericRes[json.RawMessage]](k.NewApi())
 	req := GetTicketReq{
 		BookingNo: bookingNo,
@@ -343,7 +323,7 @@ func (k *Ktmb) GetTicketRaw(userData, bookingNo, ticketNo string) (GenericRes[js
 			TicketNo: ticketNo,
 		}},
 	}
-	r, err := client.SendWith("POST", "v1/booking/PrintTicket", req, appHost, map[string]string{
+	r, err := client.SendWithContext(ctx, "POST", "v1/booking/PrintTicket", req, appHost, map[string]string{
 		"userData": userData,
 	})
 	if err != nil {
@@ -353,7 +333,7 @@ func (k *Ktmb) GetTicketRaw(userData, bookingNo, ticketNo string) (GenericRes[js
 	return r, nil
 }
 
-func (k *Ktmb) RefundTicket(userData, password, bookingData, ticketData string) (GenericRes[*interface{}], error) {
+func (k *Ktmb) RefundTicketContext(ctx context.Context, userData, password, bookingData, ticketData string) (GenericRes[*interface{}], error) {
 
 	client := NewHttp[RefundTicketReq, GenericRes[*interface{}]](k.NewApi())
 
@@ -367,7 +347,7 @@ func (k *Ktmb) RefundTicket(userData, password, bookingData, ticketData string) 
 		},
 	}
 
-	r, err := client.SendWith("POST", "v1/booking/RefundTicket", req, appHost, map[string]string{
+	r, err := client.SendWithContext(ctx, "POST", "v1/booking/RefundTicket", req, appHost, map[string]string{
 		"userData": userData,
 	})
 	if err != nil {
@@ -377,13 +357,13 @@ func (k *Ktmb) RefundTicket(userData, password, bookingData, ticketData string) 
 	return r, nil
 }
 
-func (k *Ktmb) ListTicket(userData string, page int64) (GenericRes[TicketListRes], error) {
+func (k *Ktmb) ListTicketContext(ctx context.Context, userData string, page int64) (GenericRes[TicketListRes], error) {
 	client := NewHttp[TicketListReq, GenericRes[TicketListRes]](k.NewApi())
 
 	req := TicketListReq{
 		Page: page,
 	}
-	r, err := client.SendWith("POST", "v1/booking/UpcomingShuttleList", req, appHost, map[string]string{
+	r, err := client.SendWithContext(ctx, "POST", "v1/booking/UpcomingShuttleList", req, appHost, map[string]string{
 		"userData": userData,
 	})
 	if err != nil {
@@ -393,14 +373,14 @@ func (k *Ktmb) ListTicket(userData string, page int64) (GenericRes[TicketListRes
 	return r, nil
 }
 
-func (k *Ktmb) GetRefundPolicy(userData, bookingData, ticketData string) (GenericRes[RefundPolicyRes], error) {
+func (k *Ktmb) GetRefundPolicyContext(ctx context.Context, userData, bookingData, ticketData string) (GenericRes[RefundPolicyRes], error) {
 	client := NewHttp[RefundPolicyReq, GenericRes[RefundPolicyRes]](k.NewApi())
 
 	req := RefundPolicyReq{
 		BookingData: bookingData,
 		Tickets:     []RefundPolicyTicketReq{{TicketData: ticketData}},
 	}
-	r, err := client.SendWith("POST", "v1/booking/GetRefundTicketPolicy", req, appHost, map[string]string{
+	r, err := client.SendWithContext(ctx, "POST", "v1/booking/GetRefundTicketPolicy", req, appHost, map[string]string{
 		"userData": userData,
 	})
 	if err != nil {

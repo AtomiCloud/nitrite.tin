@@ -34,9 +34,9 @@ type zincClient interface {
 }
 
 type ticketClient interface {
-	GetTicket(userData, bookingNo, ticketNo string) (ktmb.GenericRes[ktmb.GetTicketRes], error)
-	GetTicketRaw(userData, bookingNo, ticketNo string) (ktmb.GenericRes[json.RawMessage], error)
-	GetRefundPolicy(userData, bookingData, ticketData string) (ktmb.GenericRes[ktmb.RefundPolicyRes], error)
+	GetTicketContext(ctx context.Context, userData, bookingNo, ticketNo string) (ktmb.GenericRes[ktmb.GetTicketRes], error)
+	GetTicketRawContext(ctx context.Context, userData, bookingNo, ticketNo string) (ktmb.GenericRes[json.RawMessage], error)
+	GetRefundPolicyContext(ctx context.Context, userData, bookingData, ticketData string) (ktmb.GenericRes[ktmb.RefundPolicyRes], error)
 }
 
 type sessionProvider interface {
@@ -248,7 +248,7 @@ func (c *Client) process(ctx context.Context, userData string, item zinc.Booking
 	if c.options.Refund {
 		return c.processRefund(ctx, userData, item)
 	}
-	ticket, err := c.ktmb.GetTicket(userData, item.BookingNo, item.TicketNo)
+	ticket, err := c.ktmb.GetTicketContext(ctx, userData, item.BookingNo, item.TicketNo)
 	if err != nil {
 		return fmt.Errorf("get KTMB ticket: %w", err)
 	}
@@ -296,7 +296,7 @@ func (c *Client) process(ctx context.Context, userData string, item zinc.Booking
 }
 
 func (c *Client) processRefund(ctx context.Context, userData string, item zinc.BookingKtmbCostMissingRes) error {
-	rawTicket, err := c.ktmb.GetTicketRaw(userData, item.BookingNo, item.TicketNo)
+	rawTicket, err := c.ktmb.GetTicketRawContext(ctx, userData, item.BookingNo, item.TicketNo)
 	if err != nil {
 		return fmt.Errorf("get raw KTMB ticket: %w", err)
 	}
@@ -336,7 +336,7 @@ func (c *Client) processRefund(ctx context.Context, userData string, item zinc.B
 			}
 			c.logger.Warn().Err(ticketErr).Str("bookingNo", item.BookingNo).Msg("Could not probe KTMB refund policy; using exact refund field from GetTicket")
 		} else {
-			policy, policyErr := c.ktmb.GetRefundPolicy(userData, booking.BookingData, ticketData)
+			policy, policyErr := c.ktmb.GetRefundPolicyContext(ctx, userData, booking.BookingData, ticketData)
 			if policyErr != nil {
 				c.logger.Warn().Err(policyErr).Str("bookingNo", item.BookingNo).Msg("KTMB refund-policy probe failed")
 			} else if !policy.Status {

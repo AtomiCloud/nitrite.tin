@@ -152,7 +152,7 @@ type fakeTickets struct {
 	policyCalls []string
 }
 
-func (f *fakeTickets) GetTicket(userData, bookingNo, _ string) (ktmb.GenericRes[ktmb.GetTicketRes], error) {
+func (f *fakeTickets) GetTicketContext(_ context.Context, userData, bookingNo, _ string) (ktmb.GenericRes[ktmb.GetTicketRes], error) {
 	f.calls = append(f.calls, bookingNo)
 	f.userData = append(f.userData, userData)
 	if err := f.errors[bookingNo]; err != nil {
@@ -166,7 +166,7 @@ func (f *fakeTickets) GetTicket(userData, bookingNo, _ string) (ktmb.GenericRes[
 	return f.results[bookingNo], nil
 }
 
-func (f *fakeTickets) GetTicketRaw(userData, bookingNo, _ string) (ktmb.GenericRes[json.RawMessage], error) {
+func (f *fakeTickets) GetTicketRawContext(_ context.Context, userData, bookingNo, _ string) (ktmb.GenericRes[json.RawMessage], error) {
 	f.calls = append(f.calls, bookingNo)
 	f.userData = append(f.userData, userData)
 	if err := f.errors[bookingNo]; err != nil {
@@ -175,7 +175,7 @@ func (f *fakeTickets) GetTicketRaw(userData, bookingNo, _ string) (ktmb.GenericR
 	return f.rawResults[bookingNo], nil
 }
 
-func (f *fakeTickets) GetRefundPolicy(_ string, bookingData, _ string) (ktmb.GenericRes[ktmb.RefundPolicyRes], error) {
+func (f *fakeTickets) GetRefundPolicyContext(_ context.Context, _ string, bookingData, _ string) (ktmb.GenericRes[ktmb.RefundPolicyRes], error) {
 	f.policyCalls = append(f.policyCalls, bookingData)
 	return f.policies[bookingData], nil
 }

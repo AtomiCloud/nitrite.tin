@@ -209,12 +209,17 @@ func (p *Enricher) fetchInto(ctx context.Context, store FindStore, userData stri
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	for _, s := range slots {
-		time.Sleep(delay)
+		select {
+		case <-ctx.Done(): // stop launching slots once terminating
+			wg.Wait()
+			return
+		case <-time.After(delay):
+		}
 		wg.Add(1)
 		go func(s Find) {
 			defer wg.Done()
 			d := lib.ZincToHeliumDate(s.Date)
-			find, e := p.client.Find(userData, s.Direction, d, s.Time)
+			find, e := p.client.FindContext(ctx, userData, s.Direction, d, s.Time)
 			if e != nil {
 				p.logger.Error().Ctx(ctx).Err(e).Str("dir", s.Direction).Str("date", s.Date).
 					Str("time", s.Time).Msg("Failed to get find (skipping slot)")

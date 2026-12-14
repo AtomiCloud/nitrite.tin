@@ -28,10 +28,6 @@ func New(ktmb ktmb.Ktmb, session *session.Session, logger *zerolog.Logger) Clien
 	}
 }
 
-func (c *Client) Find(userData, dir string, date string, time string) (FindRes, error) {
-	return c.FindContext(context.Background(), userData, dir, date, time)
-}
-
 func (c *Client) FindContext(ctx context.Context, userData, dir string, date string, time string) (FindRes, error) {
 	c.logger.Info().Msg("Initializing enricher")
 	c.logger.Info().Msgf("Date: %s", date)

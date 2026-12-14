@@ -98,7 +98,7 @@ func (p *Pool) Sync(ctx context.Context) error {
 		}
 
 		l.Info().Str("email", email).Msg("Logging in new account")
-		login, er := p.ktmb.Login(cred.Email, cred.Password)
+		login, er := p.ktmb.LoginContext(ctx, cred.Email, cred.Password)
 		if er != nil {
 			l.Error().Err(er).Str("email", email).Msg("Failed to login, skipping account")
 			continue

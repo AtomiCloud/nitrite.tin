@@ -40,7 +40,7 @@ type Client struct {
 	encr             encryptor.Encryptor[reserver.ReserveDto]
 	recoverEncr      encryptor.Encryptor[lib.RecoverDto]
 	// releaseFn overrides releasing a KTMB reservation (tests only); nil = KTMB
-	releaseFn func(userData, bookingData string) error
+	releaseFn func(ctx context.Context, userData, bookingData string) error
 }
 
 var baseDelay = 1 * time.Second
@@ -195,7 +195,7 @@ func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingD
 
 	if resp.StatusCode == 404 {
 		c.logger.Info().Msg("No booking found, releasing reservation...")
-		_, e := c.buyer.Release(userData, bookingData)
+		_, e := c.buyer.Release(ctx, userData, bookingData)
 		if e != nil {
 			c.logger.Error().Err(e).Msg("Failed to release")
 			return e
@@ -245,7 +245,7 @@ func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingD
 
 	// don't log the passenger object (full name + passport number are PII)
 	c.logger.Info().Str("date", date).Str("time", t).Str("dir", direction).Msg("Buying for reserved booking")
-	purchase, err := c.buyer.Buy(userData, bookingData, p, direction, date, t)
+	purchase, err := c.buyer.Buy(ctx, userData, bookingData, p, direction, date, t)
 	if err != nil {
 		var conflictErr *ConflictError
 		var purchasedErr *PurchasedError
@@ -398,13 +398,13 @@ func (c *Client) releaseLatest(ctx context.Context, latest, original ktmbTokens)
 	if first.BookingData == "" {
 		first = original
 	}
-	err := c.release(first.UserData, first.BookingData)
+	err := c.release(ctx, first.UserData, first.BookingData)
 	if err == nil {
 		return
 	}
 	if first != original {
 		c.logger.Warn().Ctx(ctx).Err(err).Msg("KTMB refused to release with the latest tokens, retrying with the original ones")
-		if err = c.release(original.UserData, original.BookingData); err == nil {
+		if err = c.release(ctx, original.UserData, original.BookingData); err == nil {
 			return
 		}
 	}
@@ -485,7 +485,7 @@ func (c *Client) park(ctx context.Context, id openapi_types.UUID, direction, dat
 	}
 
 	if release {
-		_, e := c.buyer.Release(userData, bookingData)
+		_, e := c.buyer.Release(ctx, userData, bookingData)
 		if e != nil {
 			// best effort: the reservation expires on its own; recovery is queued
 			c.logger.Error().Ctx(ctx).Err(e).Msg("Failed to release KTMB reservation after parking")
@@ -524,11 +524,11 @@ func (c *Client) pushRecover(ctx context.Context, tracer trace.Tracer, enc strin
 }
 
 // release frees a KTMB reservation; a KTMB-side refusal is an error
-func (c *Client) release(userData, bookingData string) error {
+func (c *Client) release(ctx context.Context, userData, bookingData string) error {
 	if c.releaseFn != nil {
-		return c.releaseFn(userData, bookingData)
+		return c.releaseFn(ctx, userData, bookingData)
 	}
-	res, err := c.buyer.Release(userData, bookingData)
+	res, err := c.buyer.Release(ctx, userData, bookingData)
 	if err != nil {
 		return err
 	}
