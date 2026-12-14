@@ -5,10 +5,8 @@ import (
 	"errors"
 	"github.com/AtomiCloud/nitrite.tin/system/config"
 	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/sdk/resource"
-	semconv "go.opentelemetry.io/otel/semconv/v1.22.0"
 	"time"
 )
 
@@ -72,26 +70,11 @@ func (o OtelConfigurator) Configure(ctx context.Context) (shutdown func(context.
 	return
 }
 
+// newResource passes on only the pod identity the chart injects through the
+// standard OTEL_RESOURCE_ATTRIBUTES / OTEL_SERVICE_NAME env. service.name and the
+// where-from keys (durian.cloud.*) are set by Alloy from the pod labels, never here.
 func (o OtelConfigurator) newResource() (*resource.Resource, error) {
-
-	lpsm := resource.NewSchemaless([]attribute.KeyValue{
-		attribute.String("atomicloud.landscape", o.App.Landscape),
-		attribute.String("atomicloud.platform", o.App.Platform),
-		attribute.String("atomicloud.service", o.App.Service),
-		attribute.String("atomicloud.module", o.App.Module),
-		attribute.String("atomicloud.version", o.App.Version),
-	}...)
-
-	def := resource.Default()
-	n := resource.NewSchemaless(
-		semconv.ServiceName(o.App.Platform+"."+o.App.Service+"."+o.App.Module),
-		semconv.ServiceVersion(o.App.Version),
-	)
-	m, err := resource.Merge(def, n)
-	if err != nil {
-		return nil, err
-	}
-	return resource.Merge(m, lpsm)
+	return resource.Default(), nil
 }
 
 func (o OtelConfigurator) newPropagator() propagation.TextMapPropagator {

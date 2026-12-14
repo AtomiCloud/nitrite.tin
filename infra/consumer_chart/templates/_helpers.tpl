@@ -46,7 +46,32 @@ Common labels
 {{- range $k, $v := .Values.serviceTree }}
 "atomi.cloud/{{ $k }}": "{{ $v }}"
 {{- end }}
+{{ include "golang-chart.durianLabels" . }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{- end }}
+
+{{/*
+Fleet where-from labels (observability §2). Alloy copies these to
+durian.cloud.* signal attributes; the app never stamps them itself.
+*/}}
+{{- define "golang-chart.durianLabels" -}}
+durian.cloud/landscape: {{ .Values.serviceTree.landscape | quote }}
+durian.cloud/platform: {{ .Values.serviceTree.platform | quote }}
+durian.cloud/service: {{ .Values.serviceTree.service | quote }}
+durian.cloud/module: {{ .Values.serviceTree.module | default "" | quote }}
+{{- end }}
+
+{{/*
+Pod identity envelope: downward API -> OTEL_RESOURCE_ATTRIBUTES (the only
+resource attributes the Go app passes on). POD_UID must precede its use.
+*/}}
+{{- define "golang-chart.otelEnv" -}}
+- name: POD_UID
+  valueFrom:
+    fieldRef:
+      fieldPath: metadata.uid
+- name: OTEL_RESOURCE_ATTRIBUTES
+  value: "k8s.pod.uid=$(POD_UID),k8s.pod.name=$(POD_NAME),k8s.container.name={{ .Chart.Name }}"
 {{- end }}
 
 {{/*
