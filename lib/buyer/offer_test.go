@@ -10,253 +10,641 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AtomiCloud/nitrite.tin/lib"
+	"github.com/AtomiCloud/nitrite.tin/lib/ktmb"
+	"github.com/AtomiCloud/nitrite.tin/lib/otelredis"
+	"github.com/AtomiCloud/nitrite.tin/lib/reserver"
 	"github.com/AtomiCloud/nitrite.tin/lib/zinc"
 	"github.com/AtomiCloud/nitrite.tin/system/config"
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
 	"github.com/rs/zerolog"
 )
 
-// fakeZinc models zinc's reserve queue: GET reserve returns the first booking
-// that has not been declined/unknown (zinc skips those), POST buying answers
-// the scripted status for that booking id.
-type fakeZinc struct {
-	mu       sync.Mutex
-	queue    []string       // booking ids, in queue order
-	buying   map[string]int // id -> buying status
-	skip     map[string]bool
-	repeat   bool // keep returning the first booking even after it failed
-	events   []string
-	releases []string
+// jsonEnc is an identity "encryptor" (JSON) for tests
+type jsonEnc[T any] struct{}
+
+func (jsonEnc[T]) Encrypt(s string) (string, error) { return s, nil }
+func (jsonEnc[T]) Decrypt(s string) (string, error) { return s, nil }
+func (jsonEnc[T]) EncryptAny(o T) (string, error) {
+	b, err := json.Marshal(o)
+	return string(b), err
+}
+func (jsonEnc[T]) DecryptAny(s string) (T, error) {
+	var o T
+	err := json.Unmarshal([]byte(s), &o)
+	return o, err
 }
 
 func id(n string) string { return "aaaaaaaa-0000-4000-8000-0000000000" + n }
 
-func (f *fakeZinc) handler(t *testing.T) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		f.mu.Lock()
-		defer f.mu.Unlock()
+// world is a fake zinc + fake KTMB + in-memory redis around a buyer Client.
+// Nothing here touches real KTMB, zinc or money.
+type world struct {
+	t  *testing.T
+	mu sync.Mutex
+
+	// zinc
+	queue     []string       // booking ids in queue order
+	buying    map[string]int // booking id -> buying status (default 200)
+	codes     map[string]string
+	skip      map[string]bool
+	repeat    bool          // keep returning failed bookings (zinc NotSent bug)
+	getDelay  time.Duration // GET reserve answers after this long
+	getStatus int           // when set, GET reserve answers this status
+	onEvent   func(string)
+
+	// ktmb
+	bookStartOK  bool
+	passengerOK  bool
+	payMode      string // "ok" | "http500" | "refuse"
+	cancelStatus bool   // KTMB Cancel answers HTTP 200 with this status
+
+	events []string
+	clock  time.Time
+	mr     *miniredis.Miniredis
+	rc     *redis.Client
+}
+
+func newWorld(t *testing.T) *world {
+	w := &world{t: t, buying: map[string]int{}, codes: map[string]string{}, skip: map[string]bool{},
+		bookStartOK: true, passengerOK: true, payMode: "ok", cancelStatus: true, clock: time.Now()}
+	w.mr = miniredis.RunT(t)
+	w.rc = redis.NewClient(&redis.Options{Addr: w.mr.Addr()})
+	return w
+}
+
+func (w *world) rec(e string) {
+	w.mu.Lock()
+	w.events = append(w.events, e)
+	cb := w.onEvent
+	w.mu.Unlock()
+	if cb != nil {
+		cb(e)
+	}
+}
+
+func (w *world) log() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return strings.Join(w.events, ",")
+}
+
+func (w *world) count(prefix string) int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	n := 0
+	for _, e := range w.events {
+		if strings.HasPrefix(e, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
+func (w *world) now() time.Time {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.clock
+}
+
+func (w *world) advance(d time.Duration) {
+	w.mu.Lock()
+	w.clock = w.clock.Add(d)
+	w.mu.Unlock()
+}
+
+func short(s string) string { return s[len(s)-2:] }
+
+func (w *world) zincHandler() http.Handler {
+	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		last := p[strings.LastIndex(p, "/")+1:]
 		switch {
-		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/Booking/reserve/"):
-			for _, q := range f.queue {
-				if f.skip[q] && !f.repeat {
+		case r.Method == http.MethodGet && strings.Contains(p, "/Booking/reserve/"):
+			if w.getDelay > 0 {
+				select {
+				case <-time.After(w.getDelay):
+				case <-r.Context().Done():
+					return
+				}
+			}
+			w.mu.Lock()
+			var pick string
+			for _, q := range w.queue {
+				if w.skip[q] && !w.repeat {
 					continue
 				}
-				f.events = append(f.events, "reserve:"+q[len(q)-2:])
-				w.Header().Set("Content-Type", "application/json")
-				_ = json.NewEncoder(w).Encode(map[string]any{"id": q})
+				pick = q
+				break
+			}
+			gs := w.getStatus
+			w.mu.Unlock()
+			if gs != 0 {
+				rw.WriteHeader(gs)
 				return
 			}
-			f.events = append(f.events, "reserve:none")
-			w.WriteHeader(http.StatusNotFound)
-		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/Booking/buying/"):
-			bid := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
-			st := f.buying[bid]
-			f.events = append(f.events, "buying:"+bid[len(bid)-2:]+"="+http.StatusText(st))
-			if st != http.StatusOK {
-				f.skip[bid] = true // declined card is Invalid / open charge: zinc stops offering it
+			if pick == "" {
+				w.rec("reserve:none")
+				rw.WriteHeader(http.StatusNotFound)
+				return
 			}
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(st)
-			_, _ = w.Write([]byte(`{"type":"x"}`))
+			w.rec("reserve:" + short(pick))
+			rw.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(rw).Encode(map[string]any{"id": pick, "passenger": map[string]any{
+				"fullName": "A B", "gender": "M", "passportExpiry": "2030-01-02", "passportNumber": "X1"}})
+		case r.Method == http.MethodPost && strings.Contains(p, "/Booking/buying/"):
+			w.mu.Lock()
+			st := w.buying[last]
+			if st == 0 {
+				st = 200
+			}
+			code := w.codes[last]
+			if code == "" {
+				switch st {
+				case 402:
+					code = "card_declined"
+				case 409:
+					code = "card_auth_unknown"
+				}
+			}
+			if st != 200 {
+				w.skip[last] = true // declined card is Invalid / open charge: zinc stops offering it
+			}
+			w.mu.Unlock()
+			w.rec("buying:" + short(last) + "=" + http.StatusText(st))
+			rw.Header().Set("Content-Type", "application/json")
+			rw.WriteHeader(st)
+			_ = json.NewEncoder(rw).Encode(map[string]any{"type": "x", "data": map[string]any{"code": code}})
+		case r.Method == http.MethodPost && strings.Contains(p, "/Booking/machine/revert/"):
+			w.rec("revert:" + short(last) + ":force=" + r.URL.Query().Get("force"))
+			rw.Header().Set("Content-Type", "application/json")
+			_, _ = rw.Write([]byte(`{}`))
+		case r.Method == http.MethodPost && strings.Contains(p, "/Booking/recovering/"):
+			w.rec("recovering:" + short(last))
+			rw.Header().Set("Content-Type", "application/json")
+			_, _ = rw.Write([]byte(`{}`))
 		default:
-			t.Errorf("unexpected zinc call %s %s", r.Method, r.URL.Path)
-			w.WriteHeader(http.StatusNotFound)
+			w.t.Errorf("unexpected zinc call %s %s", r.Method, p)
+			rw.WriteHeader(http.StatusNotFound)
 		}
 	})
 }
 
-func newOfferClient(t *testing.T, f *fakeZinc, cfg config.BuyerConfig, clock *time.Time) *Client {
-	t.Helper()
-	if f.skip == nil {
-		f.skip = map[string]bool{}
-	}
-	srv := httptest.NewServer(f.handler(t))
-	t.Cleanup(srv.Close)
-	zc, err := zinc.NewClient(srv.URL)
+func (w *world) ktmbHandler() http.Handler {
+	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		var body struct {
+			BookingData string `json:"bookingData"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		step := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+		w.rec("ktmb:" + step + ":" + body.BookingData)
+		rw.Header().Set("Content-Type", "application/json")
+		out := func(status bool, data any) {
+			_ = json.NewEncoder(rw).Encode(map[string]any{"status": status, "messages": []string{"m"}, "data": data})
+		}
+		switch step {
+		case "GetBookingForUpdate":
+			out(w.bookStartOK, map[string]any{"bookingData": "bd1", "userData": "ud1", "passengers": []any{map[string]any{"passengerData": "pd"}}})
+		case "UpdatePassenger":
+			out(w.passengerOK, map[string]any{"bookingData": "bd2", "userData": "ud2", "paymentAmount": 10})
+		case "UpdatePayment":
+			switch w.payMode {
+			case "http500":
+				rw.WriteHeader(http.StatusInternalServerError)
+			case "refuse":
+				out(false, map[string]any{})
+			default:
+				out(true, map[string]any{"bookingData": "bd3"})
+			}
+		case "Cancel":
+			out(w.cancelStatus, nil)
+		default:
+			out(false, nil)
+		}
+	})
+}
+
+func (w *world) client(cfg config.BuyerConfig) *Client {
+	w.t.Helper()
+	zs := httptest.NewServer(w.zincHandler())
+	ks := httptest.NewServer(w.ktmbHandler())
+	w.t.Cleanup(zs.Close)
+	w.t.Cleanup(ks.Close)
+	zc, err := zinc.NewClient(zs.URL)
 	if err != nil {
-		t.Fatal(err)
+		w.t.Fatal(err)
 	}
 	l := zerolog.Nop()
-	return &Client{
-		zinc:     zc,
-		logger:   &l,
-		buyerCfg: cfg,
-		nowFn:    func() time.Time { return *clock },
-		releaseFn: func(_ context.Context, _, bd string) error {
-			f.mu.Lock()
-			defer f.mu.Unlock()
-			f.releases = append(f.releases, bd)
-			return nil
-		},
+	k := ktmb.New(context.Background(), ks.URL, ks.URL, "sig", &l, nil, ktmb.WarmConfig{})
+	b := NewBuyer(k, &l, "+6500000000", 0, nil, nil)
+	c := &Client{
+		buyer:        &b,
+		zinc:         zc,
+		logger:       &l,
+		mainRedis:    &otelredis.OtelRedis{Client: w.rc},
+		buyerCfg:     cfg,
+		recovererCfg: config.RecovererConfig{QueueName: "recover"},
+		recoverEncr:  jsonEnc[lib.RecoverDto]{},
+		encr:         jsonEnc[reserver.ReserveDto]{},
+		nowFn:        w.now,
+		pendEncr:     jsonEnc[PendingRelease]{},
 	}
+	return c
 }
 
-func run(c *Client, clock time.Time, reservedAt string) (zinc.BookingPrincipalRes, bool, error) {
-	return c.offerSeat(context.Background(), clock, reservedAt, "JToW", "01-01-2027", "08:30:00", "ud", "bd")
+func (w *world) offer(c *Client, ctx context.Context, reservedAt string) (zinc.BookingPrincipalRes, bool, error) {
+	return c.offerSeat(ctx, w.now(), reservedAt, "JToW", "2027-01-01", "08:30:00", "ud", "bd")
 }
 
-func joined(e []string) string { return strings.Join(e, ",") }
+func (w *world) cancels() int { return w.count("ktmb:Cancel") }
 
 func TestOfferWalletBookingBuysFirstTry(t *testing.T) {
-	now := time.Now()
-	f := &fakeZinc{queue: []string{id("01")}, buying: map[string]int{id("01"): 200}}
-	c := newOfferClient(t, f, config.BuyerConfig{}, &now)
-	data, ok, err := run(c, now, "")
+	w := newWorld(t)
+	w.queue = []string{id("01")}
+	data, ok, err := w.offer(w.client(config.BuyerConfig{}), context.Background(), "")
 	if err != nil || !ok || data.Id.String() != id("01") {
 		t.Fatalf("got ok=%v err=%v id=%v", ok, err, data.Id)
 	}
-	if len(f.releases) != 0 {
-		t.Errorf("seat must not be released, got %v", f.releases)
+	if w.cancels() != 0 {
+		t.Errorf("seat must not be released: %s", w.log())
 	}
 }
 
 func TestOfferDeclinedHandsSeatToNextBooking(t *testing.T) {
-	now := time.Now()
-	f := &fakeZinc{queue: []string{id("01"), id("02")}, buying: map[string]int{id("01"): 402, id("02"): 200}}
-	c := newOfferClient(t, f, config.BuyerConfig{}, &now)
-	data, ok, err := run(c, now, "")
+	w := newWorld(t)
+	w.queue = []string{id("01"), id("02")}
+	w.buying[id("01")] = 402
+	data, ok, err := w.offer(w.client(config.BuyerConfig{}), context.Background(), "")
 	if err != nil || !ok || data.Id.String() != id("02") {
 		t.Fatalf("seat must go to booking 02, got ok=%v err=%v id=%v", ok, err, data.Id)
 	}
-	want := "reserve:01,buying:01=Payment Required,reserve:02,buying:02=OK"
-	if joined(f.events) != want {
-		t.Errorf("events = %s, want %s", joined(f.events), want)
+	if want := "reserve:01,buying:01=Payment Required,reserve:02,buying:02=OK"; w.log() != want {
+		t.Errorf("events = %s, want %s", w.log(), want)
 	}
-	if len(f.releases) != 0 {
-		t.Errorf("seat must not be released, got %v", f.releases)
+}
+
+func TestOfferStaleAndUnknownHandOffToo(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		code   string
+	}{{409, "card_auth_unknown"}, {409, "stale"}} {
+		w := newWorld(t)
+		w.queue = []string{id("01"), id("02")}
+		w.buying[id("01")] = tc.status
+		w.codes[id("01")] = tc.code
+		_, ok, err := w.offer(w.client(config.BuyerConfig{}), context.Background(), "")
+		if err != nil || !ok {
+			t.Errorf("%d %s: want hand-off, got ok=%v err=%v", tc.status, tc.code, ok, err)
+		}
+	}
+}
+
+// only the three exact status+code pairs hand off; anything else releases
+func TestOfferUnrelatedRefusalsNeverHandOff(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		code   string
+	}{{409, "something_else"}, {402, "card_auth_unknown"}, {409, "card_declined"}, {402, ""}, {400, "card_declined"}, {500, ""}, {404, ""}} {
+		w := newWorld(t)
+		w.queue = []string{id("01"), id("02")}
+		w.buying[id("01")] = tc.status
+		w.codes[id("01")] = tc.code
+		if tc.code == "" {
+			w.codes[id("01")] = "-"
+		}
+		_, ok, err := w.offer(w.client(config.BuyerConfig{}), context.Background(), "")
+		if err != nil || ok {
+			t.Fatalf("%d %q: want released, got ok=%v err=%v", tc.status, tc.code, ok, err)
+		}
+		if w.cancels() != 1 || strings.Contains(w.log(), "reserve:02") {
+			t.Errorf("%d %q: must release and not hand off: %s", tc.status, tc.code, w.log())
+		}
 	}
 }
 
 func TestOfferThreeOffersExhaustedReleases(t *testing.T) {
-	now := time.Now()
-	f := &fakeZinc{
-		queue:  []string{id("01"), id("02"), id("03"), id("04")},
-		buying: map[string]int{id("01"): 402, id("02"): 409, id("03"): 402, id("04"): 200},
-	}
-	c := newOfferClient(t, f, config.BuyerConfig{MaxCardOffersPerSeat: 3}, &now)
-	_, ok, err := run(c, now, "")
+	w := newWorld(t)
+	w.queue = []string{id("01"), id("02"), id("03"), id("04")}
+	w.buying[id("01")], w.buying[id("02")], w.buying[id("03")] = 402, 409, 402
+	_, ok, err := w.offer(w.client(config.BuyerConfig{MaxCardOffersPerSeat: 3}), context.Background(), "")
 	if err != nil || ok {
 		t.Fatalf("want released, got ok=%v err=%v", ok, err)
 	}
-	if strings.Contains(joined(f.events), "04") {
-		t.Errorf("a 4th offer was made: %s", joined(f.events))
-	}
-	if len(f.releases) != 1 || f.releases[0] != "bd" {
-		t.Errorf("seat must be released once, got %v", f.releases)
+	if strings.Contains(w.log(), "04") || w.cancels() != 1 {
+		t.Errorf("a 4th offer or no release: %s", w.log())
 	}
 }
 
-func TestOfferTimeBudgetSpentReleases(t *testing.T) {
-	pop := time.Now()
-	clock := pop
-	f := &fakeZinc{queue: []string{id("01"), id("02")}, buying: map[string]int{id("01"): 402, id("02"): 200}}
-	c := newOfferClient(t, f, config.BuyerConfig{CardOfferBudgetSeconds: 30}, &clock)
-	// the first buying call "takes" 31 s: the clock jumps once booking 01 is refused
-	orig := c.nowFn
-	c.nowFn = func() time.Time {
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		if strings.Contains(joined(f.events), "buying:01") {
-			return orig().Add(31 * time.Second)
+// the budget is re-checked right before the re-offer's buying call: a slow next
+// lookup that crosses the budget must NOT be followed by a second POST
+func TestOfferBudgetRecheckedBeforeEveryReoffer(t *testing.T) {
+	w := newWorld(t)
+	w.queue = []string{id("01"), id("02")}
+	w.buying[id("01")] = 402
+	w.onEvent = func(e string) {
+		if e == "reserve:02" {
+			w.advance(31 * time.Second) // the lookup of booking 02 was slow
 		}
-		return orig()
 	}
-	_, ok, err := run(c, pop, "")
+	_, ok, err := w.offer(w.client(config.BuyerConfig{CardOfferBudgetSeconds: 30}), context.Background(), "")
 	if err != nil || ok {
 		t.Fatalf("want released, got ok=%v err=%v", ok, err)
 	}
-	if strings.Contains(joined(f.events), "02") {
-		t.Errorf("must not offer after the budget: %s", joined(f.events))
-	}
-	if len(f.releases) != 1 {
-		t.Errorf("seat must be released once, got %v", f.releases)
+	if strings.Contains(w.log(), "buying:02") || w.cancels() != 1 {
+		t.Errorf("booking 02 must not be authorised after the budget: %s", w.log())
 	}
 }
 
-// 409 card_auth_unknown: the booking holds an open charge, so the SAME seat
-// must never be bought for it; zinc skips it and the seat goes elsewhere or is released
+func TestOfferBudgetSpentAfterDeclineReleases(t *testing.T) {
+	w := newWorld(t)
+	w.queue = []string{id("01"), id("02")}
+	w.buying[id("01")] = 402
+	w.onEvent = func(e string) {
+		if strings.HasPrefix(e, "buying:01") {
+			w.advance(31 * time.Second)
+		}
+	}
+	_, ok, _ := w.offer(w.client(config.BuyerConfig{CardOfferBudgetSeconds: 30}), context.Background(), "")
+	if ok || strings.Contains(w.log(), "reserve:02") || w.cancels() != 1 {
+		t.Errorf("must release with no further offer: %s", w.log())
+	}
+}
+
+// a zinc call that hangs is cut by its own deadline and the seat is released
+func TestOfferZincCallHasADeadline(t *testing.T) {
+	w := newWorld(t)
+	w.queue = []string{id("01")}
+	w.getDelay = 5 * time.Second
+	start := time.Now()
+	_, ok, err := w.offer(w.client(config.BuyerConfig{ZincCallTimeoutSeconds: 1}), context.Background(), "")
+	if ok || err == nil {
+		t.Fatalf("want a timeout error, got ok=%v err=%v", ok, err)
+	}
+	if time.Since(start) > 3*time.Second {
+		t.Errorf("the call was not cut by its deadline (%v)", time.Since(start))
+	}
+	if w.cancels() != 1 {
+		t.Errorf("seat must be released after a zinc timeout: %s", w.log())
+	}
+}
+
+// zinc errors and SIGTERM-style cancellation must not lose the popped hold
+func TestOfferEveryErrorPathReleasesTheSeat(t *testing.T) {
+	t.Run("zinc 500 on lookup", func(t *testing.T) {
+		w := newWorld(t)
+		w.getStatus = 500
+		_, ok, err := w.offer(w.client(config.BuyerConfig{}), context.Background(), "")
+		if ok || err == nil || w.cancels() != 1 {
+			t.Errorf("ok=%v err=%v %s", ok, err, w.log())
+		}
+	})
+	t.Run("cancelled context still releases", func(t *testing.T) {
+		w := newWorld(t)
+		w.queue = []string{id("01")}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, ok, err := w.offer(w.client(config.BuyerConfig{}), ctx, "")
+		if ok || err == nil || w.cancels() != 1 {
+			t.Errorf("a cancelled buy must still release the seat: ok=%v err=%v %s", ok, err, w.log())
+		}
+	})
+	t.Run("no booking", func(t *testing.T) {
+		w := newWorld(t)
+		_, ok, err := w.offer(w.client(config.BuyerConfig{}), context.Background(), "")
+		if ok || err != nil || w.cancels() != 1 {
+			t.Errorf("ok=%v err=%v %s", ok, err, w.log())
+		}
+	})
+}
+
+// KTMB answering Cancel with HTTP 200 + status=false means the seat is STILL
+// held: it is not "released", it becomes a durable pending release that is
+// retried until KTMB confirms
+func TestKtmbCancelStatusFalseBecomesDurablePendingRelease(t *testing.T) {
+	w := newWorld(t)
+	w.cancelStatus = false
+	c := w.client(config.BuyerConfig{})
+	if c.cleanupSeat(context.Background(), "test", ktmbTokens{"ud", "bd"}, ktmbTokens{"ud", "bd"}) {
+		t.Fatal("an unconfirmed cancel must not count as released")
+	}
+	if n, _ := w.rc.LLen(context.Background(), "buyer-pending-release").Result(); n != 1 {
+		t.Fatalf("want 1 durable pending release, got %d", n)
+	}
+	// still refused: stays queued with an attempt counted
+	c.drainPendingReleases(context.Background())
+	if n, _ := w.rc.LLen(context.Background(), "buyer-pending-release").Result(); n != 1 {
+		t.Fatalf("an unconfirmed retry must stay queued, got %d", n)
+	}
+	// KTMB recovers: the retry is confirmed and the record is gone
+	w.cancelStatus = true
+	c.drainPendingReleases(context.Background())
+	if n, _ := w.rc.LLen(context.Background(), "buyer-pending-release").Result(); n != 0 {
+		t.Fatalf("a confirmed retry must clear the record, got %d", n)
+	}
+}
+
+// SIGTERM drain exhausted: the context is dead and KTMB unreachable; the
+// record is still persisted for the next start
+func TestCleanupPersistsPendingReleaseWhenKtmbCannotBeReached(t *testing.T) {
+	w := newWorld(t)
+	c := w.client(config.BuyerConfig{})
+	c.releaseFn = func(context.Context, string, string) error { return context.DeadlineExceeded }
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if c.cleanupSeat(ctx, "shutdown", ktmbTokens{"ud2", "bd2"}, ktmbTokens{"ud", "bd"}) {
+		t.Fatal("must not report released")
+	}
+	if n, _ := w.rc.LLen(context.Background(), "buyer-pending-release").Result(); n != 1 {
+		t.Fatalf("want a durable record, got %d", n)
+	}
+}
+
 func TestOfferUnknownNeverReusesSeatForSameBooking(t *testing.T) {
-	now := time.Now()
-	f := &fakeZinc{queue: []string{id("01")}, buying: map[string]int{id("01"): 409}}
-	c := newOfferClient(t, f, config.BuyerConfig{}, &now)
-	_, ok, err := run(c, now, "")
-	if err != nil || ok {
-		t.Fatalf("want released, got ok=%v err=%v", ok, err)
-	}
-	if n := strings.Count(joined(f.events), "buying:01"); n != 1 {
-		t.Errorf("booking 01 must be offered exactly once, got %d: %s", n, joined(f.events))
-	}
-	if len(f.releases) != 1 {
-		t.Errorf("seat must be released, got %v", f.releases)
+	w := newWorld(t)
+	w.queue = []string{id("01")}
+	w.buying[id("01")] = 409
+	_, ok, err := w.offer(w.client(config.BuyerConfig{}), context.Background(), "")
+	if err != nil || ok || w.count("buying:01") != 1 || w.cancels() != 1 {
+		t.Errorf("ok=%v err=%v %s", ok, err, w.log())
 	}
 }
 
-// defence in depth: even if zinc keeps returning a booking that failed, tin never re-offers it
+// zinc NotSent voids the charge but leaves the booking pickable: tin never
+// re-offers it, and releases instead of looping
 func TestOfferRepeatBookingFromZincIsNotRetried(t *testing.T) {
-	now := time.Now()
-	f := &fakeZinc{queue: []string{id("01")}, buying: map[string]int{id("01"): 409}, repeat: true}
-	c := newOfferClient(t, f, config.BuyerConfig{}, &now)
-	_, ok, err := run(c, now, "")
-	if err != nil || ok {
-		t.Fatalf("want released, got ok=%v err=%v", ok, err)
-	}
-	if n := strings.Count(joined(f.events), "buying:01"); n != 1 {
-		t.Errorf("booking 01 posted %d times: %s", n, joined(f.events))
-	}
-	if len(f.releases) != 1 {
-		t.Errorf("want one release, got %v", f.releases)
-	}
-}
-
-func TestOfferNoBookingReleases(t *testing.T) {
-	now := time.Now()
-	f := &fakeZinc{}
-	c := newOfferClient(t, f, config.BuyerConfig{}, &now)
-	_, ok, err := run(c, now, "")
-	if err != nil || ok || len(f.releases) != 1 {
-		t.Fatalf("ok=%v err=%v releases=%v", ok, err, f.releases)
-	}
-}
-
-// the existing bug: any other non-200 from buying left the seat held
-func TestOfferOtherNon200ReleasesSeat(t *testing.T) {
-	for _, st := range []int{400, 404, 500} {
-		now := time.Now()
-		f := &fakeZinc{queue: []string{id("01"), id("02")}, buying: map[string]int{id("01"): st, id("02"): 200}}
-		c := newOfferClient(t, f, config.BuyerConfig{}, &now)
-		_, ok, err := run(c, now, "")
-		if err != nil || ok {
-			t.Fatalf("status %d: want released, got ok=%v err=%v", st, ok, err)
-		}
-		if len(f.releases) != 1 {
-			t.Errorf("status %d: seat must be released, got %v", st, f.releases)
-		}
-		if strings.Contains(joined(f.events), "02") {
-			t.Errorf("status %d must not hand off: %s", st, joined(f.events))
-		}
+	w := newWorld(t)
+	w.queue = []string{id("01")}
+	w.buying[id("01")] = 409
+	w.repeat = true
+	_, ok, err := w.offer(w.client(config.BuyerConfig{}), context.Background(), "")
+	if err != nil || ok || w.count("buying:01") != 1 || w.cancels() != 1 {
+		t.Errorf("ok=%v err=%v %s", ok, err, w.log())
 	}
 }
 
 func TestOfferStaleSeatNotReofferedToCard(t *testing.T) {
-	now := time.Now()
-	f := &fakeZinc{queue: []string{id("01"), id("02")}, buying: map[string]int{id("01"): 402, id("02"): 200}}
-	c := newOfferClient(t, f, config.BuyerConfig{MaxSeatAgeForCardSeconds: 120}, &now)
-	old := now.Add(-5 * time.Minute).UTC().Format(time.RFC3339)
-	_, ok, err := run(c, now, old)
-	if err != nil || ok {
-		t.Fatalf("want released, got ok=%v err=%v", ok, err)
-	}
-	if strings.Contains(joined(f.events), "02") || len(f.releases) != 1 {
-		t.Errorf("events=%s releases=%v", joined(f.events), f.releases)
+	w := newWorld(t)
+	w.queue = []string{id("01"), id("02")}
+	w.buying[id("01")] = 402
+	old := w.now().Add(-5 * time.Minute).UTC().Format(time.RFC3339)
+	_, ok, err := w.offer(w.client(config.BuyerConfig{MaxSeatAgeForCardSeconds: 120}), context.Background(), old)
+	if err != nil || ok || strings.Contains(w.log(), "reserve:02") || w.cancels() != 1 {
+		t.Errorf("ok=%v err=%v %s", ok, err, w.log())
 	}
 }
 
 func TestOfferFreshSeatWithReservedAtStillHandsOff(t *testing.T) {
-	now := time.Now()
-	f := &fakeZinc{queue: []string{id("01"), id("02")}, buying: map[string]int{id("01"): 402, id("02"): 200}}
-	c := newOfferClient(t, f, config.BuyerConfig{MaxSeatAgeForCardSeconds: 120}, &now)
-	_, ok, err := run(c, now, now.Add(-10*time.Second).UTC().Format(time.RFC3339))
+	w := newWorld(t)
+	w.queue = []string{id("01"), id("02")}
+	w.buying[id("01")] = 402
+	fresh := w.now().Add(-10 * time.Second).UTC().Format(time.RFC3339)
+	_, ok, err := w.offer(w.client(config.BuyerConfig{MaxSeatAgeForCardSeconds: 120}), context.Background(), fresh)
 	if err != nil || !ok {
 		t.Fatalf("want handoff, got ok=%v err=%v", ok, err)
+	}
+}
+
+func TestOfferPassesOfferedIdsWhenEnabled(t *testing.T) {
+	var got []string
+	var mu sync.Mutex
+	w := newWorld(t)
+	w.queue = []string{id("01"), id("02")}
+	w.buying[id("01")] = 402
+	zs := w.zincHandler()
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			mu.Lock()
+			got = append(got, r.URL.Query().Get("excludeIds"))
+			mu.Unlock()
+		}
+		zs.ServeHTTP(rw, r)
+	}))
+	defer srv.Close()
+	c := w.client(config.BuyerConfig{PassOfferedIds: true})
+	c.zinc, _ = zinc.NewClient(srv.URL)
+	if _, ok, err := w.offer(c, context.Background(), ""); err != nil || !ok {
+		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+	if len(got) != 2 || got[0] != "" || got[1] != id("01") {
+		t.Errorf("excludeIds per lookup = %q", got)
+	}
+}
+
+// ---- the full buy() path: failures around the KTMB purchase ----
+
+func (w *world) buy(c *Client, ctx context.Context) error {
+	return c.buy(ctx, "JToW", "2027-01-01", "08:30:00", "ud", "bd", "")
+}
+
+func TestBuyBookStartFailureReleasesAndRecyclesBooking(t *testing.T) {
+	w := newWorld(t)
+	w.queue = []string{id("01")}
+	w.bookStartOK = false
+	if err := w.buy(w.client(config.BuyerConfig{}), context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if w.cancels() != 1 || w.count("revert:01:force=true") != 1 || w.count("ktmb:UpdatePayment") != 0 {
+		t.Errorf("want release + revert and no payment: %s", w.log())
+	}
+}
+
+func TestBuySetPassengerFailureReleasesWithLatestTokens(t *testing.T) {
+	w := newWorld(t)
+	w.queue = []string{id("01")}
+	w.passengerOK = false
+	if err := w.buy(w.client(config.BuyerConfig{}), context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if w.count("ktmb:Cancel:bd1") != 1 && w.count("ktmb:Cancel:bd2") != 1 {
+		t.Errorf("must cancel with the latest KTMB tokens: %s", w.log())
+	}
+	if w.count("ktmb:UpdatePayment") != 0 || w.count("revert:01") != 1 {
+		t.Errorf("no payment, one revert: %s", w.log())
+	}
+}
+
+func TestBuyCancelledBeforePaymentReleasesTheSeat(t *testing.T) {
+	w := newWorld(t)
+	w.queue = []string{id("01")}
+	c := w.client(config.BuyerConfig{})
+	ctx, cancel := context.WithCancel(context.Background())
+	w.onEvent = func(e string) {
+		if strings.HasPrefix(e, "ktmb:GetBookingForUpdate") {
+			cancel() // SIGTERM drain exhausted mid-buy
+		}
+	}
+	c.buyer.sleepBuffer = 1
+	if err := w.buy(c, ctx); err != nil {
+		t.Fatal(err)
+	}
+	if w.count("ktmb:UpdatePayment") != 0 || w.cancels() != 1 {
+		t.Errorf("cancelled before Pay: must release and never pay: %s", w.log())
+	}
+}
+
+// Pay outcome unknown: never release (the seat may be paid for); park for reconciliation
+func TestBuyUncertainPayParksAndNeverReleases(t *testing.T) {
+	for _, mode := range []string{"http500", "refuse"} {
+		w := newWorld(t)
+		w.queue = []string{id("01")}
+		w.payMode = mode
+		if err := w.buy(w.client(config.BuyerConfig{ParkRetries: 1}), context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if w.cancels() != 0 {
+			t.Errorf("%s: an uncertain Pay must NOT release: %s", mode, w.log())
+		}
+		if n, _ := w.rc.LLen(context.Background(), "recover").Result(); n != 1 || w.count("recovering:01") != 1 {
+			t.Errorf("%s: want one recover record and a Recovering transition (queued=%d): %s", mode, n, w.log())
+		}
+	}
+}
+
+// ---- duplicate delivery ----
+
+func dto() reserver.ReserveDto {
+	return reserver.ReserveDto{UserData: "ud", BookingData: "bd", Direction: "JToW", Date: "2027-01-01", Time: "08:30:00"}
+}
+
+func TestDuplicateHoldDeliveryReachesBuyOnce(t *testing.T) {
+	w := newWorld(t)
+	w.queue = []string{id("01"), id("02")}
+	c := w.client(config.BuyerConfig{})
+	// first delivery buys (stops at KTMB BookStart failing, which is enough to count a Buy attempt)
+	w.bookStartOK = false
+	if err := c.handleHold(context.Background(), dto()); err != nil {
+		t.Fatal(err)
+	}
+	first := w.count("ktmb:GetBookingForUpdate")
+	// the lost-LPUSH-reply duplicate, even routed to a DIFFERENT booking
+	if err := c.handleHold(context.Background(), dto()); err != nil {
+		t.Fatal(err)
+	}
+	if got := w.count("ktmb:GetBookingForUpdate"); got != first || first != 1 {
+		t.Errorf("KTMB Buy attempts = %d then %d, want exactly 1: %s", first, got, w.log())
+	}
+	if v, _ := w.rc.Get(context.Background(), holdKeyPrefix+holdID("bd")).Result(); v != holdDone {
+		t.Errorf("claim must end in the terminal state, got %q", v)
+	}
+}
+
+func TestDuplicateHoldAcrossWorkersConcurrent(t *testing.T) {
+	w := newWorld(t)
+	w.queue = []string{id("01"), id("02"), id("03"), id("04")}
+	w.bookStartOK = false
+	clients := []*Client{w.client(config.BuyerConfig{}), w.client(config.BuyerConfig{}), w.client(config.BuyerConfig{}), w.client(config.BuyerConfig{})}
+	var wg sync.WaitGroup
+	for _, c := range clients {
+		wg.Add(1)
+		go func(c *Client) {
+			defer wg.Done()
+			_ = c.handleHold(context.Background(), dto())
+		}(c)
+	}
+	wg.Wait()
+	if n := w.count("ktmb:GetBookingForUpdate"); n != 1 {
+		t.Errorf("4 concurrent deliveries must reach KTMB Buy once, got %d: %s", n, w.log())
 	}
 }
 

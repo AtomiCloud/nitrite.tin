@@ -91,6 +91,14 @@ type BuyerConfig struct {
 	// MaxSeatAgeForCardSeconds: a seat older than this (from reservedAt) is
 	// released instead of being offered to another card booking. 0 = 120.
 	MaxSeatAgeForCardSeconds int
+	// ZincCallTimeoutSeconds bounds each zinc call of the offer loop. 0 = 15.
+	ZincCallTimeoutSeconds int
+	// PendingReleaseQueue is the Redis list of seat releases KTMB could not
+	// confirm before shutdown; the buyer retries them. Empty = buyer-pending-release.
+	PendingReleaseQueue string
+	// PassOfferedIds sends the already-offered booking ids to GET reserve as
+	// excludeIds, for a zinc that supports it (off until zinc ships it).
+	PassOfferedIds bool
 }
 
 // Terminator Config

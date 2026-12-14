@@ -42,6 +42,7 @@ func (state *State) Buyer(c *cli.Context) error {
 	b := buyer.NewBuyer(k, state.Logger, state.Config.Buyer.ContactNumber, state.Config.Buyer.SleepBuffer, state.Config.Buyer.ConflictPatterns, state.Config.Buyer.RevertPatterns, state.Config.Buyer.PayEnabled)
 	client := buyer.New(&b, &mainRedis, &streamRedis, state.OtelConfigurator, state.Logger, state.Config.Stream, state.Config.Buyer,
 		state.Config.Recoverer, state.Psm, zClient, encr, recoverEncr)
+	client.WithPendingReleases(encryptor.NewSymEncryptor[buyer.PendingRelease](state.Config.Encryptor.Key, state.Logger))
 
 	state.MarkReady()
 	err := client.Start(ctx)

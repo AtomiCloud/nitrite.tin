@@ -62,3 +62,39 @@ func matchesConflict(patterns, messages []string) bool {
 	}
 	return false
 }
+
+// PrePayError marks a failure BEFORE any money moved at KTMB (BookStart or
+// SetPassenger failed, or the buy was cancelled before Pay). The held seat is
+// known to be unpaid, so the caller releases it (Tokens are the freshest
+// KTMB tokens for the hold) and recycles the booking.
+type PrePayError struct {
+	Cause  error
+	Tokens ktmbTokens
+}
+
+func (e *PrePayError) Error() string { return fmt.Sprintf("failure before payment: %v", e.Cause) }
+func (e *PrePayError) Unwrap() error { return e.Cause }
+
+// UncertainError marks a Pay or Complete call whose outcome is unknown (the
+// request may have been captured). The seat must NOT be released; the booking
+// is parked for the recoverer, which reconciles against KTMB's ticket list.
+type UncertainError struct {
+	Stage string
+	Cause error
+}
+
+func (e *UncertainError) Error() string {
+	return fmt.Sprintf("ktmb %s outcome uncertain: %v", e.Stage, e.Cause)
+}
+func (e *UncertainError) Unwrap() error { return e.Cause }
+
+// tokensOr returns t, or fallback when t carries no booking data
+func tokensOr(t, fallback ktmbTokens) ktmbTokens {
+	if t.BookingData == "" {
+		return fallback
+	}
+	if t.UserData == "" {
+		t.UserData = fallback.UserData
+	}
+	return t
+}

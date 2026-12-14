@@ -43,6 +43,8 @@ type Client struct {
 	releaseFn func(ctx context.Context, userData, bookingData string) error
 	// nowFn overrides the clock (tests only); nil = time.Now
 	nowFn func() time.Time
+	// pendEncr encrypts durable pending seat-release records (nil = none kept)
+	pendEncr encryptor.Encryptor[PendingRelease]
 }
 
 var baseDelay = 1 * time.Second
@@ -114,6 +116,20 @@ func New(buyer *Buyer, mainRedis, streamRedis *otelredis.OtelRedis, otelConfigur
 func (c *Client) Start(ctx context.Context) error {
 	maxCounter := c.buyerCfg.BackoffLimit
 
+	// retry durable pending seat releases in the background until shutdown
+	go func() {
+		tick := time.NewTicker(pendingDrainInterval)
+		defer tick.Stop()
+		for {
+			c.drainPendingReleases(ctx)
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+			}
+		}
+	}()
+
 	errorCounter := 0
 
 	for {
@@ -168,12 +184,7 @@ func (c *Client) loop(ctx context.Context) (bool, error) {
 			return e
 		}
 		c.logger.Info().Any("reserveDto", reserveDto).Ctx(ctx).Msg("Reserver emitted signal decrypted")
-		er := c.buy(ctx, reserveDto.Direction, reserveDto.Date, reserveDto.Time, reserveDto.UserData, reserveDto.BookingData, reserveDto.ReservedAt)
-		if er != nil {
-			c.logger.Error().Err(er).Str("date", reserveDto.Date).Str("time", reserveDto.Time).Str("dir", reserveDto.Direction).Msg("Failed to buy")
-			return er
-		}
-		return nil
+		return c.handleHold(ctx, reserveDto)
 	})
 	if err != nil {
 		c.logger.Error().
@@ -184,6 +195,32 @@ func (c *Client) loop(ctx context.Context) (bool, error) {
 		c.logger.Info().Msg("Buyer queue pop loop ended without failure")
 	}
 	return false, nil
+}
+
+// handleHold claims the hold by its stable id (so a duplicated queue message
+// can never reach KTMB Buy twice, even across workers) and buys for it
+func (c *Client) handleHold(ctx context.Context, reserveDto reserver.ReserveDto) error {
+	hid := holdID(reserveDto.BookingData)
+	claimed, cerr := c.claimHold(ctx, hid)
+	if cerr != nil {
+		// cannot tell whether another worker owns this hold: fail closed, never buy
+		c.logger.Error().Err(cerr).Str("holdId", hid).Msg("Failed to claim the hold, releasing the seat instead of buying")
+		c.cleanupSeat(ctx, "hold claim failed", ktmbTokens{reserveDto.UserData, reserveDto.BookingData}, ktmbTokens{reserveDto.UserData, reserveDto.BookingData})
+		return cerr
+	}
+	if !claimed {
+		// a duplicated queue message: the first delivery owns the seat, so do not touch it
+		c.logger.Warn().Str("holdId", hid).Msg("Duplicate hold delivery ignored")
+		c.recordCounter(ctx, "buyer_duplicate_hold_total", "ignored")
+		return nil
+	}
+	defer c.finishHold(ctx, hid)
+	er := c.buy(ctx, reserveDto.Direction, reserveDto.Date, reserveDto.Time, reserveDto.UserData, reserveDto.BookingData, reserveDto.ReservedAt)
+	if er != nil {
+		c.logger.Error().Err(er).Str("date", reserveDto.Date).Str("time", reserveDto.Time).Str("dir", reserveDto.Direction).Msg("Failed to buy")
+		return er
+	}
+	return nil
 }
 
 func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingData, reservedAt string) error {
@@ -209,6 +246,8 @@ func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingD
 		var conflictErr *ConflictError
 		var purchasedErr *PurchasedError
 		var revertErr *RevertError
+		var prePayErr *PrePayError
+		var uncertainErr *UncertainError
 		switch {
 		case errors.As(err, &revertErr):
 			// transient failure that captured NO ticket (KTMB wallet cannot pay) —
@@ -226,6 +265,23 @@ func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingD
 			// identifiers so the recoverer can force-complete deterministically
 			c.logger.Warn().Ctx(ctx).Err(err).Str("bookingNo", purchasedErr.BookingNo).Str("ticketNo", purchasedErr.TicketNo).Msg("Purchase captured but ticket retrieval failed, parking booking for recovery")
 			return c.park(ctx, data.Id, direction, date, t, p, purchasedErr.BookingNo, purchasedErr.TicketNo, userData, bookingData, false)
+		case errors.As(err, &prePayErr):
+			// nothing was paid: release the seat (freshest tokens) on a context that
+			// survives SIGTERM, then recycle the booking Buying -> Pending
+			c.logger.Warn().Ctx(ctx).Err(err).Str("date", date).Str("time", t).Str("dir", direction).Msg("Failure before payment, releasing the seat and recycling the booking")
+			c.cleanupSeat(ctx, "pre-payment failure", prePayErr.Tokens, ktmbTokens{userData, bookingData})
+			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), revertAttemptTimeout)
+			defer cancel()
+			if e := c.forceRevertOnce(rctx, data.Id); e != nil {
+				c.logger.Error().Ctx(ctx).Err(e).Str("bookingId", data.Id.String()).Msg("Failed to revert booking to Pending (helium reverter cron recycles it after 5 min)")
+			}
+			return nil
+		case errors.As(err, &uncertainErr):
+			// Pay/Complete outcome unknown: the seat may be paid for. Never release;
+			// park for the recoverer, which reconciles against KTMB's ticket list
+			c.logger.Error().Ctx(ctx).Err(err).Str("stage", uncertainErr.Stage).Msg("Payment outcome uncertain, parking booking for reconciliation (seat NOT released)")
+			pctx := context.WithoutCancel(ctx)
+			return c.park(pctx, data.Id, direction, date, t, p, "", "", userData, bookingData, false)
 		default:
 			c.logger.Error().Ctx(ctx).Err(err).Str("date", date).Str("time", t).Str("dir", direction).Msg("failed to buy")
 			return err
