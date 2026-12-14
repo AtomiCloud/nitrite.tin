@@ -226,6 +226,18 @@ func (c *Client) Sweep(ctx context.Context, skip map[string]bool) error {
 		c.logger.Error().Ctx(ctx).Err(err).Msg("Failed to list recovering bookings for sweep")
 		return err
 	}
+	// a buyer that paid but could not park its booking before a hard drain leaves
+	// it in Buying: reconcile those by ticket lookup too (best effort; the
+	// helium reverter only recycles Buying bookings that carry no ticket risk)
+	minutes := int32(c.config.StuckBuyingMinutes)
+	if minutes <= 0 {
+		minutes = defaultStuckBuyingMinutes
+	}
+	if stuck, serr := c.listStuckBuying(ctx, minutes); serr != nil {
+		c.logger.Error().Ctx(ctx).Err(serr).Msg("Failed to list stuck Buying bookings for sweep")
+	} else {
+		bookings = append(bookings, stuck...)
+	}
 	if len(bookings) == 0 {
 		return nil
 	}
@@ -324,7 +336,7 @@ func (c *Client) requeue(ctx context.Context, dto lib.RecoverDto) {
 	if dto.Attempts >= c.config.MaxAttempts {
 		c.logger.Error().Ctx(ctx).Str("bookingId", dto.BookingId).Int("attempts", dto.Attempts).
 			Msg("Recover item exceeded max attempts, parking for manual intervention")
-		if err := c.markManualIntervention(ctx, dto.BookingId); err != nil {
+		if err := c.markManualIntervention(ctx, dto.BookingId, dto.AttemptId); err != nil {
 			// keep it on the queue rather than lose it
 			c.logger.Error().Ctx(ctx).Err(err).Str("bookingId", dto.BookingId).Msg("Failed to park exhausted item, re-queueing anyway")
 		} else {

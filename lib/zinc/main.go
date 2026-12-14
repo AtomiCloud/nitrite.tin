@@ -450,6 +450,10 @@ type GetApiVVersionBookingParams struct {
 	// NOTE: manually added for the zinc recovery-retry contract (zinc PR #35);
 	// regenerate via `pls sdk:gen` against a zinc carrying that PR to reconcile.
 	MissingTicket *bool `form:"MissingTicket,omitempty" json:"MissingTicket,omitempty"`
+	// StuckForMinutes filters to bookings that have sat in their status for at
+	// least this long (the helium reverter uses it with Status=Buying).
+	// NOTE: manually added; regenerate via `pls sdk:gen`.
+	StuckForMinutes *int32 `form:"StuckForMinutes,omitempty" json:"StuckForMinutes,omitempty"`
 }
 
 // PostApiVVersionBookingCancelIdParams defines parameters for PostApiVVersionBookingCancelId.
@@ -2524,6 +2528,10 @@ func NewGetApiVVersionBookingRequest(server string, version string, params *GetA
 				}
 			}
 
+		}
+
+		if params.StuckForMinutes != nil {
+			queryValues.Add("StuckForMinutes", fmt.Sprint(*params.StuckForMinutes))
 		}
 
 		queryURL.RawQuery = queryValues.Encode()

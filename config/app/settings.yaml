@@ -105,6 +105,8 @@ recoverer:
   repairLimit: 100
   # a booking parked after an uncertain Pay/Complete is not recycled before this
   uncertainGraceMinutes: 60
+  # the sweep also reconciles bookings stuck in Buying this long (paid but never parked)
+  stuckBuyingMinutes: 15
   # KTMB PrintTicket error substrings that DEFINITIVELY mean the booking or
   # ticket is unknown to KTMB — only these park the booking for a human; any
   # other error (network, 5xx, session expiry) is retried next sweep. An empty

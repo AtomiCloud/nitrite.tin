@@ -31,6 +31,10 @@ type zincStub struct {
 	recycleBody string
 	// bookingBody is what GET Booking/{id} answers (nil → 404)
 	bookingBody *zinc.BookingRes
+	// buyingBody is what the Status=Buying listing answers
+	buyingBody    []zinc.BookingPrincipalRes
+	buyingMinutes string
+	recovering    []string
 	// machineBody is what GET Booking/machine/booking/{id} answers (nil → 404)
 	machineBody *zinc.BookingPrincipalRes
 	// staleStatus makes recovering/recover-revert/complete answer 409 stale_attempt
@@ -53,7 +57,7 @@ type zincStub struct {
 func (s *zincStub) server() *httptest.Server {
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
-			for _, g := range []string{"/Booking/recovering/", "/Booking/recover-revert/"} {
+			for _, g := range []string{"/Booking/recovering/", "/Booking/recover-revert/", "/Booking/manual-intervention/", "/Booking/duplicate/"} {
 				if strings.Contains(r.URL.Path, g) {
 					s.gotAttempt = append(s.gotAttempt, r.URL.Query().Get("attemptId"))
 					if s.staleAttempt {
@@ -77,9 +81,20 @@ func (s *zincStub) server() *httptest.Server {
 				w.WriteHeader(s.searchStatus)
 				return
 			}
-			if err := json.NewEncoder(w).Encode(s.searchBody); err != nil {
+			body := s.searchBody
+			if r.URL.Query().Get("Status") == "Buying" {
+				body = s.buyingBody
+				s.buyingMinutes = r.URL.Query().Get("StuckForMinutes")
+			}
+			if body == nil {
+				body = []zinc.BookingPrincipalRes{}
+			}
+			if err := json.NewEncoder(w).Encode(body); err != nil {
 				s.t.Fatal(err)
 			}
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/v1.0/Booking/recovering/"):
+			s.recovering = append(s.recovering, strings.TrimPrefix(r.URL.Path, "/api/v1.0/Booking/recovering/"))
+			_, _ = w.Write([]byte(`{}`))
 		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/v1.0/Booking/duplicate/"):
 			s.duplicated = append(s.duplicated, strings.TrimPrefix(r.URL.Path, "/api/v1.0/Booking/duplicate/"))
 			w.WriteHeader(http.StatusOK)

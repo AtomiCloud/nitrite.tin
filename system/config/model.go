@@ -134,6 +134,9 @@ type RecovererConfig struct {
 	// UncertainGraceMinutes: a booking parked after a Pay/Complete whose outcome
 	// was unknown is never recycled before this long has passed. 0 = 60.
 	UncertainGraceMinutes int
+	// StuckBuyingMinutes: the sweep also reconciles bookings stuck in Buying for
+	// at least this long (a buyer that paid but could not park). 0 = 15.
+	StuckBuyingMinutes int
 	// RepairNotFoundPatterns are case-insensitive substrings of KTMB
 	// PrintTicket error messages that DEFINITIVELY mean the booking/ticket is
 	// unknown to KTMB (same matching style as Buyer.ConflictPatterns). A match

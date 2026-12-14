@@ -49,14 +49,12 @@ func (c *Client) ProcessItem(ctx context.Context, dto lib.RecoverDto) error {
 	// load the attempt BEFORE any zinc write: an item of an older attempt must
 	// never move a newer live attempt (Buying/Recovering/recycle/complete)
 	if c.staleAttempt(ctx, dto) {
-		l.Warn().Str("attemptId", dto.AttemptId).Msg("Recover item belongs to an older payment attempt than the booking's current one, dropping it")
-		return nil
+		return c.dropStale(ctx, l, dto, "an older payment attempt than the booking's current one")
 	}
 	dto = c.withAttempt(ctx, dto)
 	var stale bool
 	if dto, stale = c.withZincAttempt(ctx, dto); stale {
-		l.Warn().Str("attemptId", dto.AttemptId).Msg("zinc reports a different live payment attempt than this recover item's, dropping it")
-		return nil
+		return c.dropStale(ctx, l, dto, "a different live payment attempt than zinc reports")
 	}
 
 	bookStatus := ""
@@ -77,7 +75,7 @@ func (c *Client) ProcessItem(ctx context.Context, dto lib.RecoverDto) error {
 	if booking.Principal.BookingNo != nil && *booking.Principal.BookingNo != "" {
 		l.Error().Str("bookingNo", *booking.Principal.BookingNo).
 			Msg("Booking has a captured ticket but non-completed status (legacy corruption), parking for manual intervention")
-		return c.markManualIntervention(ctx, dto.BookingId)
+		return c.markManualIntervention(ctx, dto.BookingId, dto.AttemptId)
 	}
 
 	// the buyer queues the recover record first and transitions best-effort, so
@@ -97,7 +95,7 @@ func (c *Client) ProcessItem(ctx context.Context, dto lib.RecoverDto) error {
 	if bookStatus != "Recovering" {
 		// e.g. Pending — unexpected for a queued recover item; a human decides
 		l.Warn().Str("status", bookStatus).Msg("Unexpected status for recover item, parking for manual intervention")
-		return c.markManualIntervention(ctx, dto.BookingId)
+		return c.markManualIntervention(ctx, dto.BookingId, dto.AttemptId)
 	}
 
 	// deterministic path: the purchase is known to have succeeded
@@ -110,11 +108,11 @@ func (c *Client) ProcessItem(ctx context.Context, dto lib.RecoverDto) error {
 	target, err := time.ParseInLocation(zincDateTimeLayout, dto.Date+" "+dto.Time, c.loc)
 	if err != nil {
 		l.Error().Err(err).Msg("Failed to parse recover item date/time, parking for manual intervention")
-		return c.markManualIntervention(ctx, dto.BookingId)
+		return c.markManualIntervention(ctx, dto.BookingId, dto.AttemptId)
 	}
 	if target.Before(time.Now().In(c.loc)) {
 		l.Warn().Msg("Departure already passed, cannot verify against KTMB, parking for manual intervention")
-		return c.markManualIntervention(ctx, dto.BookingId)
+		return c.markManualIntervention(ctx, dto.BookingId, dto.AttemptId)
 	}
 
 	matches, scanErr := c.scanOurAccountAll(ctx, target, dto.Direction, dto.PassportNumber)
@@ -210,7 +208,7 @@ func (c *Client) resolveFound(ctx context.Context, l zerolog.Logger, dto lib.Rec
 				// attempt, and completing would capture the wrong authorisation
 				l.Error().Str("ktmbBookingNo", m.BookingNo).Str("attemptId", dto.AttemptId).
 					Msg("No evidence links this live ticket to the booking's current card attempt, parking for manual intervention")
-				return c.markManualIntervention(ctx, dto.BookingId)
+				return c.markManualIntervention(ctx, dto.BookingId, dto.AttemptId)
 			}
 			l.Info().Str("ktmbBookingNo", m.BookingNo).Str("ktmbTicketNo", m.TicketNo).Msg("Found uncaptured ticket on our KTMB account, force completing")
 			return c.completeBooking(ctx, dto.BookingId, m.BookingNo, m.TicketNo, dto.AttemptId, pdf)
@@ -223,7 +221,7 @@ func (c *Client) resolveFound(ctx context.Context, l zerolog.Logger, dto lib.Rec
 		// (user double-booked) — this booking is a true duplicate
 		l.Warn().Str("ktmbBookingNo", completed[0].BookingNo).Str("holderId", completedHolder.Id.String()).
 			Msg("Ticket already claimed by another completed booking, marking duplicate")
-		return c.markDuplicate(ctx, dto.BookingId)
+		return c.markDuplicate(ctx, dto.BookingId, dto.AttemptId)
 	}
 	if len(live) > 0 {
 		// recorded on a booking that is still in flight — never capture a
@@ -339,13 +337,22 @@ func (c *Client) recycleOrDuplicate(ctx context.Context, l zerolog.Logger, booki
 		ev.Msg("Booking recycled Recovering -> Pending for another purchase attempt")
 		return nil
 	case http.StatusConflict:
+		// zinc may report budget exhaustion before it evaluates the attempt: reload
+		// the live attempt and re-check BEFORE any refund/park, so a newer attempt
+		// is never marked Duplicate on the strength of an older item
+		if cur, staleNow := c.withZincAttempt(ctx, lib.RecoverDto{BookingId: bookingId, AttemptId: attemptId}); staleNow {
+			l.Warn().Str("attemptId", attemptId).Msg("Recycle budget answer for an older attempt, dropping recover item")
+			return nil
+		} else {
+			attemptId = cur.AttemptId
+		}
 		// the recycle budget is spent — this is a true duplicate now; refund.
 		// Sniff the problem type purely for logging: any 409 on this endpoint
 		// means the cap (zinc changed nothing, the booking is still Recovering).
 		if !refundAsDuplicate {
 			l.Warn().Str("problem", problemTypeOf(body)).
 				Msg("Recycle refused but the passenger holds no live ticket, parking for manual intervention")
-			return c.markManualIntervention(ctx, bookingId)
+			return c.markManualIntervention(ctx, bookingId, attemptId)
 		}
 		if c.holdForWallet(ctx) {
 			// the KTMB wallet is (or just was) empty: the passport conflicts
@@ -354,11 +361,11 @@ func (c *Client) recycleOrDuplicate(ctx context.Context, l zerolog.Logger, booki
 			// force-revert puts it back in the queue) instead
 			l.Warn().Str("problem", problemTypeOf(body)).
 				Msg("Recovery retries exhausted while the KTMB wallet is low, holding for manual intervention instead of Duplicate")
-			return c.markManualIntervention(ctx, bookingId)
+			return c.markManualIntervention(ctx, bookingId, attemptId)
 		}
 		l.Warn().Str("problem", problemTypeOf(body)).
 			Msg("Recovery retries exhausted, marking duplicate")
-		return c.markDuplicate(ctx, bookingId)
+		return c.markDuplicate(ctx, bookingId, attemptId)
 	case http.StatusBadRequest:
 		// state changed under us (no longer Recovering) — drop the item; the
 		// sweep re-derives from zinc if the booking still needs attention
@@ -595,6 +602,43 @@ func (c *Client) slotBookings(ctx context.Context, dto lib.RecoverDto) ([]zinc.B
 	return bookings, nil
 }
 
+// listStuckBuying fetches bookings that sat in Buying for at least minutes: a
+// buyer that paid but could not park (hard drain) leaves exactly this behind
+func (c *Client) listStuckBuying(ctx context.Context, minutes int32) ([]zinc.BookingPrincipalRes, error) {
+	buying := "Buying"
+	limit := int32(100)
+	var all []zinc.BookingPrincipalRes
+	for skip := int32(0); ; skip += limit {
+		s := skip
+		resp, err := c.zinc.GetApiVVersionBooking(ctx, "1.0", &zinc.GetApiVVersionBookingParams{
+			Status: &buying, StuckForMinutes: &minutes, Limit: &limit, Skip: &s,
+		})
+		if err != nil {
+			return nil, err
+		}
+		content, readErr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("failed to list stuck buying bookings: status %d: %s", resp.StatusCode, string(content))
+		}
+		if readErr != nil {
+			return nil, readErr
+		}
+		var page []zinc.BookingPrincipalRes
+		if err := json.Unmarshal(content, &page); err != nil {
+			return nil, err
+		}
+		all = append(all, page...)
+		if int32(len(page)) < limit {
+			break
+		}
+	}
+	return all, nil
+}
+
+// defaultStuckBuyingMinutes applies when RecovererConfig.StuckBuyingMinutes is unset
+const defaultStuckBuyingMinutes = 15
+
 // listRecovering fetches every booking currently in Recovering status,
 // paginating defensively (there should only ever be a handful).
 func (c *Client) listRecovering(ctx context.Context) ([]zinc.BookingPrincipalRes, error) {
@@ -703,12 +747,26 @@ func (c *Client) markRecovering(ctx context.Context, bookingId, attemptId string
 	})
 }
 
-func (c *Client) markDuplicate(ctx context.Context, bookingId string) error {
-	return c.postStatus(ctx, bookingId, "duplicate", c.zinc.PostApiVVersionBookingDuplicateId)
+// guarded sends the attempt id and treats a stale_attempt refusal as "a newer
+// attempt owns the booking": nothing moved, the item is dropped
+func (c *Client) guarded(ctx context.Context, bookingId, name, attemptId string,
+	post func(ctx context.Context, version string, id uuid.UUID, reqEditors ...zinc.RequestEditorFn) (*http.Response, error)) error {
+	err := c.postStatus(ctx, bookingId, name, func(ctx context.Context, version string, id uuid.UUID, eds ...zinc.RequestEditorFn) (*http.Response, error) {
+		return post(ctx, version, id, append(eds, zinc.WithAttemptId(attemptId))...)
+	})
+	if errors.Is(err, errStaleAttempt) {
+		c.logger.Warn().Ctx(ctx).Str("bookingId", bookingId).Str("transition", name).Str("attemptId", attemptId).Msg("Transition refused: stale payment attempt, dropping recover item")
+		return nil
+	}
+	return err
 }
 
-func (c *Client) markManualIntervention(ctx context.Context, bookingId string) error {
-	return c.postStatus(ctx, bookingId, "manual-intervention", c.zinc.PostApiVVersionBookingManualInterventionId)
+func (c *Client) markDuplicate(ctx context.Context, bookingId, attemptId string) error {
+	return c.guarded(ctx, bookingId, "duplicate", attemptId, c.zinc.PostApiVVersionBookingDuplicateId)
+}
+
+func (c *Client) markManualIntervention(ctx context.Context, bookingId, attemptId string) error {
+	return c.guarded(ctx, bookingId, "manual-intervention", attemptId, c.zinc.PostApiVVersionBookingManualInterventionId)
 }
 
 func (c *Client) postStatus(ctx context.Context, bookingId, name string,
@@ -803,6 +861,19 @@ func (c *Client) uncertainHold(dto lib.RecoverDto) bool {
 		grace = defaultUncertainGrace
 	}
 	return time.Since(at) < grace
+}
+
+// dropStale ends an item of an old attempt. One that carries PROVEN KTMB booking
+// and ticket numbers is NOT dropped: the ticket exists and was bought for that
+// attempt, so it is delivered against it (zinc records it as an unpaid late
+// ticket and never charges the newer attempt).
+func (c *Client) dropStale(ctx context.Context, l zerolog.Logger, dto lib.RecoverDto, why string) error {
+	if dto.BookingNo != "" && dto.TicketNo != "" {
+		l.Warn().Str("attemptId", dto.AttemptId).Str("bookingNo", dto.BookingNo).Msg("Recover item of an older attempt carries a proven ticket, completing it against that attempt")
+		return c.forceComplete(ctx, dto.BookingId, dto.BookingNo, dto.TicketNo, dto.AttemptId)
+	}
+	l.Warn().Str("attemptId", dto.AttemptId).Msg("Recover item belongs to " + why + ", dropping it")
+	return nil
 }
 
 // withZincAttempt reconciles the item with zinc's tin-only machine read, the
