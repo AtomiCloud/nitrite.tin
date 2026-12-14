@@ -110,8 +110,9 @@ func newHTTPClient(proxy *string, dc *dnsCache, maxIdlePerHost int) *http.Client
 	if dc != nil {
 		transport.DialContext = dc.dialContext // dial pre-resolved, cached IPs
 	}
-	if proxy != nil {
-		proxies := ProxyEntries(*proxy)
+	// no entries (nil, blank, or only delimiters) means a direct connection: the
+	// selector must never be installed with nothing to pick from
+	if proxies := proxyEntriesOf(proxy); len(proxies) > 0 {
 		transport.Proxy = func(*http.Request) (*u.URL, error) {
 			return u.Parse(proxies[rand.Intn(len(proxies))])
 		}
@@ -283,6 +284,13 @@ func (k HttpClient[T, Y]) BinarySendWithContext(ctx context.Context, method stri
 	}
 
 	return bin, nil
+}
+
+func proxyEntriesOf(proxy *string) []string {
+	if proxy == nil {
+		return nil
+	}
+	return ProxyEntries(*proxy)
 }
 
 // ProxyEntries splits the semicolon-separated proxy setting exactly as the
