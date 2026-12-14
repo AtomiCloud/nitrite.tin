@@ -295,7 +295,7 @@ func (r *Runner) refreshSlot(ctx context.Context, userData string, target Target
 }
 
 func (r *Runner) acceptHold(ctx context.Context, userData, bookingData string, target Target) (bool, error) {
-	dto := reserver.ReserveDto{UserData: userData, BookingData: bookingData, Direction: target.Direction, Date: target.Date, Time: target.Time}
+	dto := reserver.ReserveDto{UserData: userData, BookingData: bookingData, Direction: target.Direction, Date: target.Date, Time: target.Time, ReservedAt: time.Now().UTC().Format(time.RFC3339)}
 	if r.config.DryRun {
 		return r.compensateHold(ctx, dto, errors.New("dry-run hold must be released"))
 	}

@@ -81,6 +81,16 @@ type BuyerConfig struct {
 	// it is up the recoverer holds bookings instead of refunding them as
 	// Duplicate. Must be > 0.
 	WalletLowHoldMinutes int
+	// MaxCardOffersPerSeat caps how many card bookings one held seat is offered
+	// to (declined 402 / unknown 409 -> next booking) before it is released.
+	// 0 = 3.
+	MaxCardOffersPerSeat int
+	// CardOfferBudgetSeconds caps the time from popping a seat to the last card
+	// offer for it; past it the seat is released. 0 = 30.
+	CardOfferBudgetSeconds int
+	// MaxSeatAgeForCardSeconds: a seat older than this (from reservedAt) is
+	// released instead of being offered to another card booking. 0 = 120.
+	MaxSeatAgeForCardSeconds int
 }
 
 // Terminator Config

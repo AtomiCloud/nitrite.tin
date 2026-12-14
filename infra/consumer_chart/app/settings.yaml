@@ -60,6 +60,15 @@ buyer:
   # refusal; meanwhile the recoverer HOLDS bookings (manual intervention) and
   # never refunds them as Duplicate, nor expires recycled ones.
   walletLowHoldMinutes: 60
+  # card bookings: when zinc answers buying with 402 card_declined / 409
+  # card_auth_unknown|stale the held seat is offered to the NEXT pending booking
+  # for the slot, at most this many offers or this many seconds per seat, then
+  # it is released
+  maxCardOffersPerSeat: 3
+  cardOfferBudgetSeconds: 30
+  # a seat older than this (reservedAt) is released rather than re-offered to
+  # another card booking
+  maxSeatAgeForCardSeconds: 120
 
 terminator:
   backoffLimit: 3

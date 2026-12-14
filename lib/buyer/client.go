@@ -41,6 +41,8 @@ type Client struct {
 	recoverEncr      encryptor.Encryptor[lib.RecoverDto]
 	// releaseFn overrides releasing a KTMB reservation (tests only); nil = KTMB
 	releaseFn func(ctx context.Context, userData, bookingData string) error
+	// nowFn overrides the clock (tests only); nil = time.Now
+	nowFn func() time.Time
 }
 
 var baseDelay = 1 * time.Second
@@ -166,7 +168,7 @@ func (c *Client) loop(ctx context.Context) (bool, error) {
 			return e
 		}
 		c.logger.Info().Any("reserveDto", reserveDto).Ctx(ctx).Msg("Reserver emitted signal decrypted")
-		er := c.buy(ctx, reserveDto.Direction, reserveDto.Date, reserveDto.Time, reserveDto.UserData, reserveDto.BookingData)
+		er := c.buy(ctx, reserveDto.Direction, reserveDto.Date, reserveDto.Time, reserveDto.UserData, reserveDto.BookingData, reserveDto.ReservedAt)
 		if er != nil {
 			c.logger.Error().Err(er).Str("date", reserveDto.Date).Str("time", reserveDto.Time).Str("dir", reserveDto.Direction).Msg("Failed to buy")
 			return er
@@ -184,56 +186,13 @@ func (c *Client) loop(ctx context.Context) (bool, error) {
 	return false, nil
 }
 
-func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingData string) error {
+func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingData, reservedAt string) error {
+	popTime := c.now()
+	c.logSeatAge(ctx, reservedAt, popTime, direction, date, t)
 
-	resp, err := c.zinc.GetApiVVersionBookingReserveDirectionDateTime(ctx, "1.0", direction, date, t)
-	if err != nil {
-		c.logger.Error().Err(err).Msg("Failed to get reserved datetime")
+	data, ok, err := c.offerSeat(ctx, popTime, reservedAt, direction, date, t, userData, bookingData)
+	if err != nil || !ok {
 		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == 404 {
-		c.logger.Info().Msg("No booking found, releasing reservation...")
-		_, e := c.buyer.Release(ctx, userData, bookingData)
-		if e != nil {
-			c.logger.Error().Err(e).Msg("Failed to release")
-			return e
-		}
-		return nil
-	}
-
-	content, readErr := io.ReadAll(resp.Body)
-	if readErr != nil {
-		c.logger.Error().Err(readErr).Msg("Failed to read response from http response from booking reserve get endpoint")
-		return readErr
-	}
-	var data zinc.BookingPrincipalRes
-	er := json.Unmarshal(content, &data)
-	if er != nil {
-		c.logger.Error().Err(er).
-			Str("content", string(content)).
-			Msg("Failed to decode response from CDC endpoint")
-		return er
-	}
-
-	reserved, err := c.zinc.PostApiVVersionBookingBuyingId(ctx, "1.0", data.Id)
-	if err != nil {
-		c.logger.Error().Err(err).Msg("Failed to get buying id")
-		return err
-	}
-	defer reserved.Body.Close()
-
-	if reserved.StatusCode != 200 {
-		rErr := fmt.Errorf("failed to get mark booking as buying")
-		c.logger.Error().Err(rErr).Msg("failed to get mark booking as buying")
-		return rErr
-	}
-
-	_, readErr = io.ReadAll(reserved.Body)
-	if readErr != nil {
-		c.logger.Error().Err(readErr).Msg("Failed to read response from http response from booking reserve get endpoint")
-		return readErr
 	}
 
 	p := Passenger{

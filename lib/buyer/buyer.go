@@ -55,6 +55,7 @@ func (c *Buyer) Buy(ctx context.Context, userData, bookingData string, p Passeng
 		return PurchaseResult{}, e
 	}
 
+	c.logger.Info().Str("bookingExpiryDateTime", start.Data.BookingExpiryDateTime).Any("bookingExpiryTimeSpan", start.Data.BookingExpiryTimeSpan).Msg("KTMB hold expiry at BookStart")
 	c.logger.Info().Int("sleepDuration", c.sleepBuffer).Msg("Booking Complete. Sleeping to prevent overloading...")
 	time.Sleep(sd)
 	c.logger.Info().Int("sleepDuration", c.sleepBuffer).Msg("Sleep Complete. Setting Passenger...")
@@ -106,6 +107,7 @@ func (c *Buyer) Buy(ctx context.Context, userData, bookingData string, p Passeng
 		return PurchaseResult{}, e
 	}
 
+	c.logger.Info().Str("bookingExpiryDateTime", passenger.Data.BookingExpiryDateTime).Any("bookingExpiryTimeSpan", passenger.Data.BookingExpiryTimeSpan).Msg("KTMB hold expiry at SetPassenger")
 	c.logger.Info().Int("sleepDuration", c.sleepBuffer).Float32("walletBalance", passenger.Data.EWalletBalanceAmount).Float32("paymentAmount", passenger.Data.PaymentAmount).Msg("Passenger Set. Sleeping to prevent overloading...")
 	time.Sleep(sd)
 	c.logger.Info().Int("sleepDuration", c.sleepBuffer).Msg("Sleep Complete. Performing Payment...")

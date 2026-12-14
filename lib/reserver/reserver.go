@@ -51,6 +51,9 @@ type ReserveDto struct {
 	Direction     string `json:"direction"`
 	Date          string `json:"date"`
 	Time          string `json:"time"`
+	// ReservedAt (RFC3339) is when KTMB confirmed the hold; the buyer logs the
+	// seat age at pop to measure the KTMB hold length
+	ReservedAt string `json:"reservedAt,omitempty"`
 }
 
 func New(k ktmb.Ktmb, logger *zerolog.Logger, mainRedis, streamRedis *otelredis.OtelRedis, encr encryptor.Encryptor[ReserveDto],
@@ -296,6 +299,7 @@ func (c *Client) reserve(ctx context.Context, direction, date, t, userData, sear
 		Direction:   direction,
 		Date:        date,
 		Time:        t,
+		ReservedAt:  time.Now().UTC().Format(time.RFC3339),
 	}
 
 	encrypted, err := c.encr.EncryptAny(dto)
