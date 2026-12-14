@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,7 +33,26 @@ func editor(t *testing.T, p *LogtoM2MCredentialProvider) (string, error) {
 	return req.Header.Get("Authorization"), err
 }
 
+// waitWaiters yields (no sleeping) until n callers joined the in-flight refresh.
+func waitWaiters(t *testing.T, p *LogtoM2MCredentialProvider, n int) {
+	t.Helper()
+	for i := 0; i < 5_000_000; i++ {
+		p.mu.Lock()
+		w := 0
+		if p.inflight != nil {
+			w = p.inflight.waiters
+		}
+		p.mu.Unlock()
+		if w >= n {
+			return
+		}
+		runtime.Gosched()
+	}
+	t.Fatalf("timed out waiting for %d waiters", n)
+}
+
 func TestRequestShapeAndBearer(t *testing.T) {
+	// Arrange
 	var gotAuth, gotCT, gotMethod string
 	var form url.Values
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -47,7 +67,11 @@ func TestRequestShapeAndBearer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	// Act
 	h, err := editor(t, p)
+
+	// Assert
 	if err != nil || h != "Bearer tok1" {
 		t.Fatalf("got %q %v", h, err)
 	}
@@ -67,6 +91,7 @@ func TestRequestShapeAndBearer(t *testing.T) {
 }
 
 func TestCacheAndRefresh(t *testing.T) {
+	// Arrange
 	var n int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		i := atomic.AddInt32(&n, 1)
@@ -76,42 +101,70 @@ func TestCacheAndRefresh(t *testing.T) {
 	p, _ := newLogtoProvider(cfgFor(srv.URL), nil)
 	now := time.Now()
 	p.now = func() time.Time { return now }
+
+	// Act
+	var cached []string
 	for i := 0; i < 3; i++ {
-		if h, _ := editor(t, p); h != "Bearer tok1" {
+		h, _ := editor(t, p)
+		cached = append(cached, h)
+	}
+	callsBeforeExpiry := atomic.LoadInt32(&n)
+	now = now.Add(75 * time.Second) // within skew (30s) of expiry => refresh
+	refreshed, _ := editor(t, p)
+
+	// Assert
+	for _, h := range cached {
+		if h != "Bearer tok1" {
 			t.Fatalf("expected cached tok1, got %s", h)
 		}
 	}
-	if n != 1 {
-		t.Fatalf("calls=%d", n)
+	if callsBeforeExpiry != 1 {
+		t.Fatalf("calls=%d", callsBeforeExpiry)
 	}
-	// within skew (30s) of expiry => refresh
-	now = now.Add(75 * time.Second)
-	if h, _ := editor(t, p); h != "Bearer tok2" || n != 2 {
-		t.Fatalf("refresh failed %s n=%d", h, n)
+	if refreshed != "Bearer tok2" || atomic.LoadInt32(&n) != 2 {
+		t.Fatalf("refresh failed %s n=%d", refreshed, n)
 	}
 }
 
 func TestConcurrentSingleFlight(t *testing.T) {
+	// Arrange
 	var n int32
+	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&n, 1)
-		time.Sleep(50 * time.Millisecond)
+		<-release
 		_, _ = w.Write([]byte(`{"access_token":"tok","token_type":"Bearer","expires_in":3600}`))
 	}))
 	defer srv.Close()
 	p, _ := newLogtoProvider(cfgFor(srv.URL), nil)
+	const callers = 25
 	var wg sync.WaitGroup
-	for i := 0; i < 25; i++ {
+	results := make(chan string, callers)
+
+	// Act
+	for i := 0; i < callers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if h, err := editor(t, p); err != nil || h != "Bearer tok" {
-				t.Errorf("%q %v", h, err)
+			h, err := editor(t, p)
+			if err != nil {
+				h = "err:" + err.Error()
 			}
+			results <- h
 		}()
 	}
+	waitWaiters(t, p, callers)
+	close(release)
 	wg.Wait()
-	if n != 1 {
+	close(results)
+
+	// Assert
+	for h := range results {
+		if h != "Bearer tok" {
+			t.Errorf("%q", h)
+		}
+	}
+	if atomic.LoadInt32(&n) != 1 {
 		t.Fatalf("expected 1 token call, got %d", n)
 	}
 }
@@ -130,13 +183,18 @@ func TestErrorsDoNotLeakSecret(t *testing.T) {
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
+			// Arrange
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(c.status)
 				_, _ = w.Write([]byte(c.body))
 			}))
 			defer srv.Close()
 			p, _ := newLogtoProvider(cfgFor(srv.URL), nil)
+
+			// Act
 			_, err := editor(t, p)
+
+			// Assert
 			if err == nil {
 				t.Fatal("expected error")
 			}
@@ -148,6 +206,7 @@ func TestErrorsDoNotLeakSecret(t *testing.T) {
 }
 
 func TestErrorNotCachedThenRecovers(t *testing.T) {
+	// Arrange
 	var n int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if atomic.AddInt32(&n, 1) == 1 {
@@ -158,24 +217,36 @@ func TestErrorNotCachedThenRecovers(t *testing.T) {
 	}))
 	defer srv.Close()
 	p, _ := newLogtoProvider(cfgFor(srv.URL), nil)
-	if _, err := editor(t, p); err == nil {
+
+	// Act
+	_, firstErr := editor(t, p)
+	h, secondErr := editor(t, p)
+
+	// Assert
+	if firstErr == nil {
 		t.Fatal("want error")
 	}
-	if h, err := editor(t, p); err != nil || h != "Bearer ok" {
-		t.Fatalf("%q %v", h, err)
+	if secondErr != nil || h != "Bearer ok" {
+		t.Fatalf("%q %v", h, secondErr)
 	}
 }
 
 func TestTimeout(t *testing.T) {
+	// Arrange
+	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(500 * time.Millisecond)
+		<-release // never answers until the test ends
 	}))
 	defer srv.Close()
+	defer close(release)
 	p, _ := newLogtoProvider(cfgFor(srv.URL), &http.Client{Timeout: 50 * time.Millisecond})
-	start := time.Now()
+
+	// Act
 	_, err := editor(t, p)
-	if err == nil || time.Since(start) > 400*time.Millisecond {
-		t.Fatalf("expected fast timeout, err=%v", err)
+
+	// Assert
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected timeout, err=%v", err)
 	}
 	if strings.Contains(err.Error(), srv.URL) || strings.Contains(err.Error(), secret) {
 		t.Fatalf("error leaks: %v", err)
@@ -184,18 +255,54 @@ func TestTimeout(t *testing.T) {
 
 func TestConfigValidation(t *testing.T) {
 	for name, c := range map[string]config.LogtoConfig{
-		"no endpoint":  {ClientId: "a", ClientSecret: "b"},
-		"bad endpoint": {TokenEndpoint: "::", ClientId: "a", ClientSecret: "b"},
-		"no id":        {TokenEndpoint: "http://x/t", ClientSecret: "b"},
-		"no secret":    {TokenEndpoint: "http://x/t", ClientId: "a"},
+		"no endpoint":  {ClientId: "a", ClientSecret: "b", Resource: "https://api.nitrite.local"},
+		"bad endpoint": {TokenEndpoint: "::", ClientId: "a", ClientSecret: "b", Resource: "https://api.nitrite.local"},
+		"no id":        {TokenEndpoint: "http://x/t", ClientSecret: "b", Resource: "https://api.nitrite.local"},
+		"no secret":    {TokenEndpoint: "http://x/t", ClientId: "a", Resource: "https://api.nitrite.local"},
 	} {
-		if _, err := NewLogtoM2MCredentialProvider(c); err == nil {
-			t.Errorf("%s: expected error", name)
-		}
+		t.Run(name, func(t *testing.T) {
+			// Arrange
+			cfg := c
+
+			// Act
+			_, err := NewLogtoM2MCredentialProvider(cfg)
+
+			// Assert
+			if err == nil {
+				t.Errorf("%s: expected error", name)
+			}
+		})
 	}
 }
 
-func TestOmitsEmptyResourceAndDefaultsScopeTin(t *testing.T) {
+func TestResourceIsRequiredAndValidated(t *testing.T) {
+	for name, resource := range map[string]string{
+		"empty":       "",
+		"blank":       "   ",
+		"relative":    "api/zinc",
+		"no host":     "https:///x",
+		"bad scheme":  "ftp://api.nitrite.local",
+		"fragment":    "https://api.nitrite.local#x",
+		"credentials": "https://u:p@api.nitrite.local",
+	} {
+		t.Run(name, func(t *testing.T) {
+			// Arrange
+			c := cfgFor("http://x/t")
+			c.Resource = resource
+
+			// Act
+			_, err := NewLogtoM2MCredentialProvider(c)
+
+			// Assert
+			if err == nil || !strings.Contains(err.Error(), "auth.logto.resource") {
+				t.Fatalf("resource %q should be rejected, err=%v", resource, err)
+			}
+		})
+	}
+}
+
+func TestDefaultsScopeTinAndAlwaysSendsResource(t *testing.T) {
+	// Arrange
 	var form url.Values
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
@@ -204,15 +311,20 @@ func TestOmitsEmptyResourceAndDefaultsScopeTin(t *testing.T) {
 	}))
 	defer srv.Close()
 	c := cfgFor(srv.URL)
-	c.Resource, c.Scopes = "", ""
+	c.Scopes = ""
 	p, _ := newLogtoProvider(c, nil)
+
+	// Act
 	_, _ = editor(t, p)
-	if _, ok := form["resource"]; ok {
+
+	// Assert
+	if form.Get("resource") != "https://api.nitrite.local" || form.Get("scope") != "tin" {
 		t.Fatalf("form %v", form)
 	}
 }
 
 func TestSendsScopeWhenConfigured(t *testing.T) {
+	// Arrange
 	var form url.Values
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
@@ -223,7 +335,11 @@ func TestSendsScopeWhenConfigured(t *testing.T) {
 	c := cfgFor(srv.URL)
 	c.Scopes = " read:x write:y "
 	p, _ := newLogtoProvider(c, nil)
+
+	// Act
 	_, _ = editor(t, p)
+
+	// Assert
 	if form.Get("scope") != "read:x write:y" {
 		t.Fatalf("form %v", form)
 	}
@@ -240,56 +356,72 @@ func TestResponseReflectingSecretNeverSurfaced(t *testing.T) {
 	}
 	for name, c := range bodies {
 		t.Run(name, func(t *testing.T) {
+			// Arrange
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(c.status)
 				_, _ = w.Write([]byte(c.body))
 			}))
 			defer srv.Close()
 			p, _ := newLogtoProvider(cfgFor(srv.URL), nil)
+
+			// Act
 			_, err := editor(t, p)
+
+			// Assert
 			if err == nil || strings.Contains(err.Error(), secret) {
 				t.Fatalf("err=%v", err)
 			}
 		})
 	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(401)
-		_, _ = w.Write([]byte(`{"error":"invalid_client"}`))
-	}))
-	defer srv.Close()
-	p, _ := newLogtoProvider(cfgFor(srv.URL), nil)
-	if _, err := editor(t, p); err == nil || !strings.Contains(err.Error(), "401 (invalid_client)") {
-		t.Fatalf("allowlisted code should be kept: %v", err)
-	}
+	t.Run("allowlisted code kept", func(t *testing.T) {
+		// Arrange
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(401)
+			_, _ = w.Write([]byte(`{"error":"invalid_client"}`))
+		}))
+		defer srv.Close()
+		p, _ := newLogtoProvider(cfgFor(srv.URL), nil)
+
+		// Act
+		_, err := editor(t, p)
+
+		// Assert
+		if err == nil || !strings.Contains(err.Error(), "401 (invalid_client)") {
+			t.Fatalf("allowlisted code should be kept: %v", err)
+		}
+	})
 }
 
 func TestSharedFailureAndCancelledWaiter(t *testing.T) {
+	// Arrange
 	var n int32
 	release := make(chan struct{})
 	var once sync.Once
-	release_ := func() { once.Do(func() { close(release) }) }
+	releaseOnce := func() { once.Do(func() { close(release) }) }
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&n, 1)
 		<-release
 		w.WriteHeader(503)
 	}))
 	defer srv.Close()
-	defer release_()
+	defer releaseOnce()
 	p, _ := newLogtoProvider(cfgFor(srv.URL), nil)
-
-	// cancelled waiter returns promptly while the fetch is still running
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	req, _ := http.NewRequest("GET", "http://zinc/x", nil)
-	start := time.Now()
-	if err := p.RequestEditor()(ctx, req); err == nil || time.Since(start) > time.Second {
-		t.Fatalf("waiter should honour ctx: %v", err)
-	}
+	cancelled := make(chan error, 1)
+	go func() {
+		req, _ := http.NewRequest("GET", "http://zinc/x", nil)
+		cancelled <- p.RequestEditor()(ctx, req)
+	}()
+	waitWaiters(t, p, 1)
 
-	// concurrent waiters all share the single failing attempt
+	// Act
+	cancel() // the waiter leaves while the fetch is still running
+	cancelledErr := <-cancelled
+	const workers = 10
 	var wg sync.WaitGroup
-	errs := make(chan error, 10)
-	for i := 0; i < 10; i++ {
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -297,32 +429,27 @@ func TestSharedFailureAndCancelledWaiter(t *testing.T) {
 			errs <- err
 		}()
 	}
-	for deadline := time.Now().Add(5 * time.Second); ; {
-		p.mu.Lock()
-		w := 0
-		if p.inflight != nil {
-			w = p.inflight.waiters
-		}
-		p.mu.Unlock()
-		if w >= 11 || time.Now().After(deadline) { // 10 workers + the earlier cancelled caller
-			break
-		}
-		time.Sleep(time.Millisecond)
-	}
-	release_()
+	waitWaiters(t, p, workers+1) // workers + the cancelled caller
+	releaseOnce()
 	wg.Wait()
 	close(errs)
+
+	// Assert
+	if !errors.Is(cancelledErr, context.Canceled) {
+		t.Fatalf("waiter should honour ctx: %v", cancelledErr)
+	}
 	for err := range errs {
 		if err == nil {
 			t.Fatal("expected shared failure")
 		}
 	}
-	if n != 1 {
+	if atomic.LoadInt32(&n) != 1 {
 		t.Fatalf("expected 1 upstream attempt, got %d", n)
 	}
 }
 
 func TestExpiryMeasuredFromRequestStart(t *testing.T) {
+	// Arrange
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"access_token":"t","token_type":"Bearer","expires_in":60}`))
 	}))
@@ -337,7 +464,11 @@ func TestExpiryMeasuredFromRequestStart(t *testing.T) {
 		}
 		return base.Add(45 * time.Second) // later reads see slow-response time
 	}
+
+	// Act
 	_, _ = editor(t, p)
+
+	// Assert
 	if !p.expires.Equal(base.Add(30 * time.Second)) {
 		t.Fatalf("expires=%v want start+30s", p.expires.Sub(base))
 	}
@@ -350,21 +481,31 @@ func (evilTransport) RoundTrip(*http.Request) (*http.Response, error) {
 }
 
 func TestMaliciousTransportErrorNotRelayed(t *testing.T) {
+	// Arrange
 	p, _ := newLogtoProvider(cfgFor("http://localhost:1/t"), &http.Client{Transport: evilTransport{}})
+
+	// Act
 	_, err := editor(t, p)
+
+	// Assert
 	if err == nil || strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "proxy") {
 		t.Fatalf("leak: %v", err)
 	}
 }
 
 func TestMalformedRedirectLocationNotRelayed(t *testing.T) {
+	// Arrange
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Location", "http://%zz"+secret)
 		w.WriteHeader(302)
 	}))
 	defer srv.Close()
 	p, _ := newLogtoProvider(cfgFor(srv.URL), nil)
+
+	// Act
 	_, err := editor(t, p)
+
+	// Assert
 	if err == nil || strings.Contains(err.Error(), secret) {
 		t.Fatalf("leak: %v", err)
 	}

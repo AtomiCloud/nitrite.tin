@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
+set -euo pipefail
 
-file="$1"
+file="${1:-}"
 
 # shellcheck disable=SC2124
 dev=${@:2}
-set -eou pipefail
 [ "$file" = '' ] && file="./config/dev.yaml"
 
 landscape="$(yq -r '.landscape' "$file")"

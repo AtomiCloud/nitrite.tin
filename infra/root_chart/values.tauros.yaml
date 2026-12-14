@@ -56,3 +56,11 @@ zinc:
 
   mainstorage:
     enable: true
+
+# Ticket-effect workers stay off locally (live KTMB account is shared).
+buyer:
+  enabled: false
+reserver:
+  enabled: false
+loginer:
+  enabled: false

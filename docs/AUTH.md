@@ -34,7 +34,7 @@ File keys `auth.logto.{tokenEndpoint,clientId,clientSecret,resource,scopes,timeo
 | `NITRITE_AUTH__TOKEN_ENDPOINT` | token URL |
 | `NITRITE_AUTH__CLIENT_ID` | M2M app id |
 | `NITRITE_AUTH__CLIENT_SECRET` | M2M app secret (secret store only) |
-| `NITRITE_AUTH__RESOURCE` | API resource indicator |
+| `NITRITE_AUTH__RESOURCE` | **Required.** Zinc API audience (absolute http(s) URI, no fragment or credentials); startup fails if empty or malformed |
 | `NITRITE_AUTH__SCOPES` | space-separated scopes, default `tin` |
 | `NITRITE_AUTH__TIMEOUT_SECONDS` | HTTP timeout |
 

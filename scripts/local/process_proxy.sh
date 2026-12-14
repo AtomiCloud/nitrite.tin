@@ -1,7 +1,8 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
 # URL of the endpoint
-endpoint_url="$1"
+endpoint_url="${1:-}"
 
 rm helium.proxy.txt || true
 rm tin.proxy.txt || true

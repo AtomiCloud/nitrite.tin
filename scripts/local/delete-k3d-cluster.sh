@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
+set -euo pipefail
 
-dev_config="$1"
+dev_config="${1:-}"
 
-set -eou pipefail
 
 [ "$dev_config" = '' ] && dev_config="./config/dev.yaml"
 

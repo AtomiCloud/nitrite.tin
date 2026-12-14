@@ -1,6 +1,6 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
-set -eou pipefail
 
 # This script generates the SDK for the current platform.
 # It is used by the CI to generate the SDKs for all platforms.
