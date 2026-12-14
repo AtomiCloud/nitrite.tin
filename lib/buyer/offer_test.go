@@ -48,6 +48,7 @@ type world struct {
 	queue     []string       // booking ids in queue order
 	buying    map[string]int // booking id -> buying status (default 200)
 	codes     map[string]string
+	attempts  map[string]string // booking id -> paymentAttemptId returned by buying (card only)
 	skip      map[string]bool
 	repeat    bool          // keep returning failed bookings (zinc NotSent bug)
 	getDelay  time.Duration // GET reserve answers after this long
@@ -67,7 +68,7 @@ type world struct {
 }
 
 func newWorld(t *testing.T) *world {
-	w := &world{t: t, buying: map[string]int{}, codes: map[string]string{}, skip: map[string]bool{},
+	w := &world{t: t, buying: map[string]int{}, codes: map[string]string{}, attempts: map[string]string{}, skip: map[string]bool{},
 		bookStartOK: true, passengerOK: true, payMode: "ok", cancelStatus: true, clock: time.Now()}
 	w.mr = miniredis.RunT(t)
 	w.rc = redis.NewClient(&redis.Options{Addr: w.mr.Addr()})
@@ -179,6 +180,16 @@ func (w *world) zincHandler() http.Handler {
 			w.rec("buying:" + short(last) + "=" + http.StatusText(st))
 			rw.Header().Set("Content-Type", "application/json")
 			rw.WriteHeader(st)
+			if st == 200 {
+				var attempt any
+				w.mu.Lock()
+				if a := w.attempts[last]; a != "" {
+					attempt = a
+				}
+				w.mu.Unlock()
+				_ = json.NewEncoder(rw).Encode(map[string]any{"id": last, "paymentAttemptId": attempt})
+				return
+			}
 			_ = json.NewEncoder(rw).Encode(map[string]any{"type": "x", "data": map[string]any{"code": code}})
 		case r.Method == http.MethodPost && strings.Contains(p, "/Booking/machine/revert/"):
 			w.rec("revert:" + short(last) + ":force=" + r.URL.Query().Get("force"))
@@ -705,5 +716,41 @@ func TestOfferSendsNoExcludeWhenFlagOff(t *testing.T) {
 	c.zinc, _ = zinc.NewClient(srv.URL)
 	if _, ok, err := w.offer(c, context.Background(), ""); err != nil || !ok || seen != 0 {
 		t.Fatalf("ok=%v err=%v exclude params=%d", ok, err, seen)
+	}
+}
+
+const attempt01 = "11111111-2222-4333-8444-555555555555"
+
+// the attempt id zinc returns at buying follows the booking the seat ends up with
+func TestOfferCarriesPaymentAttemptIdOfTheBookingThatGetsTheSeat(t *testing.T) {
+	w := newWorld(t)
+	w.queue = []string{id("01"), id("02")}
+	w.buying[id("01")] = 402
+	w.attempts[id("02")] = attempt01
+	data, ok, err := w.offer(w.client(config.BuyerConfig{}), context.Background(), "")
+	if err != nil || !ok || data.PaymentAttemptId == nil || data.PaymentAttemptId.String() != attempt01 {
+		t.Fatalf("ok=%v err=%v attempt=%v", ok, err, data.PaymentAttemptId)
+	}
+	// wallet booking: no attempt
+	w2 := newWorld(t)
+	w2.queue = []string{id("01")}
+	data, ok, _ = w2.offer(w2.client(config.BuyerConfig{}), context.Background(), "")
+	if !ok || data.PaymentAttemptId != nil {
+		t.Errorf("wallet must carry no attempt id, got %v", data.PaymentAttemptId)
+	}
+}
+
+// an uncertain Pay parks the card booking with its attempt id so the recoverer can complete it
+func TestParkedRecordKeepsAttemptId(t *testing.T) {
+	w := newWorld(t)
+	w.queue = []string{id("01")}
+	w.attempts[id("01")] = attempt01
+	w.payMode = "http500"
+	if err := w.buy(w.client(config.BuyerConfig{ParkRetries: 1}), context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := w.rc.LRange(context.Background(), "recover", 0, -1).Result()
+	if err != nil || len(raw) != 1 || !strings.Contains(raw[0], attempt01) {
+		t.Fatalf("recover record must carry the attempt id: %v %v", raw, err)
 	}
 }

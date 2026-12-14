@@ -187,6 +187,21 @@ func handoffResult(status int, body string) (string, bool) {
 	return "other", false
 }
 
+// attemptIdOf reads paymentAttemptId from a 200 buying body (nil for wallet bookings)
+func attemptIdOf(body string) *openapi_types.UUID {
+	var r struct {
+		PaymentAttemptId *string `json:"paymentAttemptId"`
+	}
+	if err := json.Unmarshal([]byte(body), &r); err != nil || r.PaymentAttemptId == nil || *r.PaymentAttemptId == "" {
+		return nil
+	}
+	var id openapi_types.UUID
+	if err := id.UnmarshalText([]byte(*r.PaymentAttemptId)); err != nil {
+		return nil
+	}
+	return &id
+}
+
 // postBuying marks the booking Buying. For a card booking zinc authorises the
 // card here: 402 card_declined, 409 card_auth_unknown / stale.
 func (c *Client) postBuying(ctx context.Context, id openapi_types.UUID) (status int, body string, err error) {
@@ -300,6 +315,7 @@ func (c *Client) offerSeat(ctx context.Context, popTime time.Time, reservedAt, d
 			return data, false, e
 		}
 		if status == http.StatusOK {
+			data.PaymentAttemptId = attemptIdOf(body)
 			c.recordOffer(ctx, "ok")
 			c.recordOffersPerSeat(ctx, offer+1)
 			return data, true, nil

@@ -17,4 +17,7 @@ type RecoverDto struct {
 	BookingNo      string `json:"bookingNo"`
 	TicketNo       string `json:"ticketNo"`
 	Attempts       int    `json:"attempts"`
+	// AttemptId is the card payment attempt zinc bound at buying (empty for
+	// wallet bookings); the recoverer sends it back on complete
+	AttemptId string `json:"attemptId,omitempty"`
 }

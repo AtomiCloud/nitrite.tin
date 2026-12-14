@@ -84,7 +84,7 @@ func (c *Client) ProcessItem(ctx context.Context, dto lib.RecoverDto) error {
 	// deterministic path: the purchase is known to have succeeded
 	if dto.BookingNo != "" && dto.TicketNo != "" {
 		l.Info().Str("bookingNo", dto.BookingNo).Str("ticketNo", dto.TicketNo).Msg("Recover item carries ticket identifiers, force completing")
-		return c.forceComplete(ctx, dto.BookingId, dto.BookingNo, dto.TicketNo)
+		return c.forceComplete(ctx, dto.BookingId, dto.BookingNo, dto.TicketNo, dto.AttemptId)
 	}
 
 	// the upcoming-ticket list cannot verify past departures — a human must
@@ -180,7 +180,7 @@ func (c *Client) resolveFound(ctx context.Context, l zerolog.Logger, dto lib.Rec
 		}
 		if state == ticketLive {
 			l.Info().Str("ktmbBookingNo", m.BookingNo).Str("ktmbTicketNo", m.TicketNo).Msg("Found uncaptured ticket on our KTMB account, force completing")
-			return c.completeBooking(ctx, dto.BookingId, m.BookingNo, m.TicketNo, pdf)
+			return c.completeBooking(ctx, dto.BookingId, m.BookingNo, m.TicketNo, dto.AttemptId, pdf)
 		}
 		l.Warn().Str("ktmbBookingNo", m.BookingNo).Msg("Unrecorded ticket on our KTMB account is cancelled, ignoring it")
 		deadUnrecorded++
@@ -382,7 +382,7 @@ func (c *Client) print(ctx context.Context, bookingNo, ticketNo string) ([]byte,
 }
 
 // forceComplete downloads the ticket PDF from KTMB and reports it to zinc
-func (c *Client) forceComplete(ctx context.Context, bookingId, bookingNo, ticketNo string) error {
+func (c *Client) forceComplete(ctx context.Context, bookingId, bookingNo, ticketNo, attemptId string) error {
 	pdf, err := c.print(ctx, bookingNo, ticketNo)
 	if err != nil {
 		c.logger.Error().Ctx(ctx).Err(err).Str("bookingNo", bookingNo).Msg("Failed to print ticket for force complete")
@@ -396,7 +396,7 @@ func (c *Client) forceComplete(ctx context.Context, bookingId, bookingNo, ticket
 		c.logger.Error().Ctx(ctx).Err(err).Str("bookingNo", bookingNo).Msg("Printed ticket is not a PDF, not completing")
 		return err
 	}
-	return c.completeBooking(ctx, bookingId, bookingNo, ticketNo, pdf)
+	return c.completeBooking(ctx, bookingId, bookingNo, ticketNo, attemptId, pdf)
 }
 
 // isPDF reports whether b looks like a PDF document (magic "%PDF-", allowing
@@ -415,14 +415,19 @@ func preview(b []byte) string {
 	return strings.ToValidUTF8(string(b), "?")
 }
 
-func (c *Client) completeBooking(ctx context.Context, bookingId, bookingNo, ticketNo string, pdf []byte) error {
+func (c *Client) completeBooking(ctx context.Context, bookingId, bookingNo, ticketNo, attemptId string, pdf []byte) error {
 	id, err := uuid.Parse(bookingId)
 	if err != nil {
 		return err
 	}
+	// card bookings: zinc refuses a complete that does not name the bound attempt
+	fields := map[string]string{}
+	if attemptId != "" {
+		fields["attemptId"] = attemptId
+	}
 	contentType, rr, err := buyer.CreateForm(map[string]io.Reader{
 		"file": bytes.NewReader(pdf),
-	})
+	}, fields)
 	if err != nil {
 		return err
 	}
@@ -595,7 +600,16 @@ func ReconstructDto(b zinc.BookingPrincipalRes) lib.RecoverDto {
 		Gender:         lib.Deref(b.Passenger.Gender),
 		PassportExpiry: safeHeliumExpiry(lib.Deref(b.Passenger.PassportExpiry)),
 		PassportNumber: lib.Deref(b.Passenger.PassportNumber),
+		AttemptId:      attemptIdOf(b),
 	}
+}
+
+// attemptIdOf is the card attempt zinc bound to the booking, if it reports one
+func attemptIdOf(b zinc.BookingPrincipalRes) string {
+	if b.PaymentAttemptId == nil {
+		return ""
+	}
+	return b.PaymentAttemptId.String()
 }
 
 // safeHeliumExpiry converts a zinc yyyy-mm-dd expiry to the KTMB

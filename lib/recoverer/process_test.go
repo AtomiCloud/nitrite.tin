@@ -38,8 +38,10 @@ type zincStub struct {
 	expired      int
 	duplicated   []string
 	completed    []string
-	recycled     []string
-	parked       []string
+	// attemptIds are the attemptId form fields sent on machine/complete ("" = none)
+	attemptIds []string
+	recycled   []string
+	parked     []string
 }
 
 func (s *zincStub) server() *httptest.Server {
@@ -57,6 +59,8 @@ func (s *zincStub) server() *httptest.Server {
 			s.duplicated = append(s.duplicated, strings.TrimPrefix(r.URL.Path, "/api/v1.0/Booking/duplicate/"))
 			w.WriteHeader(http.StatusOK)
 		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/v1.0/Booking/machine/complete/"):
+			_ = r.ParseMultipartForm(1 << 20)
+			s.attemptIds = append(s.attemptIds, r.FormValue("attemptId"))
 			s.completed = append(s.completed, strings.TrimPrefix(r.URL.Path, "/api/v1.0/Booking/machine/complete/"))
 			w.WriteHeader(http.StatusOK)
 		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/v1.0/Booking/manual-intervention/"):
@@ -387,7 +391,7 @@ func TestForceCompleteRejectsNonPDF(t *testing.T) {
 	defer closeSrv()
 	c.printTicket = printer(map[string]string{"KTMB-K1": cancelledBody})
 
-	if err := c.forceComplete(context.Background(), testBookingId, "KTMB-K1", "T-1"); err == nil {
+	if err := c.forceComplete(context.Background(), testBookingId, "KTMB-K1", "T-1", ""); err == nil {
 		t.Fatal("expected an error for a non-PDF ticket, got nil")
 	}
 	assertNoTransitions(t, stub)
@@ -611,5 +615,24 @@ func TestProblemTypeOf(t *testing.T) {
 		if got := problemTypeOf([]byte(tc.body)); got != tc.want {
 			t.Errorf("problemTypeOf(%q) = %q, want %q", tc.body, got, tc.want)
 		}
+	}
+}
+
+// the recoverer completes a card booking with the attempt id stored in the
+// recover record; a wallet record sends none
+func TestForceCompleteCarriesStoredAttemptId(t *testing.T) {
+	for _, tc := range []struct{ name, attempt string }{{"card", "11111111-2222-4333-8444-555555555555"}, {"wallet", ""}} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := &zincStub{t: t}
+			c, closeSrv := conflictClient(t, stub)
+			defer closeSrv()
+			c.printTicket = printer(map[string]string{"KTMB-K1": "%PDF-1.4 ticket"})
+			if err := c.forceComplete(context.Background(), testBookingId, "KTMB-K1", "T-1", tc.attempt); err != nil {
+				t.Fatal(err)
+			}
+			if len(stub.attemptIds) != 1 || stub.attemptIds[0] != tc.attempt {
+				t.Errorf("attemptId sent = %q, want %q", stub.attemptIds, tc.attempt)
+			}
+		})
 	}
 }

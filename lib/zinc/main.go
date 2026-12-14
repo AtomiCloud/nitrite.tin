@@ -69,6 +69,11 @@ type BookingPrincipalRes struct {
 	// NOTE: manually added for the zinc recovery-retry contract (zinc PR #35);
 	// regenerate via `pls sdk:gen` against a zinc carrying that PR to reconcile.
 	RecoveryRetries *int32 `json:"recoveryRetries,omitempty"`
+	// PaymentAttemptId is the card payment attempt zinc bound to this booking
+	// when POST Booking/buying/{id} answered 200 (null for wallet bookings);
+	// machine/complete must send it back as the attemptId form field.
+	// NOTE: manually added for the card attempt-binding contract (zinc PR #18).
+	PaymentAttemptId *openapi_types.UUID `json:"paymentAttemptId,omitempty"`
 }
 
 // BookingRes defines model for BookingRes.
