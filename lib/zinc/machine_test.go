@@ -51,14 +51,20 @@ func TestMachineEntryPointsHitTheTinOnlyRoutes(t *testing.T) {
 		}
 	}
 
+	r4, e4 := c.GetApiVVersionWithdrawalMachine(ctx, "1.0", &GetApiVVersionWithdrawalParams{})
+	if r4 != nil {
+		_ = r4.Body.Close()
+	}
+
 	// Assert
-	if e1 != nil || e2 != nil || e3 != nil {
-		t.Fatalf("errors: %v %v %v", e1, e2, e3)
+	if e1 != nil || e2 != nil || e3 != nil || e4 != nil {
+		t.Fatalf("errors: %v %v %v %v", e1, e2, e3, e4)
 	}
 	want := []string{
 		"POST /api/v1.0/Booking/machine/complete/" + idStr,
 		"POST /api/v1.0/Booking/machine/revert/" + idStr,
 		"GET /api/v1.0/Booking/machine/counts",
+		"GET /api/v1.0/Withdrawal/machine",
 	}
 	got := seen()
 	if strings.Join(got, "|") != strings.Join(want, "|") {
@@ -70,7 +76,7 @@ func TestMachineEntryPointsHitTheTinOnlyRoutes(t *testing.T) {
 // generated SDK still carries them; only lib/zinc/machine.go may reference them.
 func TestTinNeverCallsTheAdminOnlyZincRoutes(t *testing.T) {
 	// Arrange
-	banned := regexp.MustCompile(`\.(PostApiVVersionBookingCompleteId(WithBody)?|PostApiVVersionBookingRevertId|GetApiVVersionBookingCounts)\(|Booking/(complete|revert|counts)\b|Withdrawal/%s/(approve|reconcile)|Withdrawal/%s/%s`)
+	banned := regexp.MustCompile(`\.(PostApiVVersionBookingCompleteId(WithBody)?|PostApiVVersionBookingRevertId|GetApiVVersionBookingCounts|GetApiVVersionWithdrawal)\(|Booking/(complete|revert|counts)\b|Withdrawal/%s/(approve|reconcile)|Withdrawal/%s/%s`)
 	var offenders []string
 
 	// Act

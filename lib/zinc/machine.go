@@ -19,6 +19,11 @@ import (
 // machinePath inserts "machine/" after the Booking segment of a generated request.
 func machinePath(req *http.Request, resource string) (*http.Request, error) {
 	marker := "/" + resource + "/"
+	if strings.HasSuffix(req.URL.Path, "/"+resource) { // collection route, e.g. GET Withdrawal
+		req.URL.Path += "/machine"
+		req.URL.RawPath = ""
+		return req, nil
+	}
 	if !strings.Contains(req.URL.Path, marker) || strings.Contains(req.URL.Path, marker+"machine/") {
 		return nil, fmt.Errorf("zinc machine route: unexpected path %q", req.URL.Path)
 	}
@@ -61,6 +66,17 @@ func (c *Client) GetApiVVersionBookingMachineCounts(ctx context.Context, version
 	req, err := NewGetApiVVersionBookingCountsRequest(c.Server, version)
 	if err == nil {
 		req, err = machinePath(req, "Booking")
+	}
+	return c.doMachine(ctx, req, err, reqEditors)
+}
+
+// GetApiVVersionWithdrawalMachine is GET Withdrawal/machine, tin's worklist
+// search: the same query parameters as GET Withdrawal, but tin-only and not
+// scoped to a user.
+func (c *Client) GetApiVVersionWithdrawalMachine(ctx context.Context, version string, params *GetApiVVersionWithdrawalParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGetApiVVersionWithdrawalRequest(c.Server, version, params)
+	if err == nil {
+		req, err = machinePath(req, "Withdrawal")
 	}
 	return c.doMachine(ctx, req, err, reqEditors)
 }
