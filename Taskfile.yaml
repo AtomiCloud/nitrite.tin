@@ -61,6 +61,21 @@ tasks:
     desc: Update proxy from webshare
     cmds:
       - ./scripts/local/update_proxy.sh
+  test:
+    desc: 'Run the deterministic test tiers (unit, then integration)'
+    cmds:
+      - task: test:unit
+      - task: test:int
+  test:unit:
+    desc: 'Unit tests, coverprofile in reports/unit/'
+    cmds:
+      - mkdir -p reports/unit
+      - go test -count=1 -coverprofile=reports/unit/coverage.out ./...
+  test:int:
+    desc: 'Integration tests (in-process Redis), coverprofile in reports/integration/. Live vendor checks (-tags live) are never part of this tier'
+    cmds:
+      - mkdir -p reports/integration
+      - go test -count=1 -tags integration -run . -coverprofile=reports/integration/coverage.out ./lib/session ./lib/recoverer ./lib/walletlow
   sdk:gen:
     desc: Generate the SDK
     cmds:

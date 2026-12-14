@@ -1,0 +1,17 @@
+---
+title: 'Commands'
+description: 'Build, test and lint commands'
+---
+
+# Commands
+
+| Task | Command |
+| --- | --- |
+| Build | `go build ./...` |
+| Test (unit) | `pls test` |
+| Test (integration) | `pls test:int` |
+| Lint | `golangci-lint run ./...` |
+| Shell lint | `shellcheck scripts/*/*.sh` |
+| Render chart checks | `scripts/ci/check-*.sh` |
+
+Unit and integration coverage are written to separate files under `reports/`.

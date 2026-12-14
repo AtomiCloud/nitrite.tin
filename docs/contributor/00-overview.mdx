@@ -1,0 +1,26 @@
+---
+title: 'tin (nitrite) contributor docs'
+description: 'Entry point: what tin is, its tech stack and a manifest of every contributor doc'
+---
+
+# tin
+
+`tin` is the Go ticket robot of the SnatcherSeal platform (technical code `nitrite`). One binary
+(`nitrite-tin`) is started as different workers (poller, reserver, buyer, ...) that drive the KTMB
+ticket flow and report to [zinc](https://github.com/AtomiCloud/nitrite.zinc).
+
+**Stack:** Go, urfave/cli, go-redis (queues, signals, leases), OpenTelemetry, Helm (`infra/`).
+
+## Manifest
+
+| Doc | What it covers |
+| --- | --- |
+| [Architecture](./01-architecture/index.mdx) | Components, queues and shutdown model |
+| [Modules](./02-modules.mdx) | Module map and boundaries |
+| [Development](./03-development/index.mdx) | Setup, layout, commands |
+| [Auth module](./auth/overview.mdx) | Logto machine-to-machine tokens |
+| [Recovery module](./recovery/overview.mdx) | Duplicate-passport recovery |
+| [Prober module](./prober/overview.mdx) | Epoch prober Jobs |
+| [CLI surfaces](./cli/surfaces/index.mdx) | Every worker command |
+
+Commit rules: [Commit conventions](../developer/CommitConventions.md).

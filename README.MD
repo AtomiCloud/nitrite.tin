@@ -1,41 +1,23 @@
-# Sulfone Boron
+# nitrite.tin
 
-Sulfone Boron is an executor designed to pull and run Docker images for a templating system called CyanPrint.
+Go ticket robot of the SnatcherSeal platform (technical code `nitrite`). One binary, `nitrite-tin`,
+runs as the different workers (poller, reserver, buyer, loginer, ...) that drive the KTMB ticket flow
+and report to [nitrite.zinc](https://github.com/AtomiCloud/nitrite.zinc).
 
-## Features
+## Start here
 
-- Pulls Docker images
-- Runs Docker images
-- Integrated with CyanPrint templating system
+- Contributor docs: [`docs/contributor/00-overview.mdx`](docs/contributor/00-overview.mdx)
+- Commit rules: [`docs/developer/CommitConventions.md`](docs/developer/CommitConventions.md) (generated from `atomi_release.yaml`)
+- Agent guidance: [`CLAUDE.md`](CLAUDE.md)
 
-## Usage
+## Safety
 
-To use Sulfone Boron, ensure you have Docker installed and running on your system. Then, simply invoke Sulfone Boron with the appropriate command line arguments to pull and run your desired Docker image.
+Never run the buyer, reserver or loginer locally against the live KTMB account. The local chart
+landscapes keep them disabled.
 
-## Quick Start
+## Build and test
 
-#### Linux/OSX AMD
 ```bash
-docker run --rm -v /var/run/docker.sock:/var/run/docker.sock ghcr.io/atomicloud/sulfone.boron/sulfone-boron-amd:latest setup
-docker run --rm -it -p 9000:9000 --network cyanprint -v /var/run/docker.sock:/var/run/docker.sock ghcr.io/atomicloud/sulfone.boron/sulfone-boron-amd:latest
+go build ./...
+pls test        # unit then integration tiers, coverage under reports/<tier>/
 ```
-
-#### Linux/OSX ARM
-```bash
-docker run --rm -v /var/run/docker.sock:/var/run/docker.sock ghcr.io/atomicloud/sulfone.boron/sulfone-boron-arm:latest setup
-docker run --rm -it -p 9000:9000 --network cyanprint -v /var/run/docker.sock:/var/run/docker.sock ghcr.io/atomicloud/sulfone.boron/sulfone-boron-arm:latest
-```
-
-#### Windows
-```bash
-docker run --rm -v //var/run/docker.sock:/var/run/docker.sock.sock ghcr.io/atomicloud/sulfone.boron/sulfone-boron-arm:latest setup
-docker run --rm -it -p 9000:9000 --network cyanprint -v //var/run/docker.sock:/var/run/docker.sock ghcr.io/atomicloud/sulfone.boron/sulfone-boron-arm:latest
-```
-
-## Contributing
-
-Contributions to Sulfone Boron are welcome. Please ensure that your code adheres to our coding standards and passes all tests before submitting a pull request.
-
-## License
-
-Sulfone Boron is licensed under the MIT License. See `LICENSE` for more information.
