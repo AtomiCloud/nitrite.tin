@@ -13,6 +13,14 @@ import (
 // effect fences apply here.
 var localLandscapes = map[string]bool{"lapras": true, "tauros": true, "pinsir": true, "absol": true, "rotom": true}
 
+// deployedLandscapes are the profiles that run in a real cluster. The effect
+// fence is an explicit contract: any landscape NOT listed here (a typo, a new
+// local profile, an unset value) is treated as local and fenced.
+var deployedLandscapes = map[string]bool{"pichu": true, "pikachu": true, "raichu": true, "suicune": true}
+
+// IsDeployedLandscape reports whether the landscape is a known deployed profile.
+func IsDeployedLandscape(landscape string) bool { return deployedLandscapes[landscape] }
+
 // IsLocalLandscape reports whether the landscape is a local profile.
 func IsLocalLandscape(landscape string) bool { return localLandscapes[landscape] }
 

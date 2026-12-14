@@ -32,7 +32,8 @@ var EffectCommands = map[string]Needs{
 	"reserver":           {Ktmb: true},
 	"loginer":            {Ktmb: true},
 	"prober":             {Ktmb: true},
-	"spawner":            {},
+	"spawner":            {Ktmb: true}, // recovers a session and looks up trips before creating jobs
+	"enricher":           {Ktmb: true},
 	"terminator":         {Ktmb: true, Zinc: true},
 	"recoverer":          {Ktmb: true, Zinc: true},
 	"recover":            {Ktmb: true, Zinc: true},
@@ -46,10 +47,10 @@ var EffectCommands = map[string]Needs{
 // Check returns an error when command is an effect command in a local
 // landscape and it is not explicitly pointed at fixtures: the opt-in env, plus
 // a fixture host for every system the command touches. caches are the cache
-// names the command opens. Non-local landscapes are not fenced here.
+// names the command opens. Only landscapes explicitly listed as deployed are exempt; an unknown landscape is fenced (fail closed).
 func Check(landscape, command string, cfg config.RootConfig, caches []string, getenv func(string) string) error {
 	needs, effect := EffectCommands[command]
-	if !effect || !config.IsLocalLandscape(landscape) {
+	if !effect || config.IsDeployedLandscape(landscape) {
 		return nil
 	}
 	refuse := func(why string) error {
@@ -59,8 +60,17 @@ func Check(landscape, command string, cfg config.RootConfig, caches []string, ge
 		return refuse("set " + FixtureEnv + "=1 and point every dependency at a fixture")
 	}
 	var bad []string
-	if needs.Ktmb && !isFixtureURL(cfg.Ktmb.ApiUrl) {
-		bad = append(bad, "ktmb.apiUrl")
+	if needs.Ktmb {
+		// every transport a KTMB client can use: the api and app URLs and the proxy
+		if !isFixtureURL(cfg.Ktmb.ApiUrl) {
+			bad = append(bad, "ktmb.apiUrl")
+		}
+		if !isFixtureURL(cfg.Ktmb.AppUrl) {
+			bad = append(bad, "ktmb.appUrl")
+		}
+		if p := cfg.Ktmb.Proxy; p != nil && strings.TrimSpace(*p) != "" && !isFixtureURL(*p) {
+			bad = append(bad, "ktmb.proxy")
+		}
 	}
 	if needs.Zinc && !isFixtureHost(cfg.Buyer.Host) {
 		bad = append(bad, "buyer.host (zinc)")
