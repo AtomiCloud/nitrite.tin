@@ -111,9 +111,9 @@ func newHTTPClient(proxy *string, dc *dnsCache, maxIdlePerHost int) *http.Client
 		transport.DialContext = dc.dialContext // dial pre-resolved, cached IPs
 	}
 	if proxy != nil {
-		proxies := strings.Split(*proxy, ";")
+		proxies := ProxyEntries(*proxy)
 		transport.Proxy = func(*http.Request) (*u.URL, error) {
-			return u.Parse(strings.TrimSpace(proxies[rand.Intn(len(proxies))]))
+			return u.Parse(proxies[rand.Intn(len(proxies))])
 		}
 	}
 	// Bound the complete exchange, including body reads. Individual callers do
@@ -283,4 +283,17 @@ func (k HttpClient[T, Y]) BinarySendWithContext(ctx context.Context, method stri
 	}
 
 	return bin, nil
+}
+
+// ProxyEntries splits the semicolon-separated proxy setting exactly as the
+// transport does: trimmed, empty entries dropped. The effect fence validates
+// every entry this returns, so the two can never disagree.
+func ProxyEntries(raw string) []string {
+	var out []string
+	for _, p := range strings.Split(raw, ";") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }

@@ -66,10 +66,15 @@ func TestEveryDependencyMustBeAFixture(t *testing.T) {
 		"unknown landscape":    {"lapras2", "buyer", "", nil, "NITRITE_EFFECTS_FIXTURE"},
 		"empty landscape":      {"", "buyer", "1", func(c *config.RootConfig) { c.Ktmb.ApiUrl = "https://online-api.ktmb.com.my" }, "ktmb.apiUrl"},
 		"real app url":         {"lapras", "reserver", "1", func(c *config.RootConfig) { c.Ktmb.AppUrl = "https://online-api.ktmb.com.my" }, "ktmb.appUrl"},
-		"real proxy":           {"lapras", "prober", "1", func(c *config.RootConfig) { p := "http://proxy.example.com:8080"; c.Ktmb.Proxy = &p }, "ktmb.proxy"},
-		"fixture proxy":        {"lapras", "prober", "1", func(c *config.RootConfig) { p := "http://localhost:3128"; c.Ktmb.Proxy = &p }, ""},
-		"spawner real ktmb":    {"lapras", "spawner", "1", func(c *config.RootConfig) { c.Ktmb.ApiUrl = "https://online-api.ktmb.com.my" }, "ktmb.apiUrl"},
-		"enricher real ktmb":   {"lapras", "enricher", "1", func(c *config.RootConfig) { c.Ktmb.ApiUrl = "https://online-api.ktmb.com.my" }, "ktmb.apiUrl"},
+		"one real entry in a proxy list": {"lapras", "prober", "1", func(c *config.RootConfig) {
+			p := "http://localhost:3128; http://proxy.example.com:8080"
+			c.Ktmb.Proxy = &p
+		}, "ktmb.proxy[1]"},
+		"real proxy":         {"lapras", "prober", "1", func(c *config.RootConfig) { p := "http://proxy.example.com:8080"; c.Ktmb.Proxy = &p }, "ktmb.proxy"},
+		"fixture proxy list": {"lapras", "prober", "1", func(c *config.RootConfig) { p := "http://localhost:3128;http://proxy.svc:8080;"; c.Ktmb.Proxy = &p }, ""},
+		"fixture proxy":      {"lapras", "prober", "1", func(c *config.RootConfig) { p := "http://localhost:3128"; c.Ktmb.Proxy = &p }, ""},
+		"spawner real ktmb":  {"lapras", "spawner", "1", func(c *config.RootConfig) { c.Ktmb.ApiUrl = "https://online-api.ktmb.com.my" }, "ktmb.apiUrl"},
+		"enricher real ktmb": {"lapras", "enricher", "1", func(c *config.RootConfig) { c.Ktmb.ApiUrl = "https://online-api.ktmb.com.my" }, "ktmb.apiUrl"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {

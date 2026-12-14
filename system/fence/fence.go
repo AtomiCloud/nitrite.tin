@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/AtomiCloud/nitrite.tin/lib/ktmb"
 	"github.com/AtomiCloud/nitrite.tin/system/config"
 )
 
@@ -68,8 +69,13 @@ func Check(landscape, command string, cfg config.RootConfig, caches []string, ge
 		if !isFixtureURL(cfg.Ktmb.AppUrl) {
 			bad = append(bad, "ktmb.appUrl")
 		}
-		if p := cfg.Ktmb.Proxy; p != nil && strings.TrimSpace(*p) != "" && !isFixtureURL(*p) {
-			bad = append(bad, "ktmb.proxy")
+		if p := cfg.Ktmb.Proxy; p != nil {
+			// the transport picks one of the ;-separated entries at random: all must be fixtures
+			for idx, entry := range ktmb.ProxyEntries(*p) {
+				if !isFixtureURL(entry) {
+					bad = append(bad, fmt.Sprintf("ktmb.proxy[%d]", idx))
+				}
+			}
 		}
 	}
 	if needs.Zinc && !isFixtureHost(cfg.Buyer.Host) {

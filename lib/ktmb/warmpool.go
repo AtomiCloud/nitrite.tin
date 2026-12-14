@@ -229,9 +229,11 @@ func (w *warmer) warm(ctx context.Context) {
 
 // startWarmPool primes the DNS cache and launches the background refresh +
 // warmer goroutines for the lifetime of ctx.
-func startWarmPool(ctx context.Context, client *http.Client, dc *dnsCache, apiUrl, appUrl string, warm WarmConfig, logger *zerolog.Logger) {
+func startWarmPool(ctx context.Context, client *http.Client, dc *dnsCache, apiUrl, appUrl string, warm WarmConfig, logger *zerolog.Logger) <-chan struct{} {
 	dc.prime(ctx, dedupe([]string{hostOf(apiUrl), hostOf(appUrl)}))
-	go dc.refreshLoop(ctx, warm.dnsRefresh())
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); dc.refreshLoop(ctx, warm.dnsRefresh()) }()
 
 	w := &warmer{
 		client:   client,
@@ -240,11 +242,15 @@ func startWarmPool(ctx context.Context, client *http.Client, dc *dnsCache, apiUr
 		interval: warm.interval(),
 		logger:   logger,
 	}
-	go w.loop(ctx)
+	go func() { defer wg.Done(); w.loop(ctx) }()
 
 	logger.Info().Int("warmPoolSize", warm.PoolSize).
 		Dur("warmInterval", warm.interval()).Dur("dnsRefresh", warm.dnsRefresh()).
 		Msg("KTMB warm pool + DNS cache enabled")
+
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	return done
 }
 
 func dedupe(in []string) []string {

@@ -25,7 +25,7 @@ func TestReserveHandlerPathPropagatesCancellationToKtmb(t *testing.T) {
 	}))
 	defer srv.Close()
 	logger := zerolog.Nop()
-	c := &Client{ktmb: ktmb.New(srv.URL, srv.URL, "sig", &logger, nil, ktmb.WarmConfig{}), logger: &logger}
+	c := &Client{ktmb: ktmb.New(context.Background(), srv.URL, srv.URL, "sig", &logger, nil, ktmb.WarmConfig{}), logger: &logger}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 

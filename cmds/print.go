@@ -33,7 +33,7 @@ func (state *State) PrintTicket(c *cli.Context) error {
 
 	ktmbConfig := state.Config.Ktmb
 	mainRedis := state.Redis("main")
-	k := ktmb.New(ktmbConfig.ApiUrl, ktmbConfig.AppUrl, ktmbConfig.RequestSignature, state.Logger, ktmbConfig.Proxy, ktmb.WarmConfig{})
+	k := ktmb.New(c.Context, ktmbConfig.ApiUrl, ktmbConfig.AppUrl, ktmbConfig.RequestSignature, state.Logger, ktmbConfig.Proxy, ktmb.WarmConfig{})
 	loginEncr := encryptor.NewSymEncryptor[ktmb.LoginRes](state.Config.Encryptor.Key, state.Logger)
 	s := session.New(&k, &mainRedis, state.Logger, ktmbConfig.LoginKey, loginEncr)
 

@@ -21,13 +21,13 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 )
 
-func (state *State) buildRecoverer() (*recoverer.Client, *zinc.Client, error) {
+func (state *State) buildRecoverer(ctx context.Context) (*recoverer.Client, *zinc.Client, error) {
 	ktmbConfig := state.Config.Ktmb
 	buyerCfg := state.Config.Buyer
 
 	mainRedis := state.Redis("main")
 	streamRedis := state.Redis("stream")
-	k := ktmb.New(ktmbConfig.ApiUrl, ktmbConfig.AppUrl, ktmbConfig.RequestSignature, state.Logger, ktmbConfig.Proxy, ktmb.WarmConfig{})
+	k := ktmb.New(ctx, ktmbConfig.ApiUrl, ktmbConfig.AppUrl, ktmbConfig.RequestSignature, state.Logger, ktmbConfig.Proxy, ktmb.WarmConfig{})
 
 	endpoint := fmt.Sprintf("%s://%s:%s", buyerCfg.Scheme, buyerCfg.Host, buyerCfg.Port)
 	zClient, err := zinc.NewClient(endpoint,
@@ -52,7 +52,7 @@ func (state *State) buildRecoverer() (*recoverer.Client, *zinc.Client, error) {
 func (state *State) Recoverer(c *cli.Context) error {
 	state.Logger.Info().Msg("Starting Recoverer")
 
-	client, _, err := state.buildRecoverer()
+	client, _, err := state.buildRecoverer(c.Context)
 	if err != nil {
 		return err
 	}
@@ -80,7 +80,7 @@ func (state *State) Recover(c *cli.Context) error {
 		return fmt.Errorf("usage: recover <passport> <date dd-MM-yyyy> <time HH:mm:ss> <direction JToW|WToJ>")
 	}
 
-	client, zClient, err := state.buildRecoverer()
+	client, zClient, err := state.buildRecoverer(c.Context)
 	if err != nil {
 		return err
 	}
