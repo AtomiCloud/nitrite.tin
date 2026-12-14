@@ -47,6 +47,8 @@ jobs:
         with:
           namespacelabs: 'false'
       # deterministic tiers only: unit, then integration (reports/<tier>/coverage.out); never -tags live
+      - name: Verify CI tools come from the shell
+        run: nix develop .#ci -c ./scripts/ci/check-ci-tools.sh
       - name: Run test tiers
         run: nix develop .#ci -c pls test
       - name: Render gates (effect fences, drain budget, observability envelope)
