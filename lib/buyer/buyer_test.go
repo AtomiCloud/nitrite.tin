@@ -34,7 +34,7 @@ func TestCurrencyOrDefault(t *testing.T) {
 
 func TestCompleteOnceIncludesKtmbCostMultipartFields(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1.0/Booking/complete/aaaaaaaa-0000-4000-8000-000000000001" {
+		if r.URL.Path != "/api/v1.0/Booking/machine/complete/aaaaaaaa-0000-4000-8000-000000000001" {
 			t.Errorf("unexpected path %q", r.URL.Path)
 		}
 		if got := r.URL.Query().Get("bookingNo"); got != "B-1" {

@@ -426,7 +426,7 @@ func (c *Client) completeBooking(ctx context.Context, bookingId, bookingNo, tick
 	if err != nil {
 		return err
 	}
-	resp, err := c.zinc.PostApiVVersionBookingCompleteIdWithBody(ctx, "1.0", id, &zinc.PostApiVVersionBookingCompleteIdParams{
+	resp, err := c.zinc.PostApiVVersionBookingMachineCompleteIdWithBody(ctx, "1.0", id, &zinc.PostApiVVersionBookingCompleteIdParams{
 		BookingNo: &bookingNo,
 		TicketNo:  &ticketNo,
 	}, contentType, rr)

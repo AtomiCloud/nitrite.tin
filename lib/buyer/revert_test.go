@@ -53,7 +53,7 @@ func (h *revertHarness) client(t *testing.T) *Client {
 	t.Helper()
 	calls := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || !strings.HasPrefix(r.URL.Path, "/api/v1.0/Booking/revert/") {
+		if r.Method != http.MethodPost || !strings.HasPrefix(r.URL.Path, "/api/v1.0/Booking/machine/revert/") {
 			t.Errorf("unexpected zinc call %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
 			return

@@ -81,9 +81,9 @@ func (s *zincStub) server() *httptest.Server {
 				s.t.Fatal(err)
 			}
 		case r.Method == http.MethodPost &&
-			strings.HasPrefix(r.URL.Path, "/api/v1.0/Withdrawal/") &&
+			strings.HasPrefix(r.URL.Path, "/api/v1.0/Withdrawal/machine/") &&
 			strings.HasSuffix(r.URL.Path, "/approve"):
-			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1.0/Withdrawal/"), "/approve")
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1.0/Withdrawal/machine/"), "/approve")
 			s.approved = append(s.approved, id)
 			if res, ok := s.approve[id]; ok {
 				w.WriteHeader(res.status)
@@ -92,9 +92,9 @@ func (s *zincStub) server() *httptest.Server {
 			}
 			w.WriteHeader(http.StatusOK)
 		case r.Method == http.MethodPost &&
-			strings.HasPrefix(r.URL.Path, "/api/v1.0/Withdrawal/") &&
+			strings.HasPrefix(r.URL.Path, "/api/v1.0/Withdrawal/machine/") &&
 			strings.HasSuffix(r.URL.Path, "/reconcile"):
-			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1.0/Withdrawal/"), "/reconcile")
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1.0/Withdrawal/machine/"), "/reconcile")
 			s.reconciled = append(s.reconciled, id)
 			if res, ok := s.reconcile[id]; ok {
 				w.WriteHeader(res.status)

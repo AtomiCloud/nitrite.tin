@@ -125,7 +125,7 @@ func (c *Cdc) sync(ctx context.Context, tracer trace.Tracer) error {
 	}
 
 	c.logger.Info().Ctx(ctx).Msg("Calling Zinc API endpoint: " + endpoint)
-	resp, er := client.GetApiVVersionBookingCounts(ctx, "1.0")
+	resp, er := client.GetApiVVersionBookingMachineCounts(ctx, "1.0")
 	if er != nil {
 		c.logger.Error().Err(er).Msg("Failed to call CDC endpoint")
 		return er
