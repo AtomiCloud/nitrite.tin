@@ -2,6 +2,7 @@ package poller
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -97,5 +98,84 @@ func TestClaimGenerationFailsOpenWithoutRedis(t *testing.T) {
 	p := newTestPoller(2, Tiers{GenerationKey: "k", MinGeneration: time.Minute})
 	if !p.claimGeneration(context.Background(), targets("09-11-2026"), nil) {
 		t.Fatal("no redis must spawn as before")
+	}
+}
+
+type fakeLive struct {
+	claims   []string
+	claimOK  bool
+	claimErr error
+	boost    string
+	found    bool
+	boostErr error
+}
+
+func (f *fakeLive) ClaimGeneration(_ context.Context, ns, sig string, _ time.Duration) (bool, error) {
+	f.claims = append(f.claims, ns+"|"+sig)
+	return f.claimOK, f.claimErr
+}
+
+func (f *fakeLive) ReadBoost(context.Context, string) (string, bool, error) {
+	return f.boost, f.found, f.boostErr
+}
+
+func TestClaimGenerationUsesTheStoreAndHonoursItsAnswer(t *testing.T) {
+	// Arrange
+	live := &fakeLive{claimOK: false}
+	p := newTestPoller(2, Tiers{GenerationKey: "ns", MinGeneration: time.Minute})
+	p.live = live
+	full := targets("09-11-2026")
+
+	// Act
+	got := p.claimGeneration(context.Background(), full, nil)
+
+	// Assert
+	if got {
+		t.Fatal("a duplicate generation must not spawn")
+	}
+	if len(live.claims) != 1 || live.claims[0] != "ns|"+targetSignature(full, nil) {
+		t.Fatalf("claims = %v", live.claims)
+	}
+}
+
+func TestClaimGenerationFailsOpenOnStoreError(t *testing.T) {
+	// Arrange
+	p := newTestPoller(2, Tiers{GenerationKey: "ns", MinGeneration: time.Minute})
+	p.live = &fakeLive{claimErr: errors.New("redis down")}
+
+	// Act
+	got := p.claimGeneration(context.Background(), targets("09-11-2026"), nil)
+
+	// Assert
+	if !got {
+		t.Fatal("a store failure must spawn as before")
+	}
+}
+
+func TestReadBoostParsesStoredDocumentAndFallsBackOnProblems(t *testing.T) {
+	tiers := Tiers{BoostKey: "boost", MaxBoost: 2}
+	cases := map[string]struct {
+		live *fakeLive
+		want int
+	}{
+		"stored":   {&fakeLive{boost: `{"dates":{"09-11-2026":99}}`, found: true}, 1},
+		"missing":  {&fakeLive{found: false}, 0},
+		"read err": {&fakeLive{boostErr: errors.New("boom")}, 0},
+		"bad json": {&fakeLive{boost: `nope`, found: true}, 0},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			// Arrange
+			p := newTestPoller(2, tiers)
+			p.live = c.live
+
+			// Act
+			got := p.readBoost(context.Background())
+
+			// Assert
+			if len(got) != c.want {
+				t.Fatalf("boost = %v, want %d entries", got, c.want)
+			}
+		})
 	}
 }
