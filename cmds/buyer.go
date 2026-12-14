@@ -40,6 +40,7 @@ func (state *State) Buyer(c *cli.Context) error {
 	client := buyer.New(&b, &mainRedis, &streamRedis, state.OtelConfigurator, state.Logger, state.Config.Stream, state.Config.Buyer,
 		state.Config.Recoverer, state.Psm, zClient, encr, recoverEncr)
 
+	state.MarkReady()
 	err := client.Start(ctx)
 	if err != nil {
 		state.Logger.Error().Err(err).Msg("Buyer failed")

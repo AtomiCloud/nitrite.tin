@@ -75,7 +75,7 @@ tasks:
     desc: 'Integration tests (in-process Redis), coverprofile in reports/integration/. Live vendor checks (-tags live) are never part of this tier'
     cmds:
       - mkdir -p reports/integration
-      - go test -count=1 -tags integration -run . -coverprofile=reports/integration/coverage.out ./lib/session ./lib/recoverer ./lib/walletlow ./lib/auth
+      - go test -count=1 -tags integration -run . -coverprofile=reports/integration/coverage.out ./lib/session ./lib/recoverer ./lib/walletlow ./lib/auth ./lib/otelredis
   sdk:gen:
     desc: Generate the SDK
     cmds:

@@ -6,34 +6,56 @@ import (
 	"testing"
 )
 
-func TestMarkThenClearTogglesTheFile(t *testing.T) {
+func TestMarkThenStopTogglesTheFile(t *testing.T) {
 	// Arrange
 	path := filepath.Join(t.TempDir(), "run", "ready")
+	g := NewGate(path)
 
 	// Act
-	markErr := Mark(path)
+	markErr := g.Mark()
 	_, afterMark := os.Stat(path)
-	clearErr := Clear(path)
-	_, afterClear := os.Stat(path)
+	stopErr := g.Stop()
+	_, afterStop := os.Stat(path)
 
 	// Assert
 	if markErr != nil || afterMark != nil {
 		t.Fatalf("mark: %v / %v", markErr, afterMark)
 	}
-	if clearErr != nil || !os.IsNotExist(afterClear) {
-		t.Fatalf("clear: %v / %v", clearErr, afterClear)
+	if stopErr != nil || !os.IsNotExist(afterStop) {
+		t.Fatalf("stop: %v / %v", stopErr, afterStop)
 	}
 }
 
-func TestEmptyPathAndMissingFileAreNoOps(t *testing.T) {
-	// Arrange / Act / Assert
-	if err := Mark(""); err != nil {
-		t.Fatal(err)
+func TestMarkAfterStopNeverRecreatesTheFile(t *testing.T) {
+	// Arrange
+	path := filepath.Join(t.TempDir(), "ready")
+	g := NewGate(path)
+	_ = g.Stop()
+
+	// Act: a late initialisation finishes after termination began
+	err := g.Mark()
+	_, statErr := os.Stat(path)
+
+	// Assert
+	if err != nil || !os.IsNotExist(statErr) {
+		t.Fatalf("a stopped gate must stay not-ready: %v / %v", err, statErr)
 	}
-	if err := Clear(""); err != nil {
-		t.Fatal(err)
-	}
-	if err := Clear(filepath.Join(t.TempDir(), "absent")); err != nil {
-		t.Fatalf("clearing a missing file must be fine: %v", err)
+}
+
+func TestDisabledGateAndMissingFileAreNoOps(t *testing.T) {
+	// Arrange
+	var nilGate *Gate
+	disabled := NewGate("")
+	absent := NewGate(filepath.Join(t.TempDir(), "absent"))
+
+	// Act / Assert
+	for name, err := range map[string]error{
+		"nil mark": nilGate.Mark(), "nil stop": nilGate.Stop(),
+		"disabled mark": disabled.Mark(), "disabled stop": disabled.Stop(),
+		"absent stop": absent.Stop(),
+	} {
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }

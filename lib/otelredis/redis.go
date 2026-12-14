@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/AtomiCloud/nitrite.tin/system/config"
+	"github.com/AtomiCloud/nitrite.tin/system/shutdown"
 	"github.com/redis/go-redis/v9"
 	"github.com/rs/zerolog"
 	"go.opentelemetry.io/otel"
@@ -154,6 +155,10 @@ func (r OtelRedis) QueuePop(ctx context.Context, tracer trace.Tracer, queue stri
 	}
 	ctx, childSpan := tracer.Start(ctx, "redis read from queue: "+queue, opts...)
 	defer childSpan.End()
+	// the popped message is in flight: it finishes during the drain and is only
+	// cancelled when the drain budget is exhausted
+	ctx, inflightDone := shutdown.InFlight(ctx)
+	defer inflightDone()
 	return handler(ctx, marshal)
 }
 
@@ -188,6 +193,10 @@ func (r OtelRedis) QueuePopNoWait(ctx context.Context, tracer trace.Tracer, queu
 	}
 	ctx, childSpan := tracer.Start(ctx, "redis read from queue: "+queue, opts...)
 	defer childSpan.End()
+	// the popped message is in flight: it finishes during the drain and is only
+	// cancelled when the drain budget is exhausted
+	ctx, inflightDone := shutdown.InFlight(ctx)
+	defer inflightDone()
 	return true, handler(ctx, marshal)
 }
 

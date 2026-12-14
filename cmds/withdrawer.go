@@ -37,6 +37,7 @@ func (state *State) Withdrawer(c *cli.Context) error {
 		return err
 	}
 
+	state.MarkReady()
 	err = client.Start(c.Context)
 	if err != nil {
 		state.Logger.Error().Err(err).Msg("Withdrawer failed")

@@ -8,6 +8,7 @@ import (
 	"github.com/AtomiCloud/nitrite.tin/lib/auth"
 	"github.com/AtomiCloud/nitrite.tin/lib/otelredis"
 	"github.com/AtomiCloud/nitrite.tin/system/config"
+	"github.com/AtomiCloud/nitrite.tin/system/ready"
 	"github.com/AtomiCloud/nitrite.tin/system/shutdown"
 	"github.com/AtomiCloud/nitrite.tin/system/telemetry"
 	"github.com/rs/zerolog"
@@ -25,7 +26,9 @@ type State struct {
 
 	// Closers is released by the composition root after the drain.
 	Closers shutdown.Registry
-	mu      sync.Mutex
+	// Ready is marked by each command once its dependencies are built and it is about to serve.
+	Ready *ready.Gate
+	mu    sync.Mutex
 }
 
 // Redis builds the named cache client and registers it for the termination sequence.
@@ -45,4 +48,11 @@ var RequiredCaches = map[string][]string{
 	"terminator": {"main", "stream"}, "recoverer": {"main", "stream"}, "recover": {"main", "stream"},
 	"buyer": {"main", "stream"}, "loginer": {"main"}, "spawner": {"main"},
 	"ktmb-cost-backfill": {"main"}, "print-ticket": {"main"}, "resend": {"main"},
+}
+
+// MarkReady reports readiness; call after initialisation, right before serving.
+func (state *State) MarkReady() {
+	if state.Ready != nil {
+		_ = state.Ready.Mark()
+	}
 }

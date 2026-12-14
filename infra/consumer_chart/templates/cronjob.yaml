@@ -50,6 +50,8 @@ spec:
               securityContext: {{- toYaml .Values.securityContext | nindent 16 }}
               image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
               imagePullPolicy: {{ .Values.image.pullPolicy }}
+              readinessProbe:
+                {{- toYaml .Values.readinessProbe | nindent 16 }}
               lifecycle:
                 preStop:
                   exec:
@@ -60,8 +62,11 @@ spec:
                 - name: BASE_CONFIG
                   value: "{{ .Values.configMountPath }}"
                 {{- include "golang-chart.podEnv" . | nindent 16 }}
+                {{- include "golang-chart.readyEnv" . | nindent 16 }}
                 {{- include "golang-chart.logtoEnv" . | nindent 16 }}
               volumeMounts:
+                - mountPath: {{ dir .Values.readyFile | quote }}
+                  name: nitrite-run
                 - mountPath: "{{ .Values.configMountPath }}/settings.yaml"
                   name: config-volume
                   subPath: settings.yaml
@@ -71,6 +76,8 @@ spec:
               resources:
                 {{- toYaml .Values.resources | nindent 16 }}
           volumes:
+            - name: nitrite-run
+              emptyDir: {}
             - name: config-volume
               configMap:
                 name: {{ include "golang-chart.fullname-with-suffix" (dict "arg" "config" "root" .) }}

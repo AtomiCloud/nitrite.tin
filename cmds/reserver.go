@@ -64,6 +64,7 @@ func (state *State) Reserver(c *cli.Context) error {
 
 	go differ.Start(ctx)
 
+	state.MarkReady()
 	err := client.Start(ctx)
 	if err != nil {
 		state.Logger.Error().Err(err).Msg("Reserver failed")

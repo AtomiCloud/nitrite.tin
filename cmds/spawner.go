@@ -54,5 +54,6 @@ func (state *State) Spawner(c *cli.Context) error {
 		state.Config.Prober.JobMemory, state.Logger)
 	spawner := prober.NewSpawner(counts, store, jobs, &mainRedis, state.Config.Prober, state.Ps, state.Logger)
 	state.Logger.Info().Msg("Starting epoch prober spawner")
+	state.MarkReady()
 	return spawner.Start(ctx)
 }

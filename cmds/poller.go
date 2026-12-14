@@ -74,6 +74,7 @@ func (state *State) Poller(c *cli.Context) error {
 			},
 		})
 
+	state.MarkReady()
 	err = p.Start(ctx, uniqueID)
 
 	if err != nil {
