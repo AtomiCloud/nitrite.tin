@@ -119,3 +119,41 @@ func TestIsLocalLandscape(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateKtmbProxyFailsClosedInEveryLandscape(t *testing.T) {
+	ptr := func(s string) *string { return &s }
+	cases := map[string]struct {
+		proxy   *string
+		wantErr bool
+	}{
+		"unset":          {nil, false},
+		"blank":          {ptr("   "), false},
+		"empty":          {ptr(""), false},
+		"delimiter only": {ptr(" ; ;"), true},
+		"single semi":    {ptr(";"), true},
+		"no scheme":      {ptr("proxy.example.com:8080"), true},
+		"no host":        {ptr("http://"), true},
+		"good list":      {ptr("http://a:1;http://b:2;"), false},
+		"one bad entry":  {ptr("http://a:1;garbage"), true},
+	}
+	for name, c := range cases {
+		for _, landscape := range []string{"pichu", "raichu", "lapras", "unknown"} {
+			t.Run(name+"/"+landscape, func(t *testing.T) {
+				// Arrange
+				cfg := RootConfig{ErrorPortal: ErrorPortalConfig{Url: "https://errors.example.test"}}
+				cfg.Ktmb.Proxy = c.proxy
+
+				// Act
+				err := cfg.Validate(landscape)
+
+				// Assert: errors never echo the value
+				if c.wantErr != (err != nil) {
+					t.Fatalf("wantErr=%v got %v", c.wantErr, err)
+				}
+				if err != nil && c.proxy != nil && strings.Contains(err.Error(), *c.proxy) && strings.TrimSpace(*c.proxy) != "" && len(*c.proxy) > 3 {
+					t.Fatalf("error leaks the value: %v", err)
+				}
+			})
+		}
+	}
+}
