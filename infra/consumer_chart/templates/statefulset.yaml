@@ -57,12 +57,15 @@ spec:
               value: {{ .Values.serviceTree.landscape }}
             - name: BASE_CONFIG
               value: "{{ .Values.configMountPath }}"
+          {{- include "golang-chart.podEnv" . | nindent 12 }}
+          {{- include "golang-chart.readyEnv" . | nindent 12 }}
           {{- with .Values.env }}
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          {{- include "golang-chart.otelEnv" . | nindent 12 }}
             {{- include "golang-chart.logtoEnv" . | nindent 12 }}
           volumeMounts:
+            - mountPath: {{ dir .Values.readyFile | quote }}
+              name: nitrite-run
             - mountPath: "{{ .Values.configMountPath }}/settings.yaml"
               name: config-volume
               subPath: settings.yaml
@@ -72,6 +75,8 @@ spec:
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
       volumes:
+        - name: nitrite-run
+          emptyDir: {}
         - name: config-volume
           configMap:
             name: {{ include "golang-chart.fullname-with-suffix" (dict "arg" "config" "root" .) }}

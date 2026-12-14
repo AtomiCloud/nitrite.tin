@@ -62,16 +62,31 @@ durian.cloud/module: {{ .Values.serviceTree.module | default "" | quote }}
 {{- end }}
 
 {{/*
-Pod identity envelope: downward API -> OTEL_RESOURCE_ATTRIBUTES (the only
-resource attributes the Go app passes on). POD_UID must precede its use.
+Pod identity envelope: downward API -> POD_*, OTEL_RESOURCE_ATTRIBUTES (the only
+resource attributes the Go app passes on) and the readiness file. POD_NAME and
+POD_UID are always defined here, before OTEL_RESOURCE_ATTRIBUTES expands them.
 */}}
-{{- define "golang-chart.otelEnv" -}}
+{{- define "golang-chart.podEnv" -}}
+- name: POD_NAME
+  valueFrom:
+    fieldRef:
+      fieldPath: metadata.name
+- name: POD_NAMESPACE
+  valueFrom:
+    fieldRef:
+      fieldPath: metadata.namespace
 - name: POD_UID
   valueFrom:
     fieldRef:
       fieldPath: metadata.uid
 - name: OTEL_RESOURCE_ATTRIBUTES
   value: "k8s.pod.uid=$(POD_UID),k8s.pod.name=$(POD_NAME),k8s.container.name={{ .Chart.Name }}"
+{{- end }}
+
+{{/* Readiness file written by the app once the command is running */}}
+{{- define "golang-chart.readyEnv" -}}
+- name: NITRITE_READY_FILE
+  value: {{ .Values.readyFile | quote }}
 {{- end }}
 
 {{/*

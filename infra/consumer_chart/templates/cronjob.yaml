@@ -30,6 +30,7 @@ spec:
             {{- include "golang-chart.labels" . | nindent 12 }}
         spec:
           restartPolicy: Never
+          terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
           {{- with .Values.imagePullSecrets }}
           imagePullSecrets:
             {{- toYaml . | nindent 12 }}
@@ -49,20 +50,16 @@ spec:
               securityContext: {{- toYaml .Values.securityContext | nindent 16 }}
               image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
               imagePullPolicy: {{ .Values.image.pullPolicy }}
+              lifecycle:
+                preStop:
+                  exec:
+                    command: ["/bin/sh", "-c", "sleep {{ .Values.preStopSleepSeconds }}"]
               env:
                 - name: LANDSCAPE
                   value: {{ .Values.serviceTree.landscape }}
                 - name: BASE_CONFIG
                   value: "{{ .Values.configMountPath }}"
-                - name: POD_NAME
-                  valueFrom:
-                    fieldRef:
-                      fieldPath: metadata.name
-                - name: POD_NAMESPACE
-                  valueFrom:
-                    fieldRef:
-                      fieldPath: metadata.namespace
-                {{- include "golang-chart.otelEnv" . | nindent 16 }}
+                {{- include "golang-chart.podEnv" . | nindent 16 }}
                 {{- include "golang-chart.logtoEnv" . | nindent 16 }}
               volumeMounts:
                 - mountPath: "{{ .Values.configMountPath }}/settings.yaml"
