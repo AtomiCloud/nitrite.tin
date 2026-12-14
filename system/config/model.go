@@ -96,9 +96,6 @@ type BuyerConfig struct {
 	// PendingReleaseQueue is the Redis list of seat releases KTMB could not
 	// confirm before shutdown; the buyer retries them. Empty = buyer-pending-release.
 	PendingReleaseQueue string
-	// PassOfferedIds sends the already-offered booking ids to GET reserve as
-	// excludeIds, for a zinc that supports it (off until zinc ships it).
-	PassOfferedIds bool
 }
 
 // Terminator Config

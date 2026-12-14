@@ -131,8 +131,12 @@ func (w *world) zincHandler() http.Handler {
 			}
 			w.mu.Lock()
 			var pick string
+			ex := map[string]bool{}
+			for _, e := range r.URL.Query()["exclude"] {
+				ex[e] = true
+			}
 			for _, q := range w.queue {
-				if w.skip[q] && !w.repeat {
+				if ex[q] || (w.skip[q] && !w.repeat) {
 					continue
 				}
 				pick = q
@@ -505,7 +509,7 @@ func TestOfferFreshSeatWithReservedAtStillHandsOff(t *testing.T) {
 	}
 }
 
-func TestOfferPassesOfferedIdsWhenEnabled(t *testing.T) {
+func TestOfferPassesEveryOfferedIdAsRepeatedExclude(t *testing.T) {
 	var got []string
 	var mu sync.Mutex
 	w := newWorld(t)
@@ -515,19 +519,19 @@ func TestOfferPassesOfferedIdsWhenEnabled(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
 			mu.Lock()
-			got = append(got, r.URL.Query().Get("excludeIds"))
+			got = append(got, strings.Join(r.URL.Query()["exclude"], "|"))
 			mu.Unlock()
 		}
 		zs.ServeHTTP(rw, r)
 	}))
 	defer srv.Close()
-	c := w.client(config.BuyerConfig{PassOfferedIds: true})
+	c := w.client(config.BuyerConfig{})
 	c.zinc, _ = zinc.NewClient(srv.URL)
 	if _, ok, err := w.offer(c, context.Background(), ""); err != nil || !ok {
 		t.Fatalf("ok=%v err=%v", ok, err)
 	}
 	if len(got) != 2 || got[0] != "" || got[1] != id("01") {
-		t.Errorf("excludeIds per lookup = %q", got)
+		t.Errorf("exclude params per lookup = %q", got)
 	}
 }
 
@@ -657,5 +661,30 @@ func TestSeatAge(t *testing.T) {
 		if _, ok := seatAge(bad, now); ok {
 			t.Errorf("%q must not parse", bad)
 		}
+	}
+}
+
+// zinc NotSent leaves the declined booking pickable; with exclude the next
+// eligible booking is still reached instead of releasing
+func TestOfferExcludeReachesNextBookingEvenIfZincKeepsFailedOnesPickable(t *testing.T) {
+	w := newWorld(t)
+	w.queue = []string{id("01"), id("02")}
+	w.buying[id("01")] = 409
+	w.repeat = true
+	data, ok, err := w.offer(w.client(config.BuyerConfig{}), context.Background(), "")
+	if err != nil || !ok || data.Id.String() != id("02") {
+		t.Fatalf("want booking 02, got ok=%v err=%v id=%v: %s", ok, err, data.Id, w.log())
+	}
+}
+
+func TestExcludeIdsCappedAtTwenty(t *testing.T) {
+	ids := make([]string, 25)
+	for i := range ids {
+		ids[i] = id("00")[:30] + string(rune('a'+i%26)) + "xxxxx"
+	}
+	req, _ := http.NewRequest(http.MethodGet, "http://z/x", nil)
+	_ = excludeIds(ids)(context.Background(), req)
+	if n := len(req.URL.Query()["exclude"]); n != 20 {
+		t.Errorf("sent %d exclude params, want 20", n)
 	}
 }

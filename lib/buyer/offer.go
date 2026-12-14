@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/AtomiCloud/nitrite.tin/lib/zinc"
@@ -110,12 +109,21 @@ func (c *Client) recordOffersPerSeat(ctx context.Context, n int) {
 	}
 }
 
-// excludeIds adds the already-offered booking ids to GET reserve, for a zinc
-// that supports `excludeIds` (off unless buyer.passOfferedIds is set)
+// maxExcludeIds is zinc's cap on repeated exclude params
+const maxExcludeIds = 20
+
+// excludeIds adds every booking id already offered this seat to GET reserve as
+// repeated exclude=<id> params (zinc returns the next pickable booking not in
+// the list, or 404)
 func excludeIds(ids []string) zinc.RequestEditorFn {
+	if len(ids) > maxExcludeIds {
+		ids = ids[len(ids)-maxExcludeIds:]
+	}
 	return func(_ context.Context, req *http.Request) error {
 		q := req.URL.Query()
-		q.Set("excludeIds", strings.Join(ids, ","))
+		for _, id := range ids {
+			q.Add("exclude", id)
+		}
 		req.URL.RawQuery = q.Encode()
 		return nil
 	}
@@ -124,7 +132,7 @@ func excludeIds(ids []string) zinc.RequestEditorFn {
 // getReserve asks zinc for the next pending booking of the slot; found=false on 404
 func (c *Client) getReserve(ctx context.Context, direction, date, t string, offered []string) (data zinc.BookingPrincipalRes, found bool, err error) {
 	var editors []zinc.RequestEditorFn
-	if c.buyerCfg.PassOfferedIds && len(offered) > 0 {
+	if len(offered) > 0 {
 		editors = append(editors, excludeIds(offered))
 	}
 	resp, err := c.zinc.GetApiVVersionBookingReserveDirectionDateTime(ctx, "1.0", direction, date, t, editors...)
