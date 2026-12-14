@@ -14,9 +14,23 @@ type Ktmb struct {
 	Signature string
 	logger    *zerolog.Logger
 	client    *http.Client
+	warmDone  <-chan struct{}
 }
 
-func New(apiUrl, appUrl string, ktmbSignature string, logger *zerolog.Logger, proxy *string, warm WarmConfig) Ktmb {
+// WarmStopped is closed once every warm-pool and DNS goroutine has exited (already
+// closed when no pool was started). They exit when New's context is cancelled.
+func (k Ktmb) WarmStopped() <-chan struct{} {
+	if k.warmDone == nil {
+		c := make(chan struct{})
+		close(c)
+		return c
+	}
+	return k.warmDone
+}
+
+// New builds the client. The warm pool and DNS refresh (when enabled) live exactly as
+// long as ctx: pass the command's context so they stop when termination begins.
+func New(ctx context.Context, apiUrl, appUrl string, ktmbSignature string, logger *zerolog.Logger, proxy *string, warm WarmConfig) Ktmb {
 
 	var p *string
 	if proxy != nil {
@@ -35,8 +49,9 @@ func New(apiUrl, appUrl string, ktmbSignature string, logger *zerolog.Logger, pr
 		dc = newDNSCache(logger)
 	}
 	client := newHTTPClient(p, dc, warm.PoolSize)
+	var warmDone <-chan struct{}
 	if warm.PoolSize > 0 {
-		startWarmPool(context.Background(), client, dc, apiUrl, appUrl, warm, logger)
+		warmDone = startWarmPool(ctx, client, dc, apiUrl, appUrl, warm, logger)
 	}
 
 	return Ktmb{
@@ -45,6 +60,7 @@ func New(apiUrl, appUrl string, ktmbSignature string, logger *zerolog.Logger, pr
 		Signature: ktmbSignature,
 		logger:    logger,
 		client:    client,
+		warmDone:  warmDone,
 	}
 }
 

@@ -74,11 +74,11 @@ func (c *JobCreator) Create(ctx context.Context, epoch int64, shard, fanout int,
 	container.Env = append(container.Env, corev1.EnvVar{Name: "ATOMI_APP__MODULE", Value: "prober"})
 
 	labels := map[string]string{
-		"atomi.cloud/landscape":          c.app.Landscape,
-		"atomi.cloud/platform":           c.app.Platform,
-		"atomi.cloud/service":            c.app.Service,
-		"atomi.cloud/module":             "prober",
-		"atomi.cloud/layer":              "2",
+		"atomi.cloud/landscape":     c.app.Landscape,
+		"atomi.cloud/platform":      c.app.Platform,
+		"atomi.cloud/service":       c.app.Service,
+		"atomi.cloud/module":        "prober",
+		"atomi.cloud/layer":         "2",
 		"nitrite.atomi.cloud/epoch": fmt.Sprint(epoch),
 	}
 	backoff := int32(0)

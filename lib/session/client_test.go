@@ -33,7 +33,7 @@ func TestConcurrentCacheMissPerformsOneKTMBLogin(t *testing.T) {
 	rdb := redis.NewClient(&redis.Options{Addr: mini.Addr()})
 	mainRedis := otelredis.OtelRedis{Client: rdb}
 	logger := zerolog.Nop()
-	k := ktmb.New(server.URL, server.URL, "signature", &logger, nil, ktmb.WarmConfig{})
+	k := ktmb.New(context.Background(), server.URL, server.URL, "signature", &logger, nil, ktmb.WarmConfig{})
 	encr := encryptor.NewSymEncryptor[ktmb.LoginRes]("0123456789abcdef0123456789abcdef", &logger)
 	first := New(&k, &mainRedis, &logger, "login-session", encr)
 	second := New(&k, &mainRedis, &logger, "login-session", encr)
