@@ -5,7 +5,6 @@ import (
 	"github.com/AtomiCloud/nitrite.tin/lib/encryptor"
 	"github.com/AtomiCloud/nitrite.tin/lib/enricher"
 	"github.com/AtomiCloud/nitrite.tin/lib/ktmb"
-	"github.com/AtomiCloud/nitrite.tin/lib/otelredis"
 	"github.com/AtomiCloud/nitrite.tin/lib/reserver"
 	"github.com/rs/xid"
 	"github.com/urfave/cli/v2"
@@ -23,9 +22,9 @@ func (state *State) Reserver(c *cli.Context) error {
 	ktmbConfig := state.Config.Ktmb
 	ctx := c.Context
 
-	mainRedis := otelredis.New(state.Config.Cache["main"])
-	streamRedis := otelredis.New(state.Config.Cache["stream"])
-	liveRedis := otelredis.New(state.Config.Cache["live"])
+	mainRedis := state.Redis("main")
+	streamRedis := state.Redis("stream")
+	liveRedis := state.Redis("live")
 	k := ktmb.New(ktmbConfig.ApiUrl, ktmbConfig.AppUrl, ktmbConfig.RequestSignature, state.Logger, ktmbConfig.Proxy, ktmb.WarmConfig{PoolSize: ktmbConfig.WarmPoolSize, IntervalMs: ktmbConfig.WarmIntervalMs, DnsRefreshMs: ktmbConfig.DnsRefreshMs})
 	encr := encryptor.NewSymEncryptor[enricher.FindStore](state.Config.Encryptor.Key, state.Logger)
 	rEncr := encryptor.NewSymEncryptor[reserver.ReserveDto](state.Config.Encryptor.Key, state.Logger)

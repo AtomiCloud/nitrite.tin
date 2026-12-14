@@ -5,7 +5,6 @@ import (
 
 	"github.com/AtomiCloud/nitrite.tin/lib/encryptor"
 	"github.com/AtomiCloud/nitrite.tin/lib/ktmb"
-	"github.com/AtomiCloud/nitrite.tin/lib/otelredis"
 	"github.com/AtomiCloud/nitrite.tin/lib/session"
 	"github.com/AtomiCloud/nitrite.tin/lib/terminator"
 	"github.com/AtomiCloud/nitrite.tin/lib/zinc"
@@ -21,8 +20,8 @@ func (state *State) Terminator(c *cli.Context) error {
 	enricherConfig := state.Config.Enricher
 	ctx := c.Context
 
-	mainRedis := otelredis.New(state.Config.Cache["main"])
-	streamRedis := otelredis.New(state.Config.Cache["stream"])
+	mainRedis := state.Redis("main")
+	streamRedis := state.Redis("stream")
 
 	encr := encryptor.NewSymEncryptor[ktmb.LoginRes](state.Config.Encryptor.Key, state.Logger)
 

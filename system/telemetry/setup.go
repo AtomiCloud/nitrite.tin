@@ -9,6 +9,7 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/sdk/resource"
 	semconv "go.opentelemetry.io/otel/semconv/v1.22.0"
+	"time"
 )
 
 type OtelConfigurator struct {
@@ -98,4 +99,19 @@ func (o OtelConfigurator) newPropagator() propagation.TextMapPropagator {
 		propagation.TraceContext{},
 		propagation.Baggage{},
 	)
+}
+
+// FlushTimeout bounds telemetry flushing during termination.
+const FlushTimeout = 5 * time.Second
+
+// Flush runs a telemetry shutdown on a context that survives the (possibly
+// already cancelled) signal context, so the last spans and metrics are exported.
+func Flush(ctx context.Context, shutdown func(context.Context) error) error {
+	flushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), FlushTimeout)
+	defer cancel()
+	err := shutdown(flushCtx)
+	if err != nil && ctx.Err() != nil {
+		return nil // terminating: the flush is best-effort and must not fail the exit
+	}
+	return err
 }

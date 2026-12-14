@@ -3,7 +3,6 @@ package cmds
 import (
 	"github.com/AtomiCloud/nitrite.tin/lib/count"
 	"github.com/AtomiCloud/nitrite.tin/lib/encryptor"
-	"github.com/AtomiCloud/nitrite.tin/lib/otelredis"
 	"github.com/AtomiCloud/nitrite.tin/lib/poller"
 	"github.com/AtomiCloud/nitrite.tin/lib/pool"
 	"github.com/rs/xid"
@@ -47,9 +46,9 @@ func (state *State) Poller(c *cli.Context) error {
 	channel := make(chan string)
 	uniqueID := xid.New().String()
 
-	mainRedis := otelredis.New(state.Config.Cache["main"])
-	streamRedis := otelredis.New(state.Config.Cache["stream"])
-	liveRedis := otelredis.New(state.Config.Cache["live"])
+	mainRedis := state.Redis("main")
+	streamRedis := state.Redis("stream")
+	liveRedis := state.Redis("live")
 
 	countReader := count.New(state.Config.Buffer, &mainRedis, state.Logger, state.Ps, state.Location)
 

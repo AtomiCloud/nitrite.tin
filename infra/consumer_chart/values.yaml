@@ -48,6 +48,18 @@ serviceAccount:
   annotations: {}
   name: ''
 
+# -- Drain budget (cache-and-drain §2): preStop sleep + 5 s drain + close must fit the grace.
+terminationGracePeriodSeconds: 18
+preStopSleepSeconds: 3
+
+# -- Always rendered. Workers expose no HTTP port, so the default is a process
+# liveness check on PID 1; override per worker once it exposes a real readiness signal.
+readinessProbe:
+  exec:
+    command: ["/bin/sh", "-c", "kill -0 1"]
+  periodSeconds: 5
+  failureThreshold: 3
+
 podAnnotations: {}
 
 podSecurityContext: {}

@@ -3,13 +3,9 @@ package cmds
 import (
 	"encoding/json"
 	"errors"
-	"os"
-	"os/signal"
-	"syscall"
 
 	"github.com/AtomiCloud/nitrite.tin/lib/encryptor"
 	"github.com/AtomiCloud/nitrite.tin/lib/ktmb"
-	"github.com/AtomiCloud/nitrite.tin/lib/otelredis"
 	"github.com/AtomiCloud/nitrite.tin/lib/pool"
 	"github.com/AtomiCloud/nitrite.tin/system/config"
 	"github.com/urfave/cli/v2"
@@ -40,7 +36,7 @@ func (state *State) Loginer(c *cli.Context) error {
 	}
 
 	k := ktmb.New(ktmbConfig.ApiUrl, ktmbConfig.AppUrl, ktmbConfig.RequestSignature, state.Logger, nil, ktmb.WarmConfig{PoolSize: ktmbConfig.WarmPoolSize, IntervalMs: ktmbConfig.WarmIntervalMs, DnsRefreshMs: ktmbConfig.DnsRefreshMs})
-	mainRedis := otelredis.New(state.Config.Cache["main"])
+	mainRedis := state.Redis("main")
 	enc := encryptor.NewSymEncryptor[string](state.Config.Encryptor.Key, state.Logger)
 
 	p := pool.New(&k, &mainRedis, state.Logger, state.Config.Pool.Key, enc, creds)
@@ -54,12 +50,7 @@ func (state *State) Loginer(c *cli.Context) error {
 	// Deployment (a process that exits would restart-loop), so idle here until
 	// the pod is signalled. Restart the deployment to re-sync after a config change.
 	state.Logger.Info().Msg("Loginer complete; pool synced. Idling until shutdown (restart to re-sync)")
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	select {
-	case <-ctx.Done():
-	case <-sigCh:
-	}
+	<-ctx.Done()
 	state.Logger.Info().Msg("Loginer shutting down")
 	return nil
 }

@@ -13,7 +13,6 @@ import (
 	"github.com/AtomiCloud/nitrite.tin/lib"
 	"github.com/AtomiCloud/nitrite.tin/lib/encryptor"
 	"github.com/AtomiCloud/nitrite.tin/lib/ktmb"
-	"github.com/AtomiCloud/nitrite.tin/lib/otelredis"
 	"github.com/AtomiCloud/nitrite.tin/lib/recoverer"
 	"github.com/AtomiCloud/nitrite.tin/lib/session"
 	"github.com/AtomiCloud/nitrite.tin/lib/zinc"
@@ -26,8 +25,8 @@ func (state *State) buildRecoverer() (*recoverer.Client, *zinc.Client, error) {
 	ktmbConfig := state.Config.Ktmb
 	buyerCfg := state.Config.Buyer
 
-	mainRedis := otelredis.New(state.Config.Cache["main"])
-	streamRedis := otelredis.New(state.Config.Cache["stream"])
+	mainRedis := state.Redis("main")
+	streamRedis := state.Redis("stream")
 	k := ktmb.New(ktmbConfig.ApiUrl, ktmbConfig.AppUrl, ktmbConfig.RequestSignature, state.Logger, ktmbConfig.Proxy, ktmb.WarmConfig{})
 
 	endpoint := fmt.Sprintf("%s://%s:%s", buyerCfg.Scheme, buyerCfg.Host, buyerCfg.Port)

@@ -311,7 +311,7 @@ func (c *Client) reserve(ctx context.Context, direction, date, t, userData, sear
 	}
 
 	defer func() {
-		deferErr := shutdown(ctx)
+		deferErr := telemetry.Flush(ctx, shutdown)
 		if deferErr != nil {
 			panic(deferErr)
 		}

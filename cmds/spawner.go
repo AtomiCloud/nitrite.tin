@@ -7,7 +7,6 @@ import (
 	"github.com/AtomiCloud/nitrite.tin/lib/encryptor"
 	"github.com/AtomiCloud/nitrite.tin/lib/enricher"
 	"github.com/AtomiCloud/nitrite.tin/lib/ktmb"
-	"github.com/AtomiCloud/nitrite.tin/lib/otelredis"
 	"github.com/AtomiCloud/nitrite.tin/lib/prober"
 	"github.com/AtomiCloud/nitrite.tin/lib/session"
 	"github.com/urfave/cli/v2"
@@ -39,7 +38,7 @@ func (state *State) Spawner(c *cli.Context) error {
 		return err
 	}
 
-	mainRedis := otelredis.New(state.Config.Cache["main"])
+	mainRedis := state.Redis("main")
 	ktmbConfig := state.Config.Ktmb
 	k := ktmb.New(ktmbConfig.ApiUrl, ktmbConfig.AppUrl, ktmbConfig.RequestSignature, state.Logger, ktmbConfig.Proxy,
 		ktmb.WarmConfig{PoolSize: ktmbConfig.WarmPoolSize, IntervalMs: ktmbConfig.WarmIntervalMs, DnsRefreshMs: ktmbConfig.DnsRefreshMs})
