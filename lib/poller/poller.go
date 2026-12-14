@@ -7,8 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/AtomiCloud/nitrite.tin/lib/count"
-	"github.com/AtomiCloud/nitrite.tin/lib/otelredis"
-	"github.com/redis/go-redis/v9"
 	"github.com/rs/zerolog"
 	"sort"
 	"time"
@@ -27,8 +25,8 @@ type Poller struct {
 	// Release boost: dates KTMB just released (written by helium's schedule
 	// updater into LIVE redis) are watched at full power on top of the
 	// maxStreams window.
-	liveRedis *otelredis.OtelRedis
-	tiers     Tiers
+	live  LiveStore
+	tiers Tiers
 }
 
 // Tiers configures the three watch levels beyond the full-power window:
@@ -60,11 +58,10 @@ func targetSignature(full, light []HeliumJob) string {
 // claimGeneration reports whether this target set should be spawned now.
 // Fails open: any redis problem spawns as before.
 func (p *Poller) claimGeneration(ctx context.Context, full, light []HeliumJob) bool {
-	if p.liveRedis == nil || p.tiers.GenerationKey == "" || p.tiers.MinGeneration <= 0 {
+	if p.live == nil || p.tiers.GenerationKey == "" || p.tiers.MinGeneration <= 0 {
 		return true
 	}
-	key := p.tiers.GenerationKey + ":" + targetSignature(full, light)
-	ok, err := p.liveRedis.SetNX(ctx, key, 1, p.tiers.MinGeneration).Result()
+	ok, err := p.live.ClaimGeneration(ctx, p.tiers.GenerationKey, targetSignature(full, light), p.tiers.MinGeneration)
 	if err != nil {
 		p.logger.Error().Ctx(ctx).Err(err).Msg("Failed to claim watcher generation; spawning anyway")
 		return true
@@ -73,7 +70,7 @@ func (p *Poller) claimGeneration(ctx context.Context, full, light []HeliumJob) b
 }
 
 func NewPoller(channel chan string, job *HeliumJobCreator, trigger *Trigger, logger *zerolog.Logger, psm, ps string,
-	countReader *count.Client, maxStreams int, liveRedis *otelredis.OtelRedis, tiers Tiers) *Poller {
+	countReader *count.Client, maxStreams int, live LiveStore, tiers Tiers) *Poller {
 	return &Poller{
 		channel:     channel,
 		trigger:     trigger,
@@ -83,7 +80,7 @@ func NewPoller(channel chan string, job *HeliumJobCreator, trigger *Trigger, log
 		psm:         psm,
 		ps:          ps,
 		maxStreams:  maxStreams,
-		liveRedis:   liveRedis,
+		live:        live,
 		tiers:       tiers,
 	}
 }
@@ -179,11 +176,11 @@ type releaseBoost struct {
 // readBoost returns the released-date boost set; empty on any problem so a
 // missing or bad key only ever falls back to the normal window.
 func (p *Poller) readBoost(ctx context.Context) map[string]int64 {
-	if p.liveRedis == nil || p.tiers.BoostKey == "" || p.tiers.MaxBoost <= 0 {
+	if p.live == nil || p.tiers.BoostKey == "" || p.tiers.MaxBoost <= 0 {
 		return nil
 	}
-	raw, err := p.liveRedis.Get(ctx, p.tiers.BoostKey).Result()
-	if errors.Is(err, redis.Nil) {
+	raw, found, err := p.live.ReadBoost(ctx, p.tiers.BoostKey)
+	if err == nil && !found {
 		return nil
 	}
 	if err != nil {

@@ -65,10 +65,15 @@ func (l *Loader) Load() (RootConfig, error) {
 
 	var c RootConfig
 
+	// documented env override for the portal origin (ATOMI_ERROR_PORTAL__URL)
+	if err = base.BindEnv("errorPortal.url", "ATOMI_ERROR_PORTAL__URL"); err != nil {
+		return RootConfig{}, err
+	}
+
 	if err = base.Unmarshal(&c); err != nil {
 		return c, err
 	}
-	if err = c.Validate(); err != nil {
+	if err = c.Validate(l.Landscape); err != nil {
 		log.Println("🚨invalid config:", err)
 		return RootConfig{}, err
 	}

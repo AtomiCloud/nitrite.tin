@@ -61,7 +61,7 @@ func (state *State) Poller(c *cli.Context) error {
 	trigger := poller.NewTrigger(channel, state.Logger, &streamRedis, state.Config.Stream, state.Config.Poller, state.OtelConfigurator, state.Psm)
 
 	p := poller.NewPoller(channel, job, trigger, state.Logger, state.Psm, state.Ps, countReader, state.Config.Poller.MaxStreams,
-		&liveRedis, poller.Tiers{
+		poller.NewRedisLiveStore(&liveRedis), poller.Tiers{
 			BoostKey:      state.Config.Poller.BoostKey,
 			MaxBoost:      state.Config.Poller.MaxBoostStreams,
 			MaxLight:      state.Config.Poller.MaxLightStreams,

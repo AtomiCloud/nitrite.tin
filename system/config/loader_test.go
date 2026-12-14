@@ -26,3 +26,34 @@ func TestLoaderReadsProberDefaults(t *testing.T) {
 		t.Fatalf("unexpected prober defaults:\n got: %#v\nwant: %#v", cfg.Prober, want)
 	}
 }
+
+func TestLoaderErrorPortalEnvOverrideWins(t *testing.T) {
+	// Arrange
+	t.Setenv("ATOMI_ERROR_PORTAL__URL", "https://errors.override.test")
+	loader := Loader{Landscape: "pichu", BaseConfig: "../../config/app"}
+
+	// Act
+	cfg, err := loader.Load()
+
+	// Assert
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ErrorPortal.Url != "https://errors.override.test" {
+		t.Fatalf("url = %q", cfg.ErrorPortal.Url)
+	}
+}
+
+func TestLoaderRejectsInvalidErrorPortalFromEnv(t *testing.T) {
+	// Arrange
+	t.Setenv("ATOMI_ERROR_PORTAL__URL", "https://errors.override.test/docs")
+	loader := Loader{Landscape: "pichu", BaseConfig: "../../config/app"}
+
+	// Act
+	_, err := loader.Load()
+
+	// Assert
+	if err == nil {
+		t.Fatal("a path prefix must refuse to start")
+	}
+}

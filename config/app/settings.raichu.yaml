@@ -66,3 +66,6 @@ otel:
         endpoint: silicon-otlp-collector.sulfoxide.svc:4318
         insecure: true
         compression: gzip
+
+errorPortal:
+  url: https://errors.atomi.cloud

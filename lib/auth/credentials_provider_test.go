@@ -37,12 +37,12 @@ func editor(t *testing.T, p *LogtoM2MCredentialProvider) (string, error) {
 func waitWaiters(t *testing.T, p *LogtoM2MCredentialProvider, n int) {
 	t.Helper()
 	for i := 0; i < 5_000_000; i++ {
-		p.mu.Lock()
+		p.cache.mu.Lock()
 		w := 0
-		if p.inflight != nil {
-			w = p.inflight.waiters
+		if p.cache.inflight != nil {
+			w = p.cache.inflight.waiters
 		}
-		p.mu.Unlock()
+		p.cache.mu.Unlock()
 		if w >= n {
 			return
 		}
@@ -100,7 +100,7 @@ func TestCacheAndRefresh(t *testing.T) {
 	defer srv.Close()
 	p, _ := newLogtoProvider(cfgFor(srv.URL), nil)
 	now := time.Now()
-	p.now = func() time.Time { return now }
+	p.cache.now = func() time.Time { return now }
 
 	// Act
 	var cached []string
@@ -457,7 +457,7 @@ func TestExpiryMeasuredFromRequestStart(t *testing.T) {
 	p, _ := newLogtoProvider(cfgFor(srv.URL), nil)
 	base := time.Now()
 	calls := 0
-	p.now = func() time.Time {
+	p.cache.now = func() time.Time {
 		calls++
 		if calls == 1 { // start of refresh
 			return base
@@ -469,8 +469,8 @@ func TestExpiryMeasuredFromRequestStart(t *testing.T) {
 	_, _ = editor(t, p)
 
 	// Assert
-	if !p.expires.Equal(base.Add(30 * time.Second)) {
-		t.Fatalf("expires=%v want start+30s", p.expires.Sub(base))
+	if !p.cache.expires.Equal(base.Add(30 * time.Second)) {
+		t.Fatalf("expires=%v want start+30s", p.cache.expires.Sub(base))
 	}
 }
 
