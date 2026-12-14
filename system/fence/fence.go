@@ -71,7 +71,12 @@ func Check(landscape, command string, cfg config.RootConfig, caches []string, ge
 		}
 		if p := cfg.Ktmb.Proxy; p != nil {
 			// the transport picks one of the ;-separated entries at random: all must be fixtures
-			for idx, entry := range ktmb.ProxyEntries(*p) {
+			entries := ktmb.ProxyEntries(*p)
+			if len(entries) == 0 && strings.TrimSpace(*p) != "" {
+				// only delimiters/whitespace: malformed, refuse rather than guess
+				bad = append(bad, "ktmb.proxy (no usable entry)")
+			}
+			for idx, entry := range entries {
 				if !isFixtureURL(entry) {
 					bad = append(bad, fmt.Sprintf("ktmb.proxy[%d]", idx))
 				}

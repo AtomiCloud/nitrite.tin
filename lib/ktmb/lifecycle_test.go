@@ -67,3 +67,45 @@ func TestProxyEntriesMatchTheTransportSplit(t *testing.T) {
 		t.Fatalf("entries = %q", got)
 	}
 }
+
+func TestDelimiterOnlyProxyDoesNotPanicAndGoesDirect(t *testing.T) {
+	for _, raw := range []string{"", "  ", ";", " ; ;"} {
+		// Arrange
+		proxy := raw
+		client := newHTTPClient(&proxy, nil, 0)
+		tr := client.Transport.(*http.Transport)
+		req, _ := http.NewRequest(http.MethodGet, "http://ktmb-fixture.local", nil)
+
+		// Act: this used to panic (rand.Intn(0)) on the first request
+		var got interface{}
+		func() {
+			defer func() { got = recover() }()
+			if tr.Proxy != nil {
+				_, _ = tr.Proxy(req)
+			}
+		}()
+
+		// Assert
+		if got != nil {
+			t.Fatalf("proxy %q: selector panicked: %v", raw, got)
+		}
+		if tr.Proxy != nil {
+			t.Fatalf("proxy %q has no entries: no selector may be installed", raw)
+		}
+	}
+}
+
+func TestProxySelectorStillPicksFromRealEntries(t *testing.T) {
+	// Arrange
+	proxy := "http://localhost:3128;http://localhost:3129"
+	tr := newHTTPClient(&proxy, nil, 0).Transport.(*http.Transport)
+	req, _ := http.NewRequest(http.MethodGet, "http://ktmb-fixture.local", nil)
+
+	// Act
+	u, err := tr.Proxy(req)
+
+	// Assert
+	if err != nil || (u.Host != "localhost:3128" && u.Host != "localhost:3129") {
+		t.Fatalf("got %v %v", u, err)
+	}
+}
