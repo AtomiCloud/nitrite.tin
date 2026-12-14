@@ -328,7 +328,7 @@ func (c *Client) listByStatus(ctx context.Context, status string) ([]zinc.Withdr
 	var all []zinc.WithdrawalPrincipalRes
 	for page, skip := 0, int32(0); page < maxListPages; page, skip = page+1, skip+limit {
 		s := skip
-		resp, err := c.zinc.GetApiVVersionWithdrawal(ctx, "1.0", &zinc.GetApiVVersionWithdrawalParams{
+		resp, err := c.zinc.GetApiVVersionWithdrawalMachine(ctx, "1.0", &zinc.GetApiVVersionWithdrawalParams{
 			Status: &status,
 			Limit:  &limit,
 			Skip:   &s,

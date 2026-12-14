@@ -58,7 +58,7 @@ func (s *zincStub) server() *httptest.Server {
 	s.listCalls = map[string]int{}
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1.0/Withdrawal":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1.0/Withdrawal/machine":
 			status := r.URL.Query().Get("Status")
 			limit, err := strconv.Atoi(r.URL.Query().Get("Limit"))
 			if err != nil || limit <= 0 {
