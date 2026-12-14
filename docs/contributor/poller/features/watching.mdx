@@ -1,0 +1,33 @@
+---
+title: 'Date watching'
+description: 'How the poller picks dates and creates helium pollee Jobs'
+date: 2026-12-14
+status: stable
+tags: [poller, helium, kubernetes]
+concepts:
+  - ../../01-architecture/index.mdx
+surfaces:
+  - ../../cli/surfaces/index.mdx
+---
+
+# Date watching
+
+The poller wakes on three triggers: a cron (`@every 1m`), the `Update` stream (emitted by `cdc`), and a manual resend.
+Each wake builds the list of pollable dates (more than 30 minutes away, inside the closing window, less than six months out)
+and creates helium pollee Kubernetes Jobs for them. It runs with `jobRbac` permission to create Jobs.
+
+## Tiers
+
+| Tier | Targets | Profile |
+| --- | --- | --- |
+| Full power | the earliest `maxStreams` targets, plus released dates on an unexpired boost, up to `maxBoostStreams` extra | full |
+| Light | every remaining target, up to `maxLightStreams` | light |
+
+## Generation dedupe
+
+An identical target set is not respawned within `minGenerationSeconds`. The claim goes through the `LiveStore`
+interface (`lib/poller/live_store.go`); the Redis adapter owns the key syntax and commands. If the store fails, the
+poller spawns anyway (fail open). The release-boost document is read through the same interface; a missing or
+malformed document falls back to the normal window.
+
+Related: [Epoch prober](../../prober/features/epoch-prober.mdx), which replaces detect-then-react polling with probe-by-reserving.

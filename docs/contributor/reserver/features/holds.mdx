@@ -1,0 +1,27 @@
+---
+title: 'Reservation holds'
+description: 'How the reserver turns demand deltas into KTMB holds'
+date: 2026-12-14
+status: stable
+tags: [reserver, ktmb, statefulset]
+concepts:
+  - ../../01-architecture/index.mdx
+surfaces:
+  - ../../cli/surfaces/index.mdx
+---
+
+# Reservation holds
+
+The reserver runs as a **StatefulSet** (the pod name is injected as `ATOMI_RESERVER__GROUP`). It runs three goroutines:
+
+| Goroutine | Role |
+| --- | --- |
+| CountSyncer | keeps the set of reservable dates current from the cached booking counts |
+| Differ | listens on the LIVE pub/sub and computes the demand delta |
+| LoginSyncer | keeps the KTMB session fresh |
+
+For each unmet demand it reserves concurrently and pushes an encrypted `ReserveDto` onto the **`Reserver`** queue, which the
+[buyer](../../buyer/overview.mdx) consumes. Concurrency and attempt limits have separate normal and maintenance tuning.
+
+**Safety:** the reserver acts on the live KTMB account. It is disabled in the local chart landscapes and refuses to start
+locally without a fixture (see `system/fence`).

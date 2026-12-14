@@ -19,6 +19,38 @@ import (
 
 const secret = "s3cr3t-value"
 
+// stubServer serves a handler over an in-memory RoundTripper: no sockets, no
+// ports, no wall-clock; a request context cancellation ends a blocked handler call.
+type stubServer struct {
+	URL     string
+	handler http.Handler
+}
+
+func newStubServer(h http.Handler) *stubServer {
+	return &stubServer{URL: "http://logto.test/oidc/token", handler: h}
+}
+
+func (s *stubServer) Close() {}
+
+func (s *stubServer) Client() *http.Client { return &http.Client{Transport: s} }
+
+func (s *stubServer) RoundTrip(req *http.Request) (*http.Response, error) {
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.handler.ServeHTTP(rec, req)
+	}()
+	select {
+	case <-done:
+		resp := rec.Result()
+		resp.Request = req
+		return resp, nil
+	case <-req.Context().Done():
+		return nil, req.Context().Err()
+	}
+}
+
 func cfgFor(u string) config.LogtoConfig {
 	return config.LogtoConfig{
 		TokenEndpoint: u, ClientId: "cid", ClientSecret: secret,
@@ -55,7 +87,7 @@ func TestRequestShapeAndBearer(t *testing.T) {
 	// Arrange
 	var gotAuth, gotCT, gotMethod string
 	var form url.Values
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := newStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth, gotCT, gotMethod = r.Header.Get("Authorization"), r.Header.Get("Content-Type"), r.Method
 		_ = r.ParseForm()
 		form = r.PostForm
@@ -63,7 +95,7 @@ func TestRequestShapeAndBearer(t *testing.T) {
 		_, _ = w.Write([]byte(`{"access_token":"tok1","token_type":"Bearer","expires_in":3600}`))
 	}))
 	defer srv.Close()
-	p, err := newLogtoProvider(cfgFor(srv.URL), nil)
+	p, err := newLogtoProvider(cfgFor(srv.URL), srv.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,12 +125,12 @@ func TestRequestShapeAndBearer(t *testing.T) {
 func TestCacheAndRefresh(t *testing.T) {
 	// Arrange
 	var n int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := newStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		i := atomic.AddInt32(&n, 1)
 		_, _ = w.Write([]byte(`{"access_token":"tok` + string(rune('0'+i)) + `","token_type":"Bearer","expires_in":100}`))
 	}))
 	defer srv.Close()
-	p, _ := newLogtoProvider(cfgFor(srv.URL), nil)
+	p, _ := newLogtoProvider(cfgFor(srv.URL), srv.Client())
 	now := time.Now()
 	p.cache.now = func() time.Time { return now }
 
@@ -130,13 +162,13 @@ func TestConcurrentSingleFlight(t *testing.T) {
 	// Arrange
 	var n int32
 	release := make(chan struct{})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := newStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&n, 1)
 		<-release
 		_, _ = w.Write([]byte(`{"access_token":"tok","token_type":"Bearer","expires_in":3600}`))
 	}))
 	defer srv.Close()
-	p, _ := newLogtoProvider(cfgFor(srv.URL), nil)
+	p, _ := newLogtoProvider(cfgFor(srv.URL), srv.Client())
 	const callers = 25
 	var wg sync.WaitGroup
 	results := make(chan string, callers)
@@ -184,12 +216,12 @@ func TestErrorsDoNotLeakSecret(t *testing.T) {
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
 			// Arrange
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := newStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(c.status)
 				_, _ = w.Write([]byte(c.body))
 			}))
 			defer srv.Close()
-			p, _ := newLogtoProvider(cfgFor(srv.URL), nil)
+			p, _ := newLogtoProvider(cfgFor(srv.URL), srv.Client())
 
 			// Act
 			_, err := editor(t, p)
@@ -208,7 +240,7 @@ func TestErrorsDoNotLeakSecret(t *testing.T) {
 func TestErrorNotCachedThenRecovers(t *testing.T) {
 	// Arrange
 	var n int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := newStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if atomic.AddInt32(&n, 1) == 1 {
 			w.WriteHeader(503)
 			return
@@ -216,7 +248,7 @@ func TestErrorNotCachedThenRecovers(t *testing.T) {
 		_, _ = w.Write([]byte(`{"access_token":"ok","token_type":"Bearer","expires_in":3600}`))
 	}))
 	defer srv.Close()
-	p, _ := newLogtoProvider(cfgFor(srv.URL), nil)
+	p, _ := newLogtoProvider(cfgFor(srv.URL), srv.Client())
 
 	// Act
 	_, firstErr := editor(t, p)
@@ -231,25 +263,38 @@ func TestErrorNotCachedThenRecovers(t *testing.T) {
 	}
 }
 
-func TestTimeout(t *testing.T) {
-	// Arrange
-	release := make(chan struct{})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		<-release // never answers until the test ends
-	}))
-	defer srv.Close()
-	defer close(release)
-	p, _ := newLogtoProvider(cfgFor(srv.URL), &http.Client{Timeout: 50 * time.Millisecond})
+type timeoutError struct{}
 
-	// Act
-	_, err := editor(t, p)
+func (timeoutError) Error() string   { return "i/o timeout" }
+func (timeoutError) Timeout() bool   { return true }
+func (timeoutError) Temporary() bool { return false }
 
-	// Assert
-	if err == nil || !strings.Contains(err.Error(), "timed out") {
-		t.Fatalf("expected timeout, err=%v", err)
+type failingTransport struct{ err error }
+
+func (f failingTransport) RoundTrip(*http.Request) (*http.Response, error) { return nil, f.err }
+
+func TestTransportTimeoutsAreReportedWithoutLeaking(t *testing.T) {
+	cases := map[string]error{
+		"net timeout":       timeoutError{},
+		"deadline exceeded": context.DeadlineExceeded,
 	}
-	if strings.Contains(err.Error(), srv.URL) || strings.Contains(err.Error(), secret) {
-		t.Fatalf("error leaks: %v", err)
+	for name, cause := range cases {
+		t.Run(name, func(t *testing.T) {
+			// Arrange
+			endpoint := "http://logto.test/oidc/token"
+			p, _ := newLogtoProvider(cfgFor(endpoint), &http.Client{Transport: failingTransport{cause}})
+
+			// Act
+			_, err := editor(t, p)
+
+			// Assert
+			if err == nil || !strings.Contains(err.Error(), "timed out") {
+				t.Fatalf("expected timeout, err=%v", err)
+			}
+			if strings.Contains(err.Error(), endpoint) || strings.Contains(err.Error(), secret) {
+				t.Fatalf("error leaks: %v", err)
+			}
+		})
 	}
 }
 
@@ -304,7 +349,7 @@ func TestResourceIsRequiredAndValidated(t *testing.T) {
 func TestDefaultsScopeTinAndAlwaysSendsResource(t *testing.T) {
 	// Arrange
 	var form url.Values
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := newStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
 		form = r.PostForm
 		_, _ = w.Write([]byte(`{"access_token":"t","token_type":"Bearer","expires_in":60}`))
@@ -312,7 +357,7 @@ func TestDefaultsScopeTinAndAlwaysSendsResource(t *testing.T) {
 	defer srv.Close()
 	c := cfgFor(srv.URL)
 	c.Scopes = ""
-	p, _ := newLogtoProvider(c, nil)
+	p, _ := newLogtoProvider(c, srv.Client())
 
 	// Act
 	_, _ = editor(t, p)
@@ -326,7 +371,7 @@ func TestDefaultsScopeTinAndAlwaysSendsResource(t *testing.T) {
 func TestSendsScopeWhenConfigured(t *testing.T) {
 	// Arrange
 	var form url.Values
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := newStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
 		form = r.PostForm
 		_, _ = w.Write([]byte(`{"access_token":"t","token_type":"Bearer","expires_in":60}`))
@@ -334,7 +379,7 @@ func TestSendsScopeWhenConfigured(t *testing.T) {
 	defer srv.Close()
 	c := cfgFor(srv.URL)
 	c.Scopes = " read:x write:y "
-	p, _ := newLogtoProvider(c, nil)
+	p, _ := newLogtoProvider(c, srv.Client())
 
 	// Act
 	_, _ = editor(t, p)
@@ -357,12 +402,12 @@ func TestResponseReflectingSecretNeverSurfaced(t *testing.T) {
 	for name, c := range bodies {
 		t.Run(name, func(t *testing.T) {
 			// Arrange
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := newStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(c.status)
 				_, _ = w.Write([]byte(c.body))
 			}))
 			defer srv.Close()
-			p, _ := newLogtoProvider(cfgFor(srv.URL), nil)
+			p, _ := newLogtoProvider(cfgFor(srv.URL), srv.Client())
 
 			// Act
 			_, err := editor(t, p)
@@ -375,12 +420,12 @@ func TestResponseReflectingSecretNeverSurfaced(t *testing.T) {
 	}
 	t.Run("allowlisted code kept", func(t *testing.T) {
 		// Arrange
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := newStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(401)
 			_, _ = w.Write([]byte(`{"error":"invalid_client"}`))
 		}))
 		defer srv.Close()
-		p, _ := newLogtoProvider(cfgFor(srv.URL), nil)
+		p, _ := newLogtoProvider(cfgFor(srv.URL), srv.Client())
 
 		// Act
 		_, err := editor(t, p)
@@ -398,14 +443,14 @@ func TestSharedFailureAndCancelledWaiter(t *testing.T) {
 	release := make(chan struct{})
 	var once sync.Once
 	releaseOnce := func() { once.Do(func() { close(release) }) }
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := newStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&n, 1)
 		<-release
 		w.WriteHeader(503)
 	}))
 	defer srv.Close()
 	defer releaseOnce()
-	p, _ := newLogtoProvider(cfgFor(srv.URL), nil)
+	p, _ := newLogtoProvider(cfgFor(srv.URL), srv.Client())
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	cancelled := make(chan error, 1)
@@ -450,11 +495,11 @@ func TestSharedFailureAndCancelledWaiter(t *testing.T) {
 
 func TestExpiryMeasuredFromRequestStart(t *testing.T) {
 	// Arrange
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := newStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"access_token":"t","token_type":"Bearer","expires_in":60}`))
 	}))
 	defer srv.Close()
-	p, _ := newLogtoProvider(cfgFor(srv.URL), nil)
+	p, _ := newLogtoProvider(cfgFor(srv.URL), srv.Client())
 	base := time.Now()
 	calls := 0
 	p.cache.now = func() time.Time {
@@ -495,12 +540,12 @@ func TestMaliciousTransportErrorNotRelayed(t *testing.T) {
 
 func TestMalformedRedirectLocationNotRelayed(t *testing.T) {
 	// Arrange
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := newStubServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Location", "http://%zz"+secret)
 		w.WriteHeader(302)
 	}))
 	defer srv.Close()
-	p, _ := newLogtoProvider(cfgFor(srv.URL), nil)
+	p, _ := newLogtoProvider(cfgFor(srv.URL), srv.Client())
 
 	// Act
 	_, err := editor(t, p)

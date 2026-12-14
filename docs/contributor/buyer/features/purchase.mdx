@@ -1,0 +1,27 @@
+---
+title: 'Ticket purchase'
+description: 'The buyer flow from Reserver queue item to completed ticket'
+date: 2026-12-14
+status: stable
+tags: [buyer, ktmb, payment]
+concepts:
+  - ../../01-architecture/index.mdx
+related:
+  - ../../recovery/features/duplicate-passport-recovery.mdx
+surfaces:
+  - ../../cli/surfaces/index.mdx
+---
+
+# Ticket purchase
+
+The buyer consumes the `Reserver` queue. For each item it fetches and marks the booking in zinc, then drives KTMB
+`BookStart`, `SetPassenger`, `Pay`, `Complete` and `PrintTicket`, and reports the completed ticket back to zinc. A 404 releases the hold.
+
+## Failure handling
+
+- **E-wallet empty** (`buyer.revertPatterns`): release the KTMB hold first (the passport is already bound to it), force-revert the booking
+  to Pending and raise the shared wallet-low hold flag (`lib/walletlow`). The buyer never crash-loops on this.
+- **Conflicts** (`buyer.conflictPatterns`): the booking is parked for the recoverer through the `recover` queue instead of crash-looping.
+  See [Duplicate-passport recovery](../../recovery/features/duplicate-passport-recovery.mdx).
+
+**Safety:** the buyer spends real money on the live KTMB account. It is off in the local landscapes and fenced at startup (`system/fence`).
