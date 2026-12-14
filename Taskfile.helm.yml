@@ -34,15 +34,7 @@ tasks:
   latest:
     desc: Get latest helm chart dependency versions
     cmds:
-      - >-
-        echo "sulfoxide-bromine: $(skopeo list-tags docker://ghcr.io/atomicloud/sulfoxide.bromine/sulfoxide-bromine 
-        | jq -r '.Tags[]' | sort -V | tail -n 1)"
-      - >-
-        echo "postgresql: $(skopeo list-tags docker://registry-1.docker.io/bitnamicharts/postgresql 
-        | jq -r '.Tags[]' | sort -V | tail -n 1)"
-      - >-
-        echo "minio: $(skopeo list-tags docker://registry-1.docker.io/bitnamicharts/minio 
-        | jq -r '.Tags[]' | sort -V | tail -n 1)"
-      - >-
-        echo "dragonfly: $(skopeo list-tags docker://ghcr.io/dragonflydb/dragonfly/helm/dragonfly 
-        | jq -r '.Tags[]' | sort -V | tail -n 1)"
+      - ./scripts/local/latest-version.sh oci sulfoxide-bromine ghcr.io/atomicloud/sulfoxide.bromine/sulfoxide-bromine
+      - ./scripts/local/latest-version.sh oci postgresql registry-1.docker.io/bitnamicharts/postgresql
+      - ./scripts/local/latest-version.sh oci minio registry-1.docker.io/bitnamicharts/minio
+      - ./scripts/local/latest-version.sh oci dragonfly ghcr.io/dragonflydb/dragonfly/helm/dragonfly

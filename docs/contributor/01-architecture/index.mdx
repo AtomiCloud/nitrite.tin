@@ -1,0 +1,23 @@
+---
+title: 'Architecture'
+description: 'System overview of the tin workers and their dependencies'
+---
+
+# Architecture
+
+```mermaid
+flowchart LR
+  zinc[zinc API] -->|demand, bookings| poller
+  poller --> redisStream[(stream cache)]
+  redisStream --> reserver --> buyer
+  buyer -->|result| zinc
+  reserver & buyer & loginer --> ktmb[KTMB]
+  workers[all workers] --> redisMain[(main cache)]
+  workers -->|Logto M2M token| zinc
+```
+
+- Workers share one image; the command selects the role ([CLI surfaces](../cli/surfaces/index.mdx)).
+- Auth to zinc: [Logto M2M](../auth/features/logto-m2m.mdx).
+- Recovery of captured-but-unrecorded tickets: [Recovery](../recovery/features/duplicate-passport-recovery.mdx).
+- Seat acquisition by probing: [Epoch prober](../prober/features/epoch-prober.mdx).
+- Shutdown: SIGTERM cancels the root context, workers get a 5 s drain, then Redis clients close (`system/shutdown`).

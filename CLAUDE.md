@@ -30,7 +30,7 @@ and reports completed bookings back to `zinc`.
 > behavior or designing a new sniper; the per-stage summaries below are the map, that doc is
 > the territory.
 
-> **🔐 Auth:** Logto M2M details in [`docs/AUTH.md`](docs/AUTH.md).
+> **🔐 Auth:** Logto M2M details in [`docs/contributor/auth/features/logto-m2m.mdx`](docs/contributor/auth/features/logto-m2m.mdx).
 
 > **🎯 Sniper strategy:** Competitive intel (Kamba/Cleon), the rate-limit reverse-engineering
 > plan, and the ranked macro roadmap (no-proxy path, dual mobile/web API, budgeted polling,

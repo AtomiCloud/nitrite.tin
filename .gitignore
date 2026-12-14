@@ -17,3 +17,4 @@ swagger.*
 proxy.txt
 *.proxy.txt
 proxy.tmp
+reports/

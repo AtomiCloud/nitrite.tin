@@ -213,7 +213,7 @@ prober:
     - 'sold out'
     - 'no seat'
     - 'not available'
-    # verbatim from the pikachu Phase-0 dry-run (EPOCH-PROBER.md §9): KTMB's
+    # verbatim from the pikachu Phase-0 dry-run (docs/contributor/prober/features/epoch-prober.mdx §9): KTMB's
     # actual full-slot phrasing is "Not enough seat for onward trip."
     - 'not enough seat'
   staleDataPatterns:
