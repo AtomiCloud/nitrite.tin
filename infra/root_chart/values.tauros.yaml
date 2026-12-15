@@ -17,45 +17,6 @@ consumer:
 
   configMountPath: /app/config
 
-zinc:
-  enable: true
-  serviceTree:
-    landscape: *landscape
-
-  api:
-    enabled: true
-    serviceTree:
-      landscape: *landscape
-    imagePullSecrets: []
-    replicaCount: 1
-    configMountPath: /app/Config
-    service:
-      type: ClusterIP
-      port: 80
-      containerPort: 9030
-    ingress:
-      enabled: true
-      className: traefik
-      hosts:
-        - host: api.zinc.nitrite.tauros.lvh.me
-          paths:
-            - path: /
-              pathType: ImplementationSpecific
-      tls: []
-
-  migration:
-    enabled: true
-    serviceTree:
-      landscape: *landscape
-
-  maindb:
-    enable: true
-
-  maincache:
-    enable: true
-
-  mainstorage:
-    enable: true
 
 # Ticket-effect workers stay off locally (live KTMB account is shared).
 buyer:

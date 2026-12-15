@@ -56,6 +56,7 @@ jobs:
           nix develop .#ci -c ./scripts/ci/check-effect-fences.sh
           nix develop .#ci -c ./scripts/ci/check-drain-budget.sh
           nix develop .#ci -c ./scripts/ci/check-observability-envelope.sh
+          nix develop .#ci -c ./scripts/ci/check-deploy-render.sh
           nix develop .#ci -c ./scripts/ci/test-verify-version-tag.sh
 
   build:

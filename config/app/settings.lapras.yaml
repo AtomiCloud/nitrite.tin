@@ -27,7 +27,7 @@ auth:
     timeoutSeconds: 10
 
 enricher:
-  email: kirinnee97@gmail.com
+  email: '' # set via ATOMI_ENRICHER__EMAIL (Secret); never commit an account
 
 buyer:
   scheme: http
@@ -50,6 +50,7 @@ poller:
     secretRef: 'nitrite-helium'
     # secret holding NITRITE_AUTH__* for helium Jobs (default: secretRef)
     authSecretRef: 'nitrite-helium'
+    authKeyPrefix: 'HELIUM_'
     configRef: 'helium-poller-config'
 
 otel:

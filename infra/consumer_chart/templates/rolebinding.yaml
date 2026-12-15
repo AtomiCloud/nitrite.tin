@@ -4,10 +4,7 @@ kind: RoleBinding
 metadata:
   name: {{ include "golang-chart.serviceAccountName" . }}
   labels: {{- include "golang-chart.labels" . | nindent 4 }}
-  annotations: {{- include "golang-chart.annotations" . | nindent 4 }}
-  {{- with .Values.jobRbac.annotations }}
-    {{- toYaml . | nindent 4 }}
-  {{- end }}
+  annotations: {{- include "golang-chart.annotationsWith" (list . .Values.jobRbac.annotations) | nindent 4 }}
 subjects:
   - kind: ServiceAccount
     name: {{ include "golang-chart.serviceAccountName" . }}

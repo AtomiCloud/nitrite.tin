@@ -293,11 +293,7 @@ ktmbcostbackfill:
       memory: '512Mi'
       cpu: '500m'
 
-zinc:
-  enable: false
 
-helium:
-  enable: false
 
 livecache:
   fullnameOverride: tin-livecache

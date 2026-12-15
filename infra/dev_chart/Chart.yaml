@@ -1,0 +1,22 @@
+apiVersion: v2
+name: tin-dev-chart
+description: >-
+  LOCAL DEV ONLY (Tilt: lapras/tauros). Brings up zinc and helium next to a
+  local tin. It is not part of the deploy chart: those root-charts are not
+  published, so keeping them in infra/root_chart broke `helm dependency build`
+  for Argo CD.
+type: application
+version: 0.1.0
+appVersion: '1.16.0'
+
+dependencies:
+  - name: root-chart
+    version: 1.18.0
+    condition: zinc.enable
+    alias: zinc
+    repository: oci://ghcr.io/atomicloud/nitrite.zinc
+  - name: root-chart
+    version: 1.9.3
+    condition: helium.enable
+    alias: helium
+    repository: oci://ghcr.io/atomicloud/nitrite.helium

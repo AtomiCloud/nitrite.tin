@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"strings"
 	"testing"
 )
@@ -154,6 +155,48 @@ func TestValidateKtmbProxyFailsClosedInEveryLandscape(t *testing.T) {
 					t.Fatalf("error leaks the value: %v", err)
 				}
 			})
+		}
+	}
+}
+
+func TestValidateEnricherLoginRequiresAnEmailAndNeverEchoesOne(t *testing.T) {
+	cases := map[string]struct {
+		email   string
+		wantErr bool
+	}{"empty": {"", true}, "blank": {"   ", true}, "set": {"someone@example.test", false}}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			// Arrange
+			var cfg RootConfig
+			cfg.Enricher.Email = c.email
+
+			// Act
+			err := cfg.ValidateEnricherLogin()
+
+			// Assert
+			if c.wantErr != (err != nil) {
+				t.Fatalf("wantErr=%v got %v", c.wantErr, err)
+			}
+			if err != nil && !strings.Contains(err.Error(), "enricher.email") {
+				t.Fatalf("error must name the key: %v", err)
+			}
+		})
+	}
+}
+
+// The committed defaults must never carry a login: the loaded base settings
+// have an empty enricher email.
+func TestCommittedSettingsCarryNoEnricherEmail(t *testing.T) {
+	for _, f := range []string{"../../config/app/settings.yaml", "../../config/app/settings.lapras.yaml", "../../infra/consumer_chart/app/settings.yaml", "../../infra/consumer_chart/app/settings.lapras.yaml"} {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range strings.Split(string(b), "\n") {
+			trim := strings.TrimSpace(line)
+			if strings.HasPrefix(trim, "email:") && !strings.HasPrefix(strings.TrimSpace(strings.TrimPrefix(trim, "email:")), "''") {
+				t.Errorf("%s commits an email default: %s", f, "email: <value>")
+			}
 		}
 	}
 }

@@ -50,6 +50,13 @@ var RequiredCaches = map[string][]string{
 	"ktmb-cost-backfill": {"main"}, "print-ticket": {"main"}, "resend": {"main"},
 }
 
+// EnricherLoginCommands sign in to KTMB with the enricher account; main requires
+// enricher.email for them before the command starts.
+var EnricherLoginCommands = map[string]bool{
+	"enricher": true, "terminator": true, "recoverer": true, "recover": true,
+	"prober": true, "spawner": true, "print-ticket": true, "ktmb-cost-backfill": true,
+}
+
 // MarkReady reports readiness; call after initialisation, right before serving.
 func (state *State) MarkReady() {
 	if state.Ready != nil {

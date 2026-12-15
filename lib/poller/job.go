@@ -18,19 +18,20 @@ import (
 )
 
 type HeliumJobCreator struct {
-	kubectl      *kubernetes.Clientset
-	namespace    string
-	version      string
-	image        string
-	appConfig    config.AppConfig
-	configMapRef string
-	secretRef    string
-	authSecret   string
-	logger       *zerolog.Logger
-	podName      string
-	podUID       types.UID
-	pool         *pool.Pool
-	shardSize    int
+	kubectl       *kubernetes.Clientset
+	namespace     string
+	version       string
+	image         string
+	appConfig     config.AppConfig
+	configMapRef  string
+	secretRef     string
+	authSecret    string
+	authKeyPrefix string
+	logger        *zerolog.Logger
+	podName       string
+	podUID        types.UID
+	pool          *pool.Pool
+	shardSize     int
 }
 
 // PollProfile is how hard a group of targets is watched: streams per pod and
@@ -62,19 +63,20 @@ type HeliumSetting struct {
 
 func NewHeliumJobCreator(kubectl *kubernetes.Clientset, polleeConfig config.PolleeConfig, appConfig config.AppConfig, logger *zerolog.Logger, podName string, podUID types.UID, p *pool.Pool, shardSize int) *HeliumJobCreator {
 	return &HeliumJobCreator{
-		kubectl:      kubectl,
-		namespace:    polleeConfig.Namespace,
-		version:      polleeConfig.Version,
-		image:        polleeConfig.Image,
-		appConfig:    appConfig,
-		configMapRef: polleeConfig.ConfigRef,
-		secretRef:    polleeConfig.SecretRef,
-		authSecret:   polleeConfig.AuthSecretRef,
-		logger:       logger,
-		podName:      podName,
-		podUID:       podUID,
-		pool:         p,
-		shardSize:    shardSize,
+		kubectl:       kubectl,
+		namespace:     polleeConfig.Namespace,
+		version:       polleeConfig.Version,
+		image:         polleeConfig.Image,
+		appConfig:     appConfig,
+		configMapRef:  polleeConfig.ConfigRef,
+		secretRef:     polleeConfig.SecretRef,
+		authSecret:    polleeConfig.AuthSecretRef,
+		authKeyPrefix: polleeConfig.AuthKeyPrefix,
+		logger:        logger,
+		podName:       podName,
+		podUID:        podUID,
+		pool:          p,
+		shardSize:     shardSize,
 	}
 }
 
@@ -246,7 +248,7 @@ func (h HeliumJobCreator) createMultiPod(ctx context.Context, job []HeliumJob, d
 						Name:  "LANDSCAPE",
 						Value: h.appConfig.Landscape,
 					},
-				}, authEnv(h.authSecretRef())...),
+				}, authEnv(h.authSecretRef(), h.authKeyPrefix)...),
 				EnvFrom: []v1.EnvFromSource{
 					{
 						SecretRef: &v1.SecretEnvSource{
@@ -399,7 +401,7 @@ func (h HeliumJobCreator) CreateJob(ctx context.Context, job HeliumJob) error {
 						Name:  "LANDSCAPE",
 						Value: h.appConfig.Landscape,
 					},
-				}, authEnv(h.authSecretRef())...),
+				}, authEnv(h.authSecretRef(), h.authKeyPrefix)...),
 				EnvFrom: []v1.EnvFromSource{
 					{
 						SecretRef: &v1.SecretEnvSource{

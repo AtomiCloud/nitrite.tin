@@ -134,3 +134,14 @@ func (k KtmbConfig) validateProxy() error {
 	}
 	return nil
 }
+
+// ValidateEnricherLogin requires the KTMB login email the enricher-account
+// commands sign in with. There is deliberately no committed default: an
+// account must come from the environment/secret, never from the repo. The
+// message names the key only.
+func (c RootConfig) ValidateEnricherLogin() error {
+	if strings.TrimSpace(c.Enricher.Email) == "" {
+		return errors.New("enricher.email is required (set ATOMI_ENRICHER__EMAIL); no default account is committed")
+	}
+	return nil
+}

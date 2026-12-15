@@ -5,7 +5,7 @@ import (
 )
 
 // authEnvVars are the shared Logto M2M variables (identical in tin and helium).
-// Each maps to a key of the same name in the helium secret; all are optional so
+// Each maps to a key (with the configured prefix) in the helium secret; all are optional so
 // a missing key falls back to the mounted config file (auth.logto.*).
 var authEnvVars = []string{
 	"NITRITE_AUTH__TOKEN_ENDPOINT",
@@ -16,9 +16,11 @@ var authEnvVars = []string{
 	"NITRITE_AUTH__TIMEOUT_SECONDS",
 }
 
-// authEnv builds secretKeyRef env entries for the helium Job. Secret values
-// are referenced, never inlined.
-func authEnv(secretName string) []v1.EnvVar {
+// authEnv builds secretKeyRef env entries for the helium Job. The env NAME is
+// the NITRITE_AUTH__* variable the app reads; the secret KEY is keyPrefix+name
+// (helium's chart writes HELIUM_NITRITE_AUTH__*). Secret values are referenced,
+// never inlined.
+func authEnv(secretName, keyPrefix string) []v1.EnvVar {
 	opt := true
 	out := make([]v1.EnvVar, 0, len(authEnvVars))
 	for _, n := range authEnvVars {
@@ -27,7 +29,7 @@ func authEnv(secretName string) []v1.EnvVar {
 			ValueFrom: &v1.EnvVarSource{
 				SecretKeyRef: &v1.SecretKeySelector{
 					LocalObjectReference: v1.LocalObjectReference{Name: secretName},
-					Key:                  n,
+					Key:                  keyPrefix + n,
 					Optional:             &opt,
 				},
 			},

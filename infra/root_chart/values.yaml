@@ -631,23 +631,7 @@ ktmbcostbackfill:
 
   affinity: {}
 
-zinc:
-  api:
-    configMountPath: /app/Config
-    image:
-      repository: ghcr.io/atomicloud/nitrite.zinc/api
 
-  migration:
-    enabled: false
-
-helium:
-  enable: false
-  fullnameOverride: 'helium-poller'
-  bromine:
-    target: 'nitrite-helium'
-    enable: true
-    rootSecret:
-      name: helium-doppler-secret
 
 livecache:
   nameOverride: tin-livecache
