@@ -1,3 +1,38 @@
+## [1.60.0](https://github.com/AtomiCloud/nitrite.tin/compare/v1.59.3...v1.60.0) (2026-12-16)
+
+
+### ✨ Features ✨
+
+* **shutdown:** composition-root termination sequence and chart drain budget ([0e84d5d](https://github.com/AtomiCloud/nitrite.tin/commit/0e84d5d98a5a960d30d3b35de2ea7a4adf79bfc9))
+* **auth:** default scope tin ([c23343d](https://github.com/AtomiCloud/nitrite.tin/commit/c23343dd420475725a7eb10dfb534b8aeb2597d3))
+* **observability:** fleet pod labels, OTEL identity envelope, errorPortal config ([7866a90](https://github.com/AtomiCloud/nitrite.tin/commit/7866a90cec787832c7ddbe10298dbf371e963a12))
+* **auth:** replace Descope with Logto OAuth2 client_credentials ([081c8dc](https://github.com/AtomiCloud/nitrite.tin/commit/081c8dc2e123b2bff23ab63ae8d03dd669882ed5))
+* **auth:** wire SNATCHERSEAL_AUTH__* via secret refs in charts + poller helium Jobs; live check test ([599d399](https://github.com/AtomiCloud/nitrite.tin/commit/599d39953bca5018a0e6604c1a19569d21993cc4))
+
+
+### 🐛 Bug Fixes 🐛
+
+* **zinc:** call the tin-only machine/ routes for complete, revert, counts, withdrawal approve/reconcile ([fdb53e5](https://github.com/AtomiCloud/nitrite.tin/commit/fdb53e5545b73cce323573f58b1c14f7450f0438))
+* **shutdown,safety:** cancel in-flight I/O on exhausted drain, ordered readiness, per-dependency effect fence ([9257252](https://github.com/AtomiCloud/nitrite.tin/commit/9257252f395e001233abdb5bee1be7ed1a9affa1))
+* **chart,ci:** cronjob drain budget, app readiness, POD_NAME for all workloads, tag-gated chart publish, test gate ([876fd6d](https://github.com/AtomiCloud/nitrite.tin/commit/876fd6d37674571b2dab9ac7b9475856438759df))
+* **ktmb,fence:** empty proxy selection no longer panics; fence refuses delimiter-only proxy ([80c3e16](https://github.com/AtomiCloud/nitrite.tin/commit/80c3e1695060a2b40d44e8e7976c25459e55b80b))
+* **ktmb:** every KTMB call takes the caller's context; contextless wrappers removed ([60932cf](https://github.com/AtomiCloud/nitrite.tin/commit/60932cf15b7fa321a27ff7e9090fd9ed41f927f4))
+* **fence:** explicit deployed-landscape contract, all KTMB transports, spawner and enricher fenced ([4a17037](https://github.com/AtomiCloud/nitrite.tin/commit/4a170374971a7016587428243978ccc07a5310ff))
+* **safety:** fence ticket effects, stop Infisical writes, require Logto audience, validate cache config ([46f251f](https://github.com/AtomiCloud/nitrite.tin/commit/46f251f18aa97026fb18cd3f1ba72acfd8ecac90))
+* **withdrawer:** list the worklist through zinc's tin-only Withdrawal/machine route ([16b5732](https://github.com/AtomiCloud/nitrite.tin/commit/16b5732b49771f9d0aba3987f2027f553ea5ec54))
+* **auth:** never relay transport error text ([5b9aec3](https://github.com/AtomiCloud/nitrite.tin/commit/5b9aec3b6aa650826f0c0fc54bd577f7974e908c))
+* **deploy:** publishable root chart, pay fence, strict-valid templates, no committed account, prefixed pollee keys ([89c841e](https://github.com/AtomiCloud/nitrite.tin/commit/89c841ec2f0e114ed7a85acf0ba2e8cb7c1b21b9))
+* **config:** reject malformed ktmb.proxy at the config boundary in every landscape ([3dc6228](https://github.com/AtomiCloud/nitrite.tin/commit/3dc6228e47e547febfa96d2f0992e6367d87124e))
+* **privacy:** remove committed phone number and personal email; require them from secrets ([d0ef832](https://github.com/AtomiCloud/nitrite.tin/commit/d0ef83295b08acc06aa94126c533c77efbc98b8e))
+* **safety:** startup effect fence, cache/portal validation, single-deadline shutdown ([cd3770d](https://github.com/AtomiCloud/nitrite.tin/commit/cd3770d4daf877b8fb0737dbcf8fb8d1fb922379))
+* **auth:** status+allowlisted OAuth error only; shared single-flight with ctx cancel; expiry from request start; chart keeps explicit env, quotes secret refs ([275e49c](https://github.com/AtomiCloud/nitrite.tin/commit/275e49c5a564f10ab976e05fa16b026bd31cf69d))
+* **ktmb,fence:** tie warm pool to the command context; fence every proxy entry ([5c15199](https://github.com/AtomiCloud/nitrite.tin/commit/5c151994cb1190e51545b02552f47422f98989d6))
+
+
+### 🧪 Tests 🧪
+
+* **auth:** deterministic waiter sync, release handler on failure, redirect-Location leak test ([b43a2c9](https://github.com/AtomiCloud/nitrite.tin/commit/b43a2c97785539e3cd1dcdc13eaeda72391e1bf7))
+
 ## [1.59.3](https://github.com/AtomiCloud/nitroso.tin/compare/v1.59.2...v1.59.3) (2026-11-18)
 
 
