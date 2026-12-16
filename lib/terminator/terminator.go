@@ -229,9 +229,19 @@ func (t *Terminator) advance(ctx context.Context, id openapi_types.UUID, seen Co
 		ls.Release(context.WithoutCancel(ctx))
 	}()
 
-	rec, ok, err := t.store.Get(ctx, id) // always act on the latest record
-	if err != nil || !ok {
-		rec = seen
+	// act ONLY on the record as STATE holds it now: the copy the caller saw may be stale (a
+	// worker that held the lease before us may have advanced it). If it cannot be read, or
+	// has vanished, the state is unknown: never act on the stale copy, retry later.
+	rec, ok, err := t.store.Get(ctx, id)
+	if err != nil {
+		t.logger.Error().Err(err).Str("alert", "terminator_state_unreadable").Str("bookingId", id.String()).
+			Msg("ALERT: could not read the termination record; not acting on a stale copy, leaving it for the next sweep")
+		return
+	}
+	if !ok {
+		t.logger.Error().Str("alert", "terminator_record_missing").Str("bookingId", id.String()).
+			Str("phase", seen.Phase).Msg("ALERT: the termination record is missing from STATE; not acting on a stale copy (a re-published job starts it again)")
+		return
 	}
 	if rec.Acked || rec.Rejected {
 		return // done: zinc has it, or it needs a human; never cancel again

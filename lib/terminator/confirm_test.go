@@ -639,3 +639,53 @@ func TestStatusVocabularyIsExactAndConfigurable(t *testing.T) {
 		t.Error("defaults apply when nothing is configured")
 	}
 }
+
+// failHGet makes every HGET fail: the lease can be taken but the record cannot be read
+type failHGet struct{}
+
+func (failHGet) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (failHGet) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if cmd.Name() == "hget" {
+			return errors.New("simulated read failure")
+		}
+		return next(ctx, cmd)
+	}
+}
+func (failHGet) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+// when the record cannot be read, the stale copy the caller saw is never acted on
+func TestUnreadableRecordIsNeverActedOnFromAStaleCopy(t *testing.T) {
+	for name, seenPhase := range map[string]string{"started": PhaseStarted, "cancelling": PhaseCancelling, "confirmed": PhaseConfirmed} {
+		k := successfulKTMB()
+		confirm := &fakeConfirm{}
+		term, mr := newTermWith(t, k, &fakeReporter{}, confirm)
+		_ = mr
+		rc := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+		rc.AddHook(failHGet{})
+		term.store = NewConfirmStore(rc)
+		seen := Confirmation{RunId: "run", BookingNo: "B-1", TicketNo: "T-1", Phase: seenPhase}
+		term.advance(context.Background(), terminationID(t), seen)
+		if k.refundCalls != 0 || confirm.calls != 0 {
+			t.Fatalf("%s: an unreadable record must not be acted on: cancels=%d reports=%d", name, k.refundCalls, confirm.calls)
+		}
+		// the lease is released so the next sweep can try again
+		if _, ok, _ := term.store.Acquire(context.Background(), terminationID(t)); !ok {
+			t.Fatalf("%s: the lease must be released", name)
+		}
+	}
+}
+
+// a record that has vanished (STATE loss) is not resurrected from the stale copy either
+func TestMissingRecordIsNeverActedOnFromAStaleCopy(t *testing.T) {
+	k := successfulKTMB()
+	confirm := &fakeConfirm{}
+	term, _ := newTermWith(t, k, &fakeReporter{}, confirm)
+	seen := Confirmation{RunId: "run", BookingNo: "B-1", TicketNo: "T-1", Phase: PhaseCancelling}
+	term.advance(context.Background(), terminationID(t), seen) // nothing was ever stored
+	if k.refundCalls != 0 || confirm.calls != 0 {
+		t.Fatalf("cancels=%d reports=%d", k.refundCalls, confirm.calls)
+	}
+}
