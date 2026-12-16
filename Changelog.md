@@ -1,3 +1,10 @@
+## [1.63.3](https://github.com/AtomiCloud/nitrite.tin/compare/v1.63.2...v1.63.3) (2026-12-16)
+
+
+### 🐛 Bug Fixes 🐛
+
+* **ci:** vendor the Bitnami redis chart; images from mirror.gcr.io, not Docker Hub ([#30](https://github.com/AtomiCloud/nitrite.tin/issues/30)) ([7f2d7f4](https://github.com/AtomiCloud/nitrite.tin/commit/7f2d7f42bd922f28a55efeee37fb52ad4844ee63)), closes [nitrite.argon#35](https://github.com/AtomiCloud/nitrite.argon/issues/35)
+
 ## [1.63.2](https://github.com/AtomiCloud/nitrite.tin/compare/v1.63.1...v1.63.2) (2026-12-16)
 
 
