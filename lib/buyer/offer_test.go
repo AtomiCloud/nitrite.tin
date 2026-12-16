@@ -279,7 +279,7 @@ func (w *world) client(cfg config.BuyerConfig) *Client {
 	}
 	l := zerolog.Nop()
 	k := ktmb.New(context.Background(), ks.URL, ks.URL, "sig", &l, nil, ktmb.WarmConfig{})
-	b := NewBuyer(k, &l, "+6500000000", 0, nil, nil)
+	b := NewBuyer(k, &l, "+10000000000", 0, nil, nil, true)
 	c := &Client{
 		buyer:        &b,
 		zinc:         zc,
