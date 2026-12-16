@@ -7,12 +7,12 @@ set -euo pipefail
 
 kind="${1:-}"
 
-if [[ "${kind}" = "oci" ]]; then
+if [[ ${kind} == "oci" ]]; then
   name="${2:?name required}"
   ref="${3:?oci ref required}"
   latest="$(skopeo list-tags "docker://${ref}" | jq -r '.Tags[]' | sort -V | grep -v "v0.0.0" | tail -n 1)"
   printf '%s: %s\n' "${name}" "${latest}"
-elif [[ "${kind}" = "helm" ]]; then
+elif [[ ${kind} == "helm" ]]; then
   chart="${2:?chart name required}"
   repo="${3:?repo name required}"
   url="${4:?repo url required}"

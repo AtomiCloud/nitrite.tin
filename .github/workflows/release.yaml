@@ -1,0 +1,29 @@
+# Release: semantic version, changelog and git tag, only after CI succeeded on main.
+name: Release
+
+on:
+  workflow_run:
+    workflows: ['CI']
+    branches: [main]
+    types:
+      - completed
+
+concurrency:
+  group: release
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Semantic Release
+    if: github.event.workflow_run.conclusion == 'success'
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+      actions: write # dispatches CD for the new tag (a GITHUB_TOKEN tag push cannot trigger it)
+    uses: ./.github/workflows/⚡reusable-release.yaml
+    with:
+      atomi_platform: nitrite
+      atomi_service: tin

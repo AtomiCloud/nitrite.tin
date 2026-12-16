@@ -26,7 +26,11 @@ let
     );
     nix-240925 = (
       with pkgs-240925;
-      { }
+      {
+        inherit
+          actionlint
+          kubeconform;
+      }
     );
     nix-240223 = (
       with pkgs-240223;

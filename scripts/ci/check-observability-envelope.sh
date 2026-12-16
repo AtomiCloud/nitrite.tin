@@ -15,7 +15,11 @@ for landscape in lapras tauros pichu pikachu raichu; do
     --values "${chart}/values.yaml" \
     --values "${chart}/values.${landscape}.yaml" \
     --set ktmbcostbackfill.enabled=true --set spawner.enabled=true 2>/dev/null)" ||
-    { echo "❌ ${landscape}: helm template failed"; status=1; continue; }
+    {
+      echo "❌ ${landscape}: helm template failed"
+      status=1
+      continue
+    }
 
   for entry in "${kinds[@]}"; do
     kind="${entry%%:*}"
@@ -25,8 +29,11 @@ for landscape in lapras tauros pichu pikachu raichu; do
     mine="select(.kind == \"${kind}\" and .metadata.labels.\"atomi.cloud/service\" == \"tin\" and (.metadata.name | test(\"livecache\") | not))"
 
     count="$(yq eval-all "${mine} | .metadata.name" - <<<"${rendered}" | grep -c . || true)"
-    if [[ "${count}" -eq 0 ]]; then
-      [[ "${kind}" = "StatefulSet" ]] || { echo "❌ ${landscape}: no ${kind} rendered (selection would pass vacuously)"; status=1; }
+    if [[ ${count} -eq 0 ]]; then
+      [[ ${kind} == "StatefulSet" ]] || {
+        echo "❌ ${landscape}: no ${kind} rendered (selection would pass vacuously)"
+        status=1
+      }
       continue
     fi
 
@@ -34,7 +41,10 @@ for landscape in lapras tauros pichu pikachu raichu; do
       | select(${labels}.\"durian.cloud/landscape\" == null or ${labels}.\"durian.cloud/platform\" == null
             or ${labels}.\"durian.cloud/service\" == null or ${labels}.\"durian.cloud/module\" == null)
       | .metadata.name" - <<<"${rendered}")"
-    [[ -z "${bad}" ]] || { echo "❌ ${landscape}: ${kind} missing durian.cloud labels: ${bad}"; status=1; }
+    [[ -z ${bad} ]] || {
+      echo "❌ ${landscape}: ${kind} missing durian.cloud labels: ${bad}"
+      status=1
+    }
 
     bad="$(yq eval-all "${mine}
       | select(([${env}[] | select(.name == \"POD_NAME\" and .valueFrom.fieldRef.fieldPath == \"metadata.name\")] | length) != 1
@@ -42,7 +52,10 @@ for landscape in lapras tauros pichu pikachu raichu; do
             or ([${env}[] | select(.name == \"OTEL_RESOURCE_ATTRIBUTES\" and (.value | contains(\"k8s.pod.uid=\$(POD_UID),k8s.pod.name=\$(POD_NAME)\")))] | length) != 1
             or ((${env} | map(.name) | join(\",\")) | test(\"POD_NAME.*POD_UID.*OTEL_RESOURCE_ATTRIBUTES\") | not))
       | .metadata.name" - <<<"${rendered}")"
-    [[ -z "${bad}" ]] || { echo "❌ ${landscape}: ${kind} POD_NAME/POD_UID/OTEL_RESOURCE_ATTRIBUTES wiring: ${bad}"; status=1; }
+    [[ -z ${bad} ]] || {
+      echo "❌ ${landscape}: ${kind} POD_NAME/POD_UID/OTEL_RESOURCE_ATTRIBUTES wiring: ${bad}"
+      status=1
+    }
     echo "ℹ️ ${landscape}: ${kind} x${count} checked"
   done
 done

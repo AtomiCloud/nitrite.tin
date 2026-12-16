@@ -1,0 +1,81 @@
+name: ⚡ Reusable Docker
+
+on:
+  workflow_call:
+    inputs:
+      atomi_platform:
+        required: true
+        type: string
+      atomi_service:
+        required: true
+        type: string
+
+      image_name:
+        required: true
+        type: string
+      dockerfile:
+        required: false
+        type: string
+        default: 'Dockerfile'
+      context:
+        required: false
+        type: string
+        default: '.'
+      platform:
+        required: false
+        type: string
+        default: 'linux/amd64,linux/arm64'
+      version:
+        description: release tag (v1.2.3); adds a 1.2.3 image tag
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Docker
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      # Setup: buildx + QEMU for multi-arch; also injects the GITHUB_*_SLUG variables
+      - uses: AtomiCloud/actions.setup-docker@v2
+        with:
+          namespacelabs: 'false'
+
+      # Expose the Actions cache endpoint to the build script (the GitHub Actions cache replaces the R2 cache)
+      - name: Expose Actions cache runtime
+        uses: actions/github-script@v9
+        with:
+          script: |
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+            core.exportVariable('ACTIONS_RESULTS_URL', process.env.ACTIONS_RESULTS_URL || '');
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
+
+      # Action (every input reaches the script through env, never interpolated into the command)
+      - name: Build and Push Docker
+        run: ./scripts/ci/ci-docker.sh
+        env:
+          LATEST_BRANCH: main
+          CI_DOCKER_GHA_CACHE: 'true'
+          CI_DOCKER_VERSION: ${{ inputs.version }}
+
+          # registry: ghcr.io with the built-in token
+          DOMAIN: ghcr.io
+          DOCKER_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+          DOCKER_USER: ${{ github.actor }}
+
+          # downwards API
+          GITHUB_REPO_REF: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_BRANCH: ${{ env.GITHUB_REF_SLUG }}
+
+          # build config
+          CI_DOCKER_IMAGE: ${{ inputs.image_name }}
+          CI_DOCKER_CONTEXT: ${{ inputs.context }}
+          CI_DOCKERFILE: ${{ inputs.dockerfile }}
+          CI_DOCKER_PLATFORM: ${{ inputs.platform }}

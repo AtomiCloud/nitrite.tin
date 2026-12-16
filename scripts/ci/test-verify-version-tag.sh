@@ -19,8 +19,14 @@ git checkout -q -b side
 git -c core.hooksPath=/dev/null -c commit.gpgsign=false commit -q --allow-empty -m "side commit"
 git tag v9.9.9
 
-expect_ok() { "${verify}" "$1" >/dev/null || { echo "❌ expected '$1' to pass"; exit 1; }; }
-expect_fail() { if "${verify}" "$1" >/dev/null 2>&1; then echo "❌ expected '$1' to fail"; exit 1; fi; }
+expect_ok() { "${verify}" "$1" >/dev/null || {
+  echo "❌ expected '$1' to pass"
+  exit 1
+}; }
+expect_fail() { if "${verify}" "$1" >/dev/null 2>&1; then
+  echo "❌ expected '$1' to fail"
+  exit 1
+fi; }
 
 expect_ok v1.2.3
 expect_fail vNEXT

@@ -42,6 +42,7 @@ with packages;
     hadolint
     gitlint
     shellcheck
+    actionlint
     helm-docs
     sg
     golangci-lint

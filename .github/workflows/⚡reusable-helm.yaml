@@ -1,0 +1,49 @@
+name: ⚡ Reusable Helm Publish
+
+on:
+  workflow_call:
+    inputs:
+      atomi_platform:
+        required: true
+        type: string
+      atomi_service:
+        required: true
+        type: string
+      version:
+        description: release tag (v1.2.3); the chart version is 1.2.3
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Publish Helm
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      # full history: the tag must be proven to be on main before anything is published
+      - uses: AtomiCloud/actions.setup-nix@v4
+        with:
+          namespacelabs: 'false'
+
+      - name: Verify version tag is on main
+        run: |
+          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+          ./scripts/ci/verify-version-tag.sh "${RELEASE_TAG}"
+        env:
+          RELEASE_TAG: ${{ inputs.version }}
+
+      - name: Publish chart to ghcr OCI
+        run: nix develop .#ci -c ./scripts/ci/publish.sh "${RELEASE_TAG#v}"
+        env:
+          RELEASE_TAG: ${{ inputs.version }}
+          DOMAIN: ghcr.io
+          DOCKER_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+          DOCKER_USER: ${{ github.actor }}
+          GITHUB_REPO_REF: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_BRANCH: ${{ env.GITHUB_REF_SLUG_URL }}

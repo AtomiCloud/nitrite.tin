@@ -270,8 +270,6 @@ buyer:
       memory: '256Mi'
       cpu: '250m'
 
-
-
 livecache:
   fullnameOverride: tin-livecache
   commonAnnotations:

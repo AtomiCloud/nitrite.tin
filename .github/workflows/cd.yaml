@@ -1,0 +1,41 @@
+# CD: publish versioned artifacts for a release tag. Triggered by a pushed v*.*.* tag, or
+# dispatched by the Release workflow (tags pushed with the built-in GITHUB_TOKEN do not
+# start workflows, so Release dispatches this one explicitly for the tag it created).
+name: CD
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  docker:
+    name: Publish Docker
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/⚡reusable-docker.yaml
+    with:
+      atomi_platform: nitrite
+      atomi_service: tin
+      image_name: nitrite-tin
+      dockerfile: ./infra/Dockerfile
+      context: .
+      version: ${{ github.ref_name }}
+
+  helm:
+    name: Publish Helm Chart
+    needs: [docker]
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/⚡reusable-helm.yaml
+    with:
+      atomi_platform: nitrite
+      atomi_service: tin
+      version: ${{ github.ref_name }}
