@@ -1,3 +1,10 @@
+## [1.62.0](https://github.com/AtomiCloud/nitrite.tin/compare/v1.61.0...v1.62.0) (2026-12-16)
+
+
+### ✨ Features ✨
+
+* **buyer:** card hand-off loop, release on non-200, seat age logging (WP8) ([#20](https://github.com/AtomiCloud/nitrite.tin/issues/20)) ([47a880f](https://github.com/AtomiCloud/nitrite.tin/commit/47a880f21ba9e7e17643e322eb05d862b5681625))
+
 ## [1.61.0](https://github.com/AtomiCloud/nitrite.tin/compare/v1.60.0...v1.61.0) (2026-12-16)
 
 
