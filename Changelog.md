@@ -1,3 +1,10 @@
+## [1.63.1](https://github.com/AtomiCloud/nitrite.tin/compare/v1.63.0...v1.63.1) (2026-12-16)
+
+
+### 🐛 Bug Fixes 🐛
+
+* **terminator:** never act on a stale record snapshot when STATE cannot be read ([#28](https://github.com/AtomiCloud/nitrite.tin/issues/28)) ([9aa4902](https://github.com/AtomiCloud/nitrite.tin/commit/9aa49027cc295827de70c96f9e8dd490c16ed778))
+
 ## [1.63.0](https://github.com/AtomiCloud/nitrite.tin/compare/v1.62.0...v1.63.0) (2026-12-16)
 
 
