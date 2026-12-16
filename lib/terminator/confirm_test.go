@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,7 +20,8 @@ import (
 
 // fakeConfirm answers the cancellation report with a scripted sequence of statuses
 type fakeConfirm struct {
-	statuses []int // consumed in order; the last repeats; empty = 200
+	statuses []int  // consumed in order; the last repeats; empty = 200
+	body     string // the response body
 	err      error
 	calls    int
 	ids      []openapi_types.UUID
@@ -41,7 +43,7 @@ func (f *fakeConfirm) PostApiVVersionBookingIdKtmbCancellationConfirmed(_ contex
 		}
 		status = f.statuses[i]
 	}
-	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(""))}, nil
+	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(f.body))}, nil
 }
 
 func newTermWith(t *testing.T, k *fakeRefundClient, reporter *fakeReporter, confirm *fakeConfirm) (*Terminator, *miniredis.Miniredis) {
@@ -87,19 +89,6 @@ func TestCancellationIsReportedOnlyAfterKTMBConfirmedAndAcked(t *testing.T) {
 	}
 	if pendingCount(t, term) != 0 {
 		t.Fatal("an acknowledged confirmation leaves nothing pending")
-	}
-}
-
-// a KTMB refusal is NOT a cancellation: nothing is reported or recorded
-func TestKTMBRefusalReportsNoCancellation(t *testing.T) {
-	k := successfulKTMB()
-	k.refund = ktmbFalse()
-	term, confirm := newTerm(t, k, &fakeReporter{})
-	if err := term.Terminate(context.Background(), termination(t)); err == nil {
-		t.Fatal("a KTMB refusal is an error")
-	}
-	if confirm.calls != 0 || pendingCount(t, term) != 0 {
-		t.Fatalf("no cancellation to report: calls=%d pending=%d", confirm.calls, pendingCount(t, term))
 	}
 }
 
@@ -190,6 +179,9 @@ func TestPermanentRefusalIsKeptRejectedAndNotRetried(t *testing.T) {
 	for _, status := range []int{400, 404} {
 		k := successfulKTMB()
 		confirm := &fakeConfirm{statuses: []int{status}}
+		if status == 404 {
+			confirm.body = `{"data":{"code":"booking_not_found"}}`
+		}
 		term, _ := newTermWith(t, k, &fakeReporter{}, confirm)
 		if err := term.Terminate(context.Background(), termination(t)); err != nil {
 			t.Fatal(err)
@@ -210,18 +202,6 @@ func TestPermanentRefusalIsKeptRejectedAndNotRetried(t *testing.T) {
 	}
 }
 
-// KTMB confirmed but the confirmation cannot be recorded: alert + error, never a silent success
-func TestUnrecordableConfirmationIsAnError(t *testing.T) {
-	recordAttempts, recordBackoff = 2, time.Millisecond
-	k := successfulKTMB()
-	term, mr := newTermWith(t, k, &fakeReporter{}, &fakeConfirm{})
-	k.onRefund = func() { mr.SetError("READONLY simulated") } // the store dies after the cancel
-	if err := term.Terminate(context.Background(), termination(t)); err == nil {
-		t.Fatal("an unrecorded cancellation must not look like success")
-	}
-	mr.SetError("")
-}
-
 // a terminator with no durable store refuses to cancel at all
 func TestNoStoreMeansNoCancel(t *testing.T) {
 	k := successfulKTMB()
@@ -236,8 +216,8 @@ func TestNoStoreMeansNoCancel(t *testing.T) {
 func TestFirstRecordedRunIdWins(t *testing.T) {
 	term, _ := newTerm(t, successfulKTMB(), &fakeReporter{})
 	ctx := context.Background()
-	a, _ := term.store.Record(ctx, terminationID(t), "run-a", time.Now())
-	b, _ := term.store.Record(ctx, terminationID(t), "run-b", time.Now())
+	a, _ := term.store.Begin(ctx, terminationID(t), "B-1", "T-1", "run-a", time.Now())
+	b, _ := term.store.Begin(ctx, terminationID(t), "B-1", "T-1", "run-b", time.Now())
 	if a.RunId != "run-a" || b.RunId != "run-a" {
 		t.Fatalf("got %q then %q", a.RunId, b.RunId)
 	}
@@ -283,7 +263,12 @@ func TestStalledZincDoesNotBlockTheDrain(t *testing.T) {
 	store := NewConfirmStore(redis.NewClient(&redis.Options{Addr: mr.Addr()}))
 	logger := zerolog.Nop()
 	term := NewTerminator(successfulKTMB(), &fakeTermSession{}, &fakeReporter{}, h, store, &logger, config.EnricherConfig{})
-	if _, err := store.Record(context.Background(), terminationID(t), "run-1", time.Now()); err != nil {
+	rec, err := store.Begin(context.Background(), terminationID(t), "B-1", "T-1", "run-1", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Phase = PhaseConfirmed
+	if err := store.Put(context.Background(), terminationID(t), rec); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan struct{})
@@ -295,5 +280,186 @@ func TestStalledZincDoesNotBlockTheDrain(t *testing.T) {
 	}
 	if pendingCount(t, &term) != 1 {
 		t.Fatal("the timed-out report stays pending for the next try")
+	}
+}
+
+func recordOf(t *testing.T, term *Terminator) Confirmation {
+	t.Helper()
+	c, ok, err := term.store.Get(context.Background(), terminationID(t))
+	if err != nil || !ok {
+		t.Fatalf("no durable record: %v %v", ok, err)
+	}
+	return c
+}
+
+// ---- round 2: durable before KTMB, reconcile from KTMB, never blind ----
+
+// the record exists BEFORE KTMB is touched
+func TestTerminationIsRecordedBeforeKTMBIsTouched(t *testing.T) {
+	k := successfulKTMB()
+	term, _ := newTerm(t, k, &fakeReporter{})
+	var seen Confirmation
+	k.onList = func() { seen = recordOf(t, term) }
+	if err := term.Terminate(context.Background(), termination(t)); err != nil {
+		t.Fatal(err)
+	}
+	if seen.Phase != PhaseStarted || seen.BookingNo != "B-1" || seen.TicketNo != "T-1" {
+		t.Fatalf("the first KTMB call must already find the record: %+v", seen)
+	}
+}
+
+// STATE is down: nothing is sent to KTMB and the job is handed back
+func TestUnrecordableTerminationNeverReachesKTMB(t *testing.T) {
+	recordAttempts, recordBackoff = 2, time.Millisecond
+	k := successfulKTMB()
+	term, mr := newTermWith(t, k, &fakeReporter{}, &fakeConfirm{})
+	mr.SetError("READONLY simulated")
+	err := term.Terminate(context.Background(), termination(t))
+	mr.SetError("")
+	if err == nil || k.refundCalls != 0 {
+		t.Fatalf("must error without touching KTMB: err=%v cancels=%d", err, k.refundCalls)
+	}
+}
+
+// the cancel intent is recorded before it is sent: if it cannot be, KTMB is not called
+func TestCancelIsNotSentWhenItsIntentCannotBeRecorded(t *testing.T) {
+	k := successfulKTMB()
+	term, mr := newTermWith(t, k, &fakeReporter{}, &fakeConfirm{})
+	k.onList = func() { mr.SetError("READONLY simulated") } // STATE dies right after the claim
+	_ = term.Terminate(context.Background(), termination(t))
+	mr.SetError("")
+	if k.refundCalls != 0 {
+		t.Fatalf("an unrecorded cancel must never be sent: %d", k.refundCalls)
+	}
+}
+
+// a KTMB refusal is NOT a cancellation: nothing is reported, the work stays recorded
+func TestKTMBRefusalReportsNoCancellationAndStaysRecorded(t *testing.T) {
+	k := successfulKTMB()
+	k.refund = ktmbFalse()
+	term, confirm := newTerm(t, k, &fakeReporter{})
+	if err := term.Terminate(context.Background(), termination(t)); err != nil {
+		t.Fatalf("the durable record owns the work: %v", err)
+	}
+	r := recordOf(t, term)
+	if confirm.calls != 0 || r.Phase != PhaseStarted || r.Attempts != 1 {
+		t.Fatalf("no report, recorded for retry: calls=%d rec=%+v", confirm.calls, r)
+	}
+}
+
+// KTMB committed the cancel but the reply was lost: the sweep proves it from KTMB's own
+// state, confirms it, and does NOT cancel again
+func TestLostCancelReplyIsReconciledNotRecancelled(t *testing.T) {
+	k := successfulKTMB()
+	k.refundErr, k.refundEffective = errors.New("connection reset"), true
+	term, confirm := newTerm(t, k, &fakeReporter{})
+	if err := term.Terminate(context.Background(), termination(t)); err != nil {
+		t.Fatal(err)
+	}
+	if r := recordOf(t, term); r.Phase != PhaseCancelling {
+		t.Fatalf("the outcome is unknown: %+v", r)
+	}
+	if confirm.calls != 0 {
+		t.Fatal("nothing proven yet: nothing reported")
+	}
+	// a restart: a brand-new terminator over the same STATE
+	term2 := *term
+	term2.locks = &sync.Map{}
+	term2.DrainConfirmations(context.Background())
+	// (the first try just failed, so the backoff applies: force it due)
+	r := recordOf(t, &term2)
+	r.LastTry = time.Time{}
+	_ = term2.store.Put(context.Background(), terminationID(t), r)
+	term2.DrainConfirmations(context.Background())
+	if confirm.calls != 1 || k.refundCalls != 1 {
+		t.Fatalf("reported once, cancelled once: reports=%d cancels=%d", confirm.calls, k.refundCalls)
+	}
+	if r := recordOf(t, &term2); !r.Acked {
+		t.Fatalf("acked: %+v", r)
+	}
+}
+
+// the cancel truly did not happen (KTMB still lists the ticket active): only then is it sent again
+func TestAmbiguousCancelIsRepeatedOnlyWhenKTMBShowsTheTicketActive(t *testing.T) {
+	k := successfulKTMB()
+	k.refundErr, k.refundEffective = errors.New("timeout"), false
+	term, confirm := newTerm(t, k, &fakeReporter{})
+	_ = term.Terminate(context.Background(), termination(t))
+	k.refundErr = nil // KTMB is reachable again
+	r := recordOf(t, term)
+	r.LastTry = time.Time{}
+	_ = term.store.Put(context.Background(), terminationID(t), r)
+	term.DrainConfirmations(context.Background())
+	if k.refundCalls != 2 || confirm.calls != 1 {
+		t.Fatalf("KTMB proved it still active: cancels=%d reports=%d", k.refundCalls, confirm.calls)
+	}
+}
+
+// the cancel went out, then the ticket vanished from the list: unprovable either way, so
+// neither re-cancel nor confirm; it is retried with a backoff and needs a human
+func TestUnprovableOutcomeIsNeitherRecancelledNorConfirmed(t *testing.T) {
+	k := successfulKTMB()
+	k.refundErr, k.refundEffective = errors.New("reset"), true
+	k.hideCancelled = true
+	term, confirm := newTerm(t, k, &fakeReporter{})
+	_ = term.Terminate(context.Background(), termination(t))
+	for i := 0; i < 3; i++ {
+		r := recordOf(t, term)
+		r.LastTry = time.Time{}
+		_ = term.store.Put(context.Background(), terminationID(t), r)
+		term.DrainConfirmations(context.Background())
+	}
+	if k.refundCalls != 1 || confirm.calls != 0 {
+		t.Fatalf("must not guess: cancels=%d reports=%d", k.refundCalls, confirm.calls)
+	}
+	if r := recordOf(t, term); r.Phase != PhaseCancelling || r.Attempts < 3 {
+		t.Fatalf("stays recorded for a human: %+v", r)
+	}
+}
+
+// the retry backoff applies between sweeps
+func TestResumeIsBackedOff(t *testing.T) {
+	now := time.Now()
+	if !resumeDue(Confirmation{}, now) || resumeDue(Confirmation{Attempts: 1, LastTry: now.Add(-10 * time.Second)}, now) ||
+		!resumeDue(Confirmation{Attempts: 1, LastTry: now.Add(-2 * time.Minute)}, now) ||
+		resumeDue(Confirmation{Attempts: 20, LastTry: now.Add(-20 * time.Minute)}, now) {
+		t.Fatal("30s doubling, capped at 30 minutes")
+	}
+}
+
+// zinc lost its confirmation record (STATE restored from an old snapshot): a re-published
+// job finds the ticket already cancelled at KTMB, confirms it, and does not cancel
+func TestRepublishedJobAfterStateLossConfirmsFromKTMB(t *testing.T) {
+	k := successfulKTMB()
+	k.cancelled = true // KTMB cancelled it earlier
+	term, confirm := newTerm(t, k, &fakeReporter{})
+	if err := term.Terminate(context.Background(), termination(t)); err != nil {
+		t.Fatal(err)
+	}
+	if k.refundCalls != 0 || confirm.calls != 1 {
+		t.Fatalf("confirmed without cancelling: cancels=%d reports=%d", k.refundCalls, confirm.calls)
+	}
+}
+
+// 404: only zinc's explicit booking_not_found is terminal; any other 404 (route not
+// deployed yet) and 409 are retried
+func TestReportStatusClassification(t *testing.T) {
+	cases := []struct {
+		status int
+		body   string
+		want   reportOutcome
+	}{
+		{200, "", reportAcked}, {204, "", reportAcked},
+		{409, `{"data":{"code":"booking_not_terminated"}}`, reportRetry},
+		{404, `{"data":{"code":"booking_not_found"}}`, reportPermanent},
+		{404, "", reportRetry}, {404, `{"title":"Not Found"}`, reportRetry},
+		{400, "", reportPermanent}, {503, "", reportRetry}, {500, "", reportRetry},
+	}
+	for _, tc := range cases {
+		term, _ := newTermWith(t, successfulKTMB(), &fakeReporter{}, &fakeConfirm{statuses: []int{tc.status}, body: tc.body})
+		got, _ := term.report(context.Background(), terminationID(t), Confirmation{RunId: "run-1"})
+		if got != tc.want {
+			t.Errorf("%d %q: got %d want %d", tc.status, tc.body, got, tc.want)
+		}
 	}
 }

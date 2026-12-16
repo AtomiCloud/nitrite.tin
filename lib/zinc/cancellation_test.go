@@ -27,3 +27,17 @@ func TestCancellationConfirmedRequestShape(t *testing.T) {
 		t.Fatalf("body %s", raw)
 	}
 }
+
+func TestIsBookingNotFound(t *testing.T) {
+	if !IsBookingNotFound(404, []byte(`{"data":{"code":"booking_not_found"}}`)) {
+		t.Fatal("explicit code is terminal")
+	}
+	for _, c := range []struct {
+		s int
+		b string
+	}{{404, ""}, {404, `{"title":"Not Found"}`}, {404, `{"data":{"code":"other"}}`}, {409, `{"data":{"code":"booking_not_found"}}`}} {
+		if IsBookingNotFound(c.s, []byte(c.b)) {
+			t.Fatalf("%d %q must not be terminal", c.s, c.b)
+		}
+	}
+}

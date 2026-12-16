@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/AtomiCloud/nitrite.tin/system/config"
 	"github.com/AtomiCloud/nitrite.tin/system/shutdown"
@@ -379,3 +380,70 @@ func (ps OtelPubSub) Recv(ctx context.Context, tracer trace.Tracer, handler func
 	defer childSpan.End()
 	return handler(ctx, marshal)
 }
+
+// QueueClaim is the reliable counterpart of QueuePop: it moves the next message
+// ATOMICALLY from queue to the processing list (BLMOVE) instead of deleting it, runs
+// the handler, and only then removes it from processing. A handler error puts the
+// message back at the tail of the queue (atomically), and a crash leaves it in
+// processing for QueueRecover, so a job is never lost between the pop and its work.
+func (r OtelRedis) QueueClaim(ctx context.Context, tracer trace.Tracer, queue, processing string, handler func(ctx context.Context, message json.RawMessage) error) error {
+	opts := []trace.SpanStartOption{
+		trace.WithSpanKind(trace.SpanKindConsumer),
+		trace.WithAttributes(semconv.MessagingSystemKey.String("queue")),
+	}
+	val, err := r.BLMove(ctx, queue, processing, "RIGHT", "LEFT", 0).Result()
+	if err != nil {
+		return err
+	}
+	// settle the claimed message even when ctx is cancelled by the shutdown
+	settle := func(requeue bool) {
+		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), claimSettleTimeout)
+		defer cancel()
+		pipe := r.TxPipeline()
+		pipe.LRem(sctx, processing, 1, val)
+		if requeue {
+			pipe.LPush(sctx, queue, val)
+		}
+		_, _ = pipe.Exec(sctx)
+	}
+
+	var msg OtelRedisMessage
+	if err := json.Unmarshal([]byte(val), &msg); err != nil {
+		settle(false) // a poison message must not loop forever
+		return fmt.Errorf("malformed queue message dropped: %w", err)
+	}
+	ctx = otel.GetTextMapPropagator().Extract(ctx, msg.Context)
+	marshal, err := json.Marshal(msg.Message)
+	if err != nil {
+		settle(false)
+		return fmt.Errorf("malformed queue message dropped: %w", err)
+	}
+	ctx, childSpan := tracer.Start(ctx, "redis claim from queue: "+queue, opts...)
+	defer childSpan.End()
+	ctx, inflightDone := shutdown.InFlight(ctx)
+	defer inflightDone()
+	if herr := handler(ctx, marshal); herr != nil {
+		settle(true)
+		return herr
+	}
+	settle(false)
+	return nil
+}
+
+// QueueRecover moves every message left in the processing list (claimed by a process
+// that died) back to the queue. Call it once at start, before consuming.
+func (r OtelRedis) QueueRecover(ctx context.Context, queue, processing string) (int, error) {
+	n := 0
+	for {
+		_, err := r.LMove(ctx, processing, queue, "RIGHT", "LEFT").Result()
+		if errors.Is(err, redis.Nil) {
+			return n, nil
+		}
+		if err != nil {
+			return n, err
+		}
+		n++
+	}
+}
+
+var claimSettleTimeout = 5 * time.Second

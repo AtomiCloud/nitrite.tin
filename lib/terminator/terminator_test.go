@@ -20,6 +20,13 @@ type fakeRefundClient struct {
 	list        *ktmb.GenericRes[ktmb.TicketListRes]
 	refunded    string
 	onRefund    func()
+	onList      func()
+	// refundErr makes the cancel return a transport error; refundEffective says whether
+	// KTMB nevertheless committed it (a lost reply)
+	refundErr       error
+	refundEffective bool
+	cancelled       bool // KTMB now holds the ticket as cancelled
+	hideCancelled   bool // ...and no longer lists it at all
 }
 
 func ktmbFalse() ktmb.GenericRes[*interface{}] {
@@ -27,8 +34,18 @@ func ktmbFalse() ktmb.GenericRes[*interface{}] {
 }
 
 func (f *fakeRefundClient) ListTicketContext(context.Context, string, int64) (ktmb.GenericRes[ktmb.TicketListRes], error) {
+	if f.onList != nil {
+		f.onList()
+	}
 	if f.list != nil {
 		return *f.list, nil
+	}
+	if f.cancelled && f.hideCancelled {
+		return ktmb.GenericRes[ktmb.TicketListRes]{Status: true, Data: ktmb.TicketListRes{TotalPage: 1}}, nil
+	}
+	status := "ACTIVE"
+	if f.cancelled {
+		status = "Cancelled"
 	}
 	return ktmb.GenericRes[ktmb.TicketListRes]{Status: true, Data: ktmb.TicketListRes{
 		TotalPage: 1,
@@ -36,7 +53,7 @@ func (f *fakeRefundClient) ListTicketContext(context.Context, string, int64) (kt
 			BookingNo:   "B-1",
 			BookingData: "booking-data",
 			Trips: []ktmb.TicketListTripRes{{Tickets: []ktmb.TicketListTicketRes{{
-				TicketNo: "T-1", TicketData: "ticket-data",
+				TicketNo: "T-1", TicketData: "ticket-data", TicketStatusKey: status,
 			}}}},
 		}},
 	}}, nil
@@ -51,6 +68,13 @@ func (f *fakeRefundClient) RefundTicketContext(_ context.Context, _, _, _, ticke
 	f.refunded = ticketData
 	if f.onRefund != nil {
 		f.onRefund()
+	}
+	if f.refundErr != nil {
+		f.cancelled = f.refundEffective
+		return ktmb.GenericRes[*interface{}]{}, f.refundErr
+	}
+	if f.refund.Status {
+		f.cancelled = true
 	}
 	return f.refund, nil
 }

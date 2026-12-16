@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"regexp"
 	"time"
@@ -26,10 +27,25 @@ const confirmedKey = "nitrite.tin:terminator:cancel-confirmed"
 // attemptIDPattern is the id zinc accepts (1-64 chars of A-Za-z0-9_-)
 var attemptIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
-// Confirmation is a KTMB-confirmed cancellation awaiting zinc's acknowledgement
+// Phases of a termination, durable in STATE. The record is written BEFORE KTMB is
+// touched, so a crash, a lost reply or an evicted queue message always leaves the
+// work (and what is known about it) to resume from.
+const (
+	PhaseStarted    = "started"    // nothing sent to KTMB yet (or KTMB definitively refused)
+	PhaseCancelling = "cancelling" // the KTMB cancel was sent: its outcome may be unknown
+	PhaseConfirmed  = "confirmed"  // KTMB confirmed the cancel; the report to zinc is outstanding
+)
+
+// Confirmation is the durable record of one termination: from the moment it is
+// claimed until zinc acknowledges the KTMB cancellation
 type Confirmation struct {
-	RunId string    `json:"runId"`
-	At    time.Time `json:"at"`
+	RunId     string    `json:"runId"`
+	BookingNo string    `json:"bookingNo,omitempty"`
+	TicketNo  string    `json:"ticketNo,omitempty"`
+	Phase     string    `json:"phase"`
+	Attempts  int       `json:"attempts,omitempty"`
+	LastTry   time.Time `json:"lastTry,omitempty"`
+	At        time.Time `json:"at"`
 	// Rejected: zinc refused it permanently (unknown booking / invalid id). It is kept,
 	// never retried, so the cancel is still never re-run, and it needs a human.
 	Rejected bool `json:"rejected,omitempty"`
@@ -62,10 +78,11 @@ func (s *ConfirmStore) Get(ctx context.Context, id openapi_types.UUID) (Confirma
 	return c, true, nil
 }
 
-// Record stores the confirmation; the FIRST one for a booking wins (the run id is
-// audit only), and the stored one is returned.
-func (s *ConfirmStore) Record(ctx context.Context, id openapi_types.UUID, runId string, at time.Time) (Confirmation, error) {
-	c := Confirmation{RunId: runId, At: at.UTC()}
+// Begin durably claims a termination BEFORE KTMB is touched. The FIRST record for a
+// booking wins (a redelivered job, or zinc's re-publish, resumes it), and the stored
+// one is returned.
+func (s *ConfirmStore) Begin(ctx context.Context, id openapi_types.UUID, bookingNo, ticketNo, runId string, at time.Time) (Confirmation, error) {
+	c := Confirmation{RunId: runId, BookingNo: bookingNo, TicketNo: ticketNo, Phase: PhaseStarted, At: at.UTC()}
 	raw, err := json.Marshal(c)
 	if err != nil {
 		return Confirmation{}, err
@@ -81,6 +98,15 @@ func (s *ConfirmStore) Record(ctx context.Context, id openapi_types.UUID, runId 
 		return Confirmation{}, fmt.Errorf("confirmation vanished after being recorded")
 	}
 	return got, nil
+}
+
+// Put overwrites a record (phase changes, attempts)
+func (s *ConfirmStore) Put(ctx context.Context, id openapi_types.UUID, c Confirmation) error {
+	raw, err := json.Marshal(c)
+	if err != nil {
+		return err
+	}
+	return s.r.HSet(ctx, confirmedKey, id.String(), raw).Err()
 }
 
 // Ack marks a confirmation zinc acknowledged. It is kept, not deleted: deleting it
@@ -104,8 +130,18 @@ func (s *ConfirmStore) Reject(ctx context.Context, id openapi_types.UUID, c Conf
 	return s.r.HSet(ctx, confirmedKey, id.String(), raw).Err()
 }
 
-// Pending lists the confirmations still to be reported (acknowledged and rejected ones excluded)
+// Pending lists the confirmed cancellations still to be reported to zinc
 func (s *ConfirmStore) Pending(ctx context.Context) (map[string]Confirmation, error) {
+	return s.list(ctx, func(c Confirmation) bool { return c.Phase == PhaseConfirmed })
+}
+
+// Unfinished lists the terminations claimed but not yet confirmed at KTMB: the work a
+// restart (or a lost queue message) must resume
+func (s *ConfirmStore) Unfinished(ctx context.Context) (map[string]Confirmation, error) {
+	return s.list(ctx, func(c Confirmation) bool { return c.Phase == PhaseStarted || c.Phase == PhaseCancelling })
+}
+
+func (s *ConfirmStore) list(ctx context.Context, want func(Confirmation) bool) (map[string]Confirmation, error) {
 	all, err := s.r.HGetAll(ctx, confirmedKey).Result()
 	if err != nil {
 		return nil, err
@@ -113,7 +149,7 @@ func (s *ConfirmStore) Pending(ctx context.Context) (map[string]Confirmation, er
 	out := map[string]Confirmation{}
 	for id, raw := range all {
 		var c Confirmation
-		if json.Unmarshal([]byte(raw), &c) != nil || c.Rejected || c.Acked {
+		if json.Unmarshal([]byte(raw), &c) != nil || c.Rejected || c.Acked || !want(c) {
 			continue
 		}
 		out[id] = c
@@ -157,15 +193,21 @@ func (t *Terminator) report(ctx context.Context, id openapi_types.UUID, c Confir
 		return reportRetry, err
 	}
 	defer resp.Body.Close()
-	switch {
-	case resp.StatusCode >= 200 && resp.StatusCode < 300:
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return reportAcked, nil
-	case resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusNotFound:
-		return reportPermanent, fmt.Errorf("zinc refused the cancellation report: status %d", resp.StatusCode)
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	switch {
+	// 400: an invalid attempt id: retrying the same request cannot help
+	case resp.StatusCode == http.StatusBadRequest:
+		return reportPermanent, fmt.Errorf("zinc refused the cancellation report: status 400")
+	// 404 with zinc's explicit booking_not_found problem: the booking does not exist. Any
+	// OTHER 404 (a route not deployed yet during a mixed rollout) is retried.
+	case resp.StatusCode == http.StatusNotFound && zinc.IsBookingNotFound(resp.StatusCode, body):
+		return reportPermanent, fmt.Errorf("zinc refused the cancellation report: booking not found")
+	// 409 (the booking is not Terminated yet), 503, other 5xx, a missing route: retry
 	default:
-		var body [512]byte
-		n, _ := resp.Body.Read(body[:])
-		return reportRetry, fmt.Errorf("status %d: %s", resp.StatusCode, safelog.Body(body[:n]))
+		return reportRetry, fmt.Errorf("status %d: %s", resp.StatusCode, safelog.Body(body))
 	}
 }
 
@@ -194,8 +236,10 @@ func (t *Terminator) settle(ctx context.Context, id openapi_types.UUID, c Confir
 	}
 }
 
-// DrainConfirmations retries every recorded, unacknowledged cancellation report. It
-// never touches KTMB.
+// DrainConfirmations is the durable sweep. It (1) retries every confirmed cancellation
+// zinc has not acknowledged and (2) resumes every termination that was claimed but not
+// confirmed (a crash, a lost KTMB reply, a lost queue message), reconciling against the
+// authoritative KTMB state instead of cancelling blindly.
 func (t *Terminator) DrainConfirmations(ctx context.Context) {
 	if t.store == nil {
 		return
@@ -209,10 +253,40 @@ func (t *Terminator) DrainConfirmations(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		id, err := uuid.Parse(raw)
-		if err != nil {
+		if id, err := uuid.Parse(raw); err == nil {
+			t.advance(ctx, openapi_types.UUID(id), c)
+		}
+	}
+	open, err := t.store.Unfinished(ctx)
+	if err != nil {
+		t.logger.Error().Err(err).Msg("Failed to list unfinished terminations")
+		return
+	}
+	for raw, c := range open {
+		if ctx.Err() != nil {
+			return
+		}
+		if !resumeDue(c, time.Now()) {
 			continue
 		}
-		t.settle(ctx, openapi_types.UUID(id), c)
+		if id, err := uuid.Parse(raw); err == nil {
+			t.advance(ctx, openapi_types.UUID(id), c)
+		}
 	}
+}
+
+// resumeDue backs a failing termination off (30 s doubling to 30 min) so an
+// unresolvable one does not hammer KTMB or flood the alerts
+func resumeDue(c Confirmation, now time.Time) bool {
+	if c.LastTry.IsZero() {
+		return true
+	}
+	wait := 30 * time.Second
+	for i := 0; i < c.Attempts && wait < 30*time.Minute; i++ {
+		wait *= 2
+	}
+	if wait > 30*time.Minute {
+		wait = 30 * time.Minute
+	}
+	return now.Sub(c.LastTry) >= wait
 }

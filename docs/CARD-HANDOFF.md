@@ -18,7 +18,8 @@ Everything whose loss would change a seat or money decision is on the **STATE** 
 - `paying:<bookingId>:<attemptId|->`: the Pay-began markers
 - `attempt:<bookingId>` (hash): attempt records (current pointer, KTMB booking number, uncertain, NoPay)
 - `{ps}:prober:release` (list): the prober's failed-dry-run hold-release records
-- `nitrite.tin:terminator:cancel-confirmed` (hash): KTMB-confirmed cancellations. Unacknowledged ones are reported until zinc acks (retryable: 409, 5xx, network); an acknowledged one is KEPT as proof so a duplicate termination never re-cancels; one zinc refused permanently (400/404) is kept as `rejected`, stops retrying, logs an ALERT and needs manual handling
+- `nitrite.tin:terminator:cancel-confirmed` (hash): one durable record per termination, written BEFORE KTMB is touched: phase `started` -> `cancelling` (written before the cancel is sent) -> `confirmed` (KTMB confirmed; report to zinc outstanding). The sweep resumes unfinished records by reconciling against KTMB state (ticket already cancelled: confirm it; still active: cancel; vanished after a cancel was sent: ALERT, neither re-cancel nor confirm). Unacknowledged confirmations are reported until zinc acks (retryable: 409, 5xx, network, a 404 without `booking_not_found`); an acknowledged record is KEPT as proof so a duplicate job never re-cancels; a permanent refusal (400, or 404 `booking_not_found`) is kept as `rejected`, stops retrying, logs an ALERT and needs manual handling
+- `<terminator queue>:processing` (list, STREAM cache): the reliable-queue list a claimed terminate job sits in until handled; recovered into the queue at start
 - `recover` (list, `recoverer.queueName`): the recover queue; it holds proven ticket numbers
 - `recovery:recycled:<bookingId>:<attemptId|->`: recycle history
 - `nitrite.tin:ktmb-wallet-low`: the wallet-low flag that turns a Duplicate refund into a hold
