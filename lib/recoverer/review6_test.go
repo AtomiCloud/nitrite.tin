@@ -139,8 +139,19 @@ func TestReconstructedCardItemWithAnIntactAttemptRecordIsCertain(t *testing.T) {
 	_ = attempt.Save(ctx, rc, testBookingId, attemptA, "hold", time.Now())
 	dto := recoverDto()
 	dto.AttemptId, dto.Reconstructed = attemptA, true
+	// the round-3 case: only the attempt hash survived (outbox and pay marker lost with a Pay)
+	if got := c.assumeUncertainIfReconstructed(ctx, dto); !got.Uncertain {
+		t.Fatal("an attempt record without the buyer's explicit NoPay is NOT evidence that Pay never ran")
+	}
+	_ = payintent.Clean(ctx, rc, payintent.DefaultQueue, "", testBookingId, attemptA, time.Time{})
+	_ = rc.Del(ctx, "paying:"+testBookingId+":"+attemptA)
+	if err := attempt.MarkNoPay(ctx, rc, testBookingId, attemptA); err != nil {
+		t.Fatal(err)
+	}
+	dto = recoverDto()
+	dto.AttemptId, dto.Reconstructed = attemptA, true
 	if got := c.assumeUncertainIfReconstructed(ctx, dto); got.Uncertain {
-		t.Fatal("the attempt record exists and no Pay marker was left: the buyer never reached Pay")
+		t.Fatal("the buyer's explicit NoPay record, and no pay marker, is positive evidence that Pay never ran")
 	}
 	// a Pay marker means it did
 	_ = payintent.Begin(ctx, rc, payintent.DefaultQueue, "m", testBookingId, attemptA, time.Now(), time.Minute)
@@ -339,14 +350,136 @@ func TestAnotherAttemptsMarkerIsNotThisAttemptsEvidence(t *testing.T) {
 
 	d2 := recoverDto()
 	d2.AttemptId, d2.Reconstructed = a2, true
+	_ = attempt.MarkNoPay(ctx, rc, testBookingId, a2)
 	if got := c.assumeUncertainIfReconstructed(ctx, d2); got.Uncertain {
-		t.Fatal("A2 has its attempt record and no marker of its own: it never reached Pay")
+		t.Fatal("A2 is recorded NoPay and has no marker of its own: A1's marker is not its evidence")
 	}
 	// A2 paid: its own marker makes it uncertain, whatever happened to A1's
+	_ = attempt.Save(ctx, rc, testBookingId, a2, "h2", time.Now()) // (a fresh, un-flagged record: A2 went on to Pay)
 	_ = payintent.Begin(ctx, rc, payintent.DefaultQueue, "m2", testBookingId, a2, time.Now(), time.Minute)
 	_ = payintent.Clean(ctx, rc, payintent.DefaultQueue, "m1", testBookingId, a1, time.Now().Add(-3*time.Hour)) // late cleanup of A1
 	got := c.withAttempt(ctx, d2)
 	if !got.Uncertain || !c.uncertainHold(got) {
 		t.Fatalf("A2's marker must hold its recycle: %+v", got)
+	}
+}
+
+// ---- round 3 #4: a proven ticket is never consumed by the cap path ----
+
+func provenItem() lib.RecoverDto {
+	dto := recoverDto()
+	dto.AttemptId = attemptA
+	dto.BookingNo, dto.TicketNo = "KTMB-K1", "T-1"
+	return dto
+}
+
+func TestExhaustedProvenTicketIsParkedNotDroppedWhenTheBookingMovedToPending(t *testing.T) {
+	stub := &zincStub{t: t, bookingBody: pendingBooking()}
+	c, closeSrv := conflictClient(t, stub)
+	defer closeSrv()
+	rc := withRedis(t, c)
+	c.encr = jsonEnc{}
+	c.config.QueueName = "recover"
+	c.config.MaxAttempts = 1
+	ctx := context.Background()
+
+	c.requeue(ctx, provenItem())
+	if len(stub.parked) != 1 || stub.expectedStatus[0] != "Pending" {
+		t.Fatalf("a proven ticket on a Pending booking goes to a human, not the bin: parked=%v expected=%v", stub.parked, stub.expectedStatus)
+	}
+
+	// zinc refuses as stale_status (it moved again): the item must stay QUEUED
+	stub.parked, stub.expectedStatus = nil, nil
+	stub.manualStatus, stub.manualBody = http.StatusConflict, `{"data":{"code":"stale_status"}}`
+	c.requeue(ctx, provenItem())
+	if n, _ := rc.LLen(ctx, "recover").Result(); n != 1 {
+		t.Fatalf("the only proof of the ticket must stay queued, queue length %d", n)
+	}
+	// a terminal booking has nothing left to do; a missing booking likewise
+	stub.manualStatus = 0
+	st := "Completed"
+	stub.bookingBody = &zinc.BookingRes{Principal: zinc.BookingPrincipalRes{Status: &st}}
+	_, _ = rc.Del(ctx, "recover").Result()
+	c.requeue(ctx, provenItem())
+	if n, _ := rc.LLen(ctx, "recover").Result(); n != 0 {
+		t.Fatalf("a Completed booking is done: %d", n)
+	}
+}
+
+// the same guarantee inside ProcessItem: a stale_status refusal of a proven item is a retry, never a drop
+func TestProvenItemIsRetriedWhenManualInterventionIsRefusedAsStale(t *testing.T) {
+	stub := &zincStub{t: t, bookingBody: pendingBooking(), manualStatus: http.StatusConflict, manualBody: `{"data":{"code":"stale_status"}}`}
+	c, closeSrv := conflictClient(t, stub)
+	defer closeSrv()
+	err := c.ProcessItem(context.Background(), provenItem())
+	if err == nil {
+		t.Fatal("the proven ticket must not be consumed: want an error so the item is requeued")
+	}
+	// an item without a ticket is dropped as before
+	if err := c.ProcessItem(context.Background(), recoverDto()); err != nil {
+		t.Fatalf("no ticket, Pending: dropped: %v", err)
+	}
+}
+
+// ---- round 3 #6: the resolved attempt id is persisted on the stored item ----
+
+func TestRequeuedItemKeepsTheAttemptIdItResolved(t *testing.T) {
+	buying := "Buying"
+	stub := &zincStub{t: t, recoveringStatus: http.StatusInternalServerError,
+		bookingBody: &zinc.BookingRes{Principal: zinc.BookingPrincipalRes{Status: &buying}},
+		machineBody: &zinc.BookingPrincipalRes{PaymentAttemptId: uuidOf(t, attemptA)}}
+	c, closeSrv := conflictClient(t, stub)
+	defer closeSrv()
+	rc := withRedis(t, c)
+	c.encr = jsonEnc{}
+	c.config.QueueName = "recover"
+	c.config.MaxAttempts = 3
+	ctx := context.Background()
+
+	dto := recoverDto() // reconstructed from a listing: no attempt id
+	dto.Reconstructed = true
+	resolved, err := c.processItem(ctx, dto)
+	if err == nil || resolved.AttemptId != attemptA {
+		t.Fatalf("the item must come back resolved: attempt=%q err=%v", resolved.AttemptId, err)
+	}
+	c.requeueAfter(ctx, resolved, err, "x")
+	raw, _ := rc.RPop(ctx, "recover").Result()
+	var env otelredis.OtelRedisMessage
+	if e := json.Unmarshal([]byte(raw), &env); e != nil {
+		t.Fatal(e)
+	}
+	stored, _ := c.encr.DecryptAny(env.Message.(string))
+	if stored.AttemptId != attemptA {
+		t.Fatalf("the stored item must carry the resolved attempt id, got %q", stored.AttemptId)
+	}
+}
+
+// and an exhausted item whose id was never resolved resolves it before parking: no attempt_required loop
+func TestExhaustedItemWithoutAttemptIdResolvesItBeforeParking(t *testing.T) {
+	stub := &zincStub{t: t, bookingBody: recoveringBooking(), machineBody: &zinc.BookingPrincipalRes{PaymentAttemptId: uuidOf(t, attemptA)}}
+	c, closeSrv := conflictClient(t, stub)
+	defer closeSrv()
+	withRedis(t, c)
+	c.encr = jsonEnc{}
+	c.config.QueueName = "recover"
+	c.config.MaxAttempts = 1
+	c.requeue(context.Background(), recoverDto()) // no attempt id on the item
+	if len(stub.parked) != 1 || stub.gotAttempt[len(stub.gotAttempt)-1] != attemptA {
+		t.Fatalf("must park carrying the resolved attempt: parked=%v attempts=%v", stub.parked, stub.gotAttempt)
+	}
+}
+
+// ---- round 3 #7: malformed upstream fields never reach an error ----
+
+func TestScanErrorsCarryNoMalformedUpstreamFields(t *testing.T) {
+	loc := sgLoc(t)
+	target := time.Date(2026, 7, 3, 13, 45, 0, 0, loc)
+	bad := ticket("SECRET-DEPARTURE-TEXT", "WDL", "KST0001", "TST0001", "E1234567X")
+	if _, err := matchPage(ktmb.TicketListRes{Bookings: []ktmb.TicketListBookingRes{bad}}, target, "WToJ", "E1234567X", loc); err == nil || strings.Contains(err.Error(), "SECRET") {
+		t.Fatalf("unparseable departure must be fingerprinted: %v", err)
+	}
+	odd := ticket("2026-07-03T13:45:00", "SECRET STATION NAME", "KST0001", "TST0001", "E1234567X")
+	if _, err := matchPage(ktmb.TicketListRes{Bookings: []ktmb.TicketListBookingRes{odd}}, target, "WToJ", "E1234567X", loc); err == nil || strings.Contains(err.Error(), "SECRET") {
+		t.Fatalf("unconfirmed station must be fingerprinted: %v", err)
 	}
 }

@@ -294,7 +294,7 @@ func (w *world) client(cfg config.BuyerConfig) *Client {
 		buyer:        &b,
 		zinc:         zc,
 		logger:       &l,
-		mainRedis:    &otelredis.OtelRedis{Client: w.rc},
+		stateRedis:   &otelredis.OtelRedis{Client: w.rc},
 		buyerCfg:     cfg,
 		recovererCfg: config.RecovererConfig{QueueName: "recover"},
 		recoverEncr:  jsonEnc[lib.RecoverDto]{},

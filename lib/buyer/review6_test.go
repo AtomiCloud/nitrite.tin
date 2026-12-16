@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AtomiCloud/nitrite.tin/lib/attempt"
 	"github.com/AtomiCloud/nitrite.tin/lib/reserver"
 	"github.com/AtomiCloud/nitrite.tin/lib/safelog"
 	"github.com/AtomiCloud/nitrite.tin/lib/walletlow"
@@ -173,13 +174,13 @@ func TestSkewedDrainerClockCannotMakeAClaimedGuardLookLive(t *testing.T) {
 			return nil
 		}
 		ctx, stop := buyer.guardSeat(context.Background(), ktmbTokens{"ud", "bd"})
-		member := ctx.Value(guardKey{}).(*seatGuard).member
+		g := ctx.Value(guardKey{}).(*seatGuard)
 
 		done := make(chan struct{})
 		go func() { drainer.drainPendingReleases(context.Background()); close(done) }()
 		if skew >= holdGuardLease { // due by the drainer's clock: it claims
 			<-inCancel
-			if ok, _ := buyer.refreshGuard(context.Background(), member); ok {
+			if ok, _ := buyer.refreshGuard(context.Background(), g); ok {
 				t.Errorf("skew %s: a claimed guard must not be refreshed", skew)
 			}
 			if err := buyer.dropGuard(ctx, true); err == nil {
@@ -198,30 +199,106 @@ func TestSkewedDrainerClockCannotMakeAClaimedGuardLookLive(t *testing.T) {
 	}
 }
 
-// the old comparison would have called a claim live when the drainer's clock was far
-// enough ahead of the buyer's; the claims hash makes that impossible
-func TestClaimIsRecordedByTheDrainerNotInferredFromTheScore(t *testing.T) {
+// ownership is a POSITIVE token: written with the guard, revoked by the drain's claim
+func TestOwnershipTokenIsWrittenWithTheGuardAndRevokedByTheClaim(t *testing.T) {
 	w := newWorld(t)
 	c := w.client(config.BuyerConfig{})
 	c.releaseFn = func(context.Context, string, string) error { return nil }
 	ctx, _ := c.guardSeat(context.Background(), ktmbTokens{"ud", "bd"})
-	member := ctx.Value(guardKey{}).(*seatGuard).member
-	if n, _ := w.rc.HExists(context.Background(), c.claimsKey(), member).Result(); n {
-		t.Fatal("a fresh guard has no claim")
+	g := ctx.Value(guardKey{}).(*seatGuard)
+	if got, _ := w.rc.HGet(context.Background(), c.ownersKey(), g.member).Result(); got != g.owner || got == "" {
+		t.Fatalf("the owner token must be recorded with the guard: %q vs %q", got, g.owner)
 	}
 	w.advance(holdGuardLease + time.Second)
-	started := make(chan struct{})
-	block := make(chan struct{})
+	started, block, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	c.releaseFn = func(context.Context, string, string) error { close(started); <-block; return nil }
-	done := make(chan struct{})
 	go func() { c.drainPendingReleases(context.Background()); close(done) }()
 	<-started
-	if n, _ := w.rc.HExists(context.Background(), c.claimsKey(), member).Result(); !n {
-		t.Fatal("the drain's claim must be recorded")
+	if n, _ := w.rc.HExists(context.Background(), c.ownersKey(), g.member).Result(); n {
+		t.Fatal("the drain's claim must revoke the buyer's token")
 	}
 	close(block)
 	<-done
-	if n, _ := w.rc.HExists(context.Background(), c.claimsKey(), member).Result(); n {
-		t.Fatal("a finished record leaves no claim behind")
+	if n, _ := w.rc.HExists(context.Background(), c.ownersKey(), g.member).Result(); n {
+		t.Fatal("a finished record leaves no token behind")
+	}
+}
+
+// every way a half of the guard/ownership pair can go missing means: do not pay
+func TestPayIsRefusedWhenAnyHalfOfTheGuardPairIsMissing(t *testing.T) {
+	losses := map[string]func(w *world, c *Client, g *seatGuard){
+		"owners hash lost":  func(w *world, c *Client, g *seatGuard) { w.rc.Del(context.Background(), c.ownersKey()) },
+		"owner token lost":  func(w *world, c *Client, g *seatGuard) { w.rc.HDel(context.Background(), c.ownersKey(), g.member) },
+		"guard member lost": func(w *world, c *Client, g *seatGuard) { w.rc.ZRem(context.Background(), c.pendingQueue(), g.member) },
+		"owner replaced": func(w *world, c *Client, g *seatGuard) {
+			w.rc.HSet(context.Background(), c.ownersKey(), g.member, "someone-else")
+		},
+	}
+	for name, lose := range losses {
+		w := newWorld(t)
+		c := w.client(config.BuyerConfig{})
+		ctx, stop := c.guardSeat(context.Background(), ktmbTokens{"ud", "bd"})
+		g := ctx.Value(guardKey{}).(*seatGuard)
+		lose(w, c, g)
+		if err := c.dropGuard(ctx, true); err == nil {
+			t.Errorf("%s: the Pay gate must stay shut", name)
+		}
+		if ok, _ := c.refreshGuard(context.Background(), g); ok {
+			t.Errorf("%s: a guard that lost its token must not be refreshed", name)
+		}
+		stop()
+	}
+	// an unwritable owner token never reaches Pay
+	w := newWorld(t)
+	w.queue = []string{id("01")}
+	w.onEvent = func(e string) {
+		if e == "reserve:01" {
+			w.mr.SetError("READONLY simulated")
+		}
+	}
+	c := w.client(config.BuyerConfig{ParkRetries: 1})
+	_ = c.handleHold(context.Background(), dto())
+	w.mr.SetError("")
+	if w.count("ktmb:UpdatePayment") != 0 {
+		t.Errorf("no Pay without a durable owner and intent: %s", w.log())
+	}
+}
+
+// ---- round 3: explicit NoPay evidence ----
+
+func noPayOf(t *testing.T, w *world) (bool, bool) {
+	t.Helper()
+	rec, ok, err := attempt.Get(context.Background(), w.rc, id("01"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rec.NoPay, ok
+}
+
+func TestNoPayIsRecordedOnlyWhenPayProvablyNeverRan(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(w *world, c *Client)
+		want  bool
+	}{
+		{"BookStart refused (pre-pay)", func(w *world, c *Client) { w.bookStartOK = false }, true},
+		{"SetPassenger refused (pre-pay)", func(w *world, c *Client) { w.passengerOK = false }, true},
+		{"KTMB refused Pay with a revertable answer", func(w *world, c *Client) { w.payMode = "refuse"; c.buyer.revertPatterns = []string{"m"} }, true},
+		{"Pay outcome uncertain", func(w *world, c *Client) { w.payMode = "http500" }, false},
+		{"Pay refused with an unknown answer (uncertain)", func(w *world, c *Client) { w.payMode = "refuse" }, false},
+		{"Pay succeeded", func(w *world, c *Client) {}, false},
+	}
+	for _, tc := range cases {
+		w := newWorld(t)
+		w.queue = []string{id("01")}
+		w.attempts[id("01")] = attempt01
+		c := w.client(config.BuyerConfig{ParkRetries: 1})
+		tc.setup(w, c)
+		if err := c.handleHold(context.Background(), dto()); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if got, ok := noPayOf(t, w); !ok || got != tc.want {
+			t.Errorf("%s: NoPay=%v (record present=%v), want %v", tc.name, got, ok, tc.want)
+		}
 	}
 }

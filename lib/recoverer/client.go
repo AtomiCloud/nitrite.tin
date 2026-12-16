@@ -38,7 +38,7 @@ import (
 type Client struct {
 	ktmb             ktmb.Ktmb
 	session          *session.Session
-	mainRedis        *otelredis.OtelRedis
+	stateRedis       *otelredis.OtelRedis
 	streamRedis      *otelredis.OtelRedis
 	zinc             *zinc.Client
 	encr             encryptor.Encryptor[lib.RecoverDto]
@@ -55,14 +55,14 @@ type Client struct {
 	walletLow func(ctx context.Context) bool
 }
 
-func New(k ktmb.Ktmb, s *session.Session, mainRedis, streamRedis *otelredis.OtelRedis,
+func New(k ktmb.Ktmb, s *session.Session, stateRedis, streamRedis *otelredis.OtelRedis,
 	zClient *zinc.Client, encr encryptor.Encryptor[lib.RecoverDto], otelConfigurator *telemetry.OtelConfigurator,
 	logger *zerolog.Logger, cfg config.RecovererConfig, enricher config.EnricherConfig, psm string,
 	loc *time.Location) *Client {
 	return &Client{
 		ktmb:             k,
 		session:          s,
-		mainRedis:        mainRedis,
+		stateRedis:       stateRedis,
 		streamRedis:      streamRedis,
 		zinc:             zClient,
 		encr:             encr,
@@ -176,7 +176,7 @@ func (c *Client) Drain(ctx context.Context) (map[string]bool, error) {
 
 	// cap at the queue length observed at the start so re-queued items are not
 	// re-processed within the same drain
-	length, err := c.mainRedis.LLen(ctx, c.config.QueueName).Result()
+	length, err := c.stateRedis.LLen(ctx, c.config.QueueName).Result()
 	if err != nil {
 		c.logger.Error().Ctx(ctx).Err(err).Str("queue", c.config.QueueName).Msg("Failed to read recover queue length")
 		return handled, err
@@ -184,7 +184,7 @@ func (c *Client) Drain(ctx context.Context) (map[string]bool, error) {
 	c.logger.Info().Ctx(ctx).Int64("length", length).Str("queue", c.config.QueueName).Msg("Draining recover queue")
 
 	for i := int64(0); i < length; i++ {
-		found, popErr := c.mainRedis.QueuePopNoWait(ctx, tracer, c.config.QueueName, func(ctx context.Context, message json.RawMessage) error {
+		found, popErr := c.stateRedis.QueuePopNoWait(ctx, tracer, c.config.QueueName, func(ctx context.Context, message json.RawMessage) error {
 			var enc string
 			if e := json.Unmarshal(message, &enc); e != nil {
 				c.logger.Error().Ctx(ctx).Err(e).Msg("Failed to unmarshal recover queue message")
@@ -197,9 +197,9 @@ func (c *Client) Drain(ctx context.Context) (map[string]bool, error) {
 			}
 			handled[dto.BookingId] = true
 			c.logger.Info().Ctx(ctx).Str("bookingId", dto.BookingId).Int("attempts", dto.Attempts).Msg("Processing recover item")
-			pErr := c.ProcessItem(ctx, dto)
+			resolved, pErr := c.processItem(ctx, dto)
 			if pErr != nil {
-				c.requeueAfter(ctx, dto, pErr, "Failed to process recover item, requeueing")
+				c.requeueAfter(ctx, resolved, pErr, "Failed to process recover item, requeueing")
 			}
 			return nil
 		})
@@ -261,12 +261,12 @@ func (c *Client) Sweep(ctx context.Context, skip map[string]bool) error {
 		if dto.BookingId == "" || skip[dto.BookingId] || queued[dto.BookingId] {
 			continue
 		}
-		if err := c.ProcessItem(ctx, dto); err != nil {
+		if resolved, err := c.processItem(ctx, dto); err != nil {
 			// requeue with an attempt count so the failure is durably counted:
 			// repeated failures escalate to RequireManualIntervention (§5.7)
 			// instead of silently retrying every sweep forever. The live queue
 			// item also makes the next cycle's drain (not the sweep) retry it.
-			c.requeueAfter(ctx, dto, err, "Sweep failed to process recovering booking, requeueing with attempt count")
+			c.requeueAfter(ctx, resolved, err, "Sweep failed to process recovering booking, requeueing with attempt count")
 		}
 	}
 	return nil
@@ -307,7 +307,7 @@ func (c *Client) ExpireRecovery(ctx context.Context) error {
 // a booking that still has a live, stronger queue item.
 func (c *Client) queuedBookingIds(ctx context.Context) (map[string]bool, error) {
 	ids := map[string]bool{}
-	vals, err := c.mainRedis.LRange(ctx, c.config.QueueName, 0, -1).Result()
+	vals, err := c.stateRedis.LRange(ctx, c.config.QueueName, 0, -1).Result()
 	if err != nil {
 		return ids, err
 	}
@@ -348,10 +348,15 @@ func (c *Client) requeueAfter(ctx context.Context, dto lib.RecoverDto, err error
 func (c *Client) requeue(ctx context.Context, dto lib.RecoverDto) { c.requeueItem(ctx, dto, true) }
 
 // parkExhausted parks an item that ran out of attempts, in the status the booking
-// has NOW (zinc re-checks it in the transition's transaction). Only a booking the
-// robot still holds (Recovering/Buying) needs a human: a Pending one was recycled
-// meanwhile and belongs to the pipeline again, a terminal one is done. It reports
-// whether the item is finished; false keeps it on the queue.
+// has NOW (zinc re-checks it in the transition's transaction). It reports whether
+// the item is finished; false keeps it on the queue.
+//
+//   - a booking the robot still holds (Recovering/Buying) is parked;
+//   - a booking back in Pending, or any other non-terminal status, was recycled or
+//     moved meanwhile and belongs to the pipeline again, so the item is dropped;
+//   - BUT an item carrying a PROVEN ticket is never dropped: it is the only proof the
+//     ticket exists. It is parked in whatever non-terminal status the booking is in
+//     (a human reconciles it), and kept queued when that is refused.
 func (c *Client) parkExhausted(ctx context.Context, dto lib.RecoverDto) bool {
 	b, status, err := c.getBooking(ctx, dto.BookingId)
 	if err != nil {
@@ -362,11 +367,17 @@ func (c *Client) parkExhausted(ctx context.Context, dto lib.RecoverDto) bool {
 		return true
 	}
 	st := lib.Deref(b.Principal.Status)
-	if st != "Recovering" && st != "Buying" {
+	if terminalStatuses[st] {
+		return true
+	}
+	if st != "Recovering" && st != "Buying" && !provenTicket(dto) {
 		c.logger.Warn().Ctx(ctx).Str("bookingId", dto.BookingId).Str("status", st).Msg("Exhausted item's booking is no longer held by the robot, dropping it")
 		return true
 	}
-	if err := c.markManualIntervention(ctx, dto.BookingId, dto.AttemptId, st); err != nil {
+	if dto.AttemptId == "" { // a card booking needs its attempt id: resolve it from zinc
+		dto, _ = c.withZincAttempt(ctx, dto)
+	}
+	if err := c.parkItem(ctx, dto, st); err != nil {
 		// keep it on the queue rather than lose it
 		c.logger.Error().Ctx(ctx).Err(err).Str("bookingId", dto.BookingId).Msg("Failed to park exhausted item, re-queueing anyway")
 		return false
@@ -398,7 +409,7 @@ func (c *Client) requeueItem(ctx context.Context, dto lib.RecoverDto, countAttem
 	// giving up; a total failure still leaves the booking Recovering in zinc, so
 	// the next sweep re-derives and re-processes it.
 	for attempt := 0; attempt < recoverRequeueRetries; attempt++ {
-		if _, err = c.mainRedis.QueuePush(ctx, tracer, c.config.QueueName, enc); err == nil {
+		if _, err = c.stateRedis.QueuePush(ctx, tracer, c.config.QueueName, enc); err == nil {
 			return
 		}
 		c.logger.Error().Ctx(ctx).Err(err).Int("attempt", attempt).Str("bookingId", dto.BookingId).Msg("Failed to requeue recover dto, retrying")
@@ -426,10 +437,10 @@ func (c *Client) holdForWallet(ctx context.Context) bool {
 	if c.walletLow != nil {
 		return c.walletLow(ctx)
 	}
-	if c.mainRedis == nil || c.mainRedis.Client == nil {
+	if c.stateRedis == nil || c.stateRedis.Client == nil {
 		return false
 	}
-	low, err := walletlow.IsLow(ctx, c.mainRedis.Client)
+	low, err := walletlow.IsLow(ctx, c.stateRedis.Client)
 	if err != nil {
 		c.logger.Error().Ctx(ctx).Err(err).Msg("Failed to read the KTMB wallet-low hold flag, holding to be safe")
 		return true

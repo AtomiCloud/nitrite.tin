@@ -27,7 +27,8 @@ func (state *State) buildRecoverer(ctx context.Context) (*recoverer.Client, *zin
 	ktmbConfig := state.Config.Ktmb
 	buyerCfg := state.Config.Buyer
 
-	mainRedis := state.Redis("main")
+	mainRedis := state.Redis("main") // the KTMB login session cache only
+	stateRedis := state.Redis("state")
 	streamRedis := state.Redis("stream")
 	k := ktmb.New(ctx, ktmbConfig.ApiUrl, ktmbConfig.AppUrl, ktmbConfig.RequestSignature, state.Logger, ktmbConfig.Proxy, ktmb.WarmConfig{})
 
@@ -45,7 +46,7 @@ func (state *State) buildRecoverer(ctx context.Context) (*recoverer.Client, *zin
 
 	s := session.New(&k, &mainRedis, state.Logger, state.Config.Ktmb.LoginKey, loginEncr)
 
-	client := recoverer.New(k, &s, &mainRedis, &streamRedis, zClient, recoverEncr, state.OtelConfigurator,
+	client := recoverer.New(k, &s, &stateRedis, &streamRedis, zClient, recoverEncr, state.OtelConfigurator,
 		state.Logger, state.Config.Recoverer, state.Config.Enricher, state.Psm, state.Location)
 	return client, zClient, nil
 }

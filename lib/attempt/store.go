@@ -34,6 +34,10 @@ type Record struct {
 	// so a recovery item rebuilt from zinc still holds off recycling
 	Uncertain   bool      `json:"uncertain,omitempty"`
 	UncertainAt time.Time `json:"uncertainAt,omitempty"`
+	// NoPay is the buyer's explicit, positive record that this attempt ended BEFORE
+	// KTMB Pay was reached (or that KTMB refused Pay with money unmoved). Without it,
+	// the absence of a pay marker proves nothing: it may have been lost with the Pay.
+	NoPay bool `json:"noPay,omitempty"`
 }
 
 func key(bookingId string) string { return keyPrefix + bookingId }
@@ -87,6 +91,19 @@ func MarkBooked(ctx context.Context, r redis.Cmdable, bookingId, attemptId, ktmb
 		rec = Record{AttemptId: attemptId, At: time.Now().UTC()}
 	}
 	rec.KtmbBookingNo = ktmbBookingNo
+	return write(ctx, r, bookingId, attemptId, rec)
+}
+
+// MarkNoPay records that the attempt provably never paid
+func MarkNoPay(ctx context.Context, r redis.Cmdable, bookingId, attemptId string) error {
+	rec, ok, err := Get(ctx, r, bookingId, attemptId)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		rec = Record{AttemptId: attemptId, At: time.Now().UTC()}
+	}
+	rec.NoPay = true
 	return write(ctx, r, bookingId, attemptId, rec)
 }
 

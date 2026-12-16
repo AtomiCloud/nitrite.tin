@@ -30,7 +30,7 @@ import (
 
 type Client struct {
 	buyer            *Buyer
-	mainRedis        *otelredis.OtelRedis
+	stateRedis       *otelredis.OtelRedis
 	streamRedis      *otelredis.OtelRedis
 	otelConfigurator *telemetry.OtelConfigurator
 	logger           *zerolog.Logger
@@ -128,12 +128,12 @@ func CreateForm(values map[string]io.Reader, fields ...map[string]string) (s str
 	return w.FormDataContentType(), &b, nil
 }
 
-func New(buyer *Buyer, mainRedis, streamRedis *otelredis.OtelRedis, otelConfigurator *telemetry.OtelConfigurator, logger *zerolog.Logger,
+func New(buyer *Buyer, stateRedis, streamRedis *otelredis.OtelRedis, otelConfigurator *telemetry.OtelConfigurator, logger *zerolog.Logger,
 	streamsCfg config.StreamConfig, buyerCfg config.BuyerConfig, recovererCfg config.RecovererConfig, psm string, zinc *zinc.Client,
 	enrc encryptor.Encryptor[reserver.ReserveDto], recoverEncr encryptor.Encryptor[lib.RecoverDto]) *Client {
 	return &Client{
 		buyer:            buyer,
-		mainRedis:        mainRedis,
+		stateRedis:       stateRedis,
 		streamRedis:      streamRedis,
 		otelConfigurator: otelConfigurator,
 		logger:           logger,
@@ -331,6 +331,7 @@ func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingD
 			// booking back to Pending. Safe: no ticket exists. Never errors.
 			c.logger.Warn().Ctx(ctx).Err(err).Str("date", date).Str("time", t).Str("dir", direction).Msg("Transient buy failure, reverting booking to Pending")
 			c.cleanPayIntent(ctx, intent, data.Id) // KTMB refused the Pay with a known answer: no money moved
+			c.markNoPay(ctx, data.Id.String(), attemptID)
 			return c.revertBooking(ctx, data.Id, ktmbTokens{revertErr.UserData, revertErr.BookingData}, ktmbTokens{userData, bookingData}, attemptID, !revertErr.Fenced)
 		case errors.As(err, &conflictErr):
 			// this passenger already holds a ticket for this slot — park the
@@ -338,6 +339,7 @@ func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingD
 			c.logger.Warn().Ctx(ctx).Err(err).Str("date", date).Str("time", t).Str("dir", direction).Msg("Duplicate-passenger conflict, parking booking for recovery")
 			pctx, pcancel := detached(ctx, parkTimeout)
 			defer pcancel()
+			c.markNoPay(pctx, data.Id.String(), attemptID) // SetPassenger refused: Pay was never reached
 			return c.park(pctx, data.Id, direction, date, t, p, "", "", userData, bookingData, true, attemptID, false)
 		case errors.As(err, &purchasedErr):
 			// the KTMB purchase went through — never release; park with the ticket
@@ -355,6 +357,7 @@ func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingD
 			// nothing was paid: release the seat (freshest tokens) on a context that
 			// survives SIGTERM, then recycle the booking Buying -> Pending
 			c.logger.Warn().Ctx(ctx).Err(err).Str("date", date).Str("time", t).Str("dir", direction).Msg("Failure before payment, releasing the seat and recycling the booking")
+			c.markNoPay(ctx, data.Id.String(), attemptID)
 			c.cleanupSeat(ctx, "pre-payment failure", prePayErr.Tokens, ktmbTokens{userData, bookingData})
 			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), revertAttemptTimeout)
 			defer cancel()
@@ -544,14 +547,14 @@ const defaultWalletLowHold = 60 * time.Minute
 
 // markWalletLow raises/refreshes the shared hold flag; best effort
 func (c *Client) markWalletLow(ctx context.Context) {
-	if c.mainRedis == nil || c.mainRedis.Client == nil {
+	if c.stateRedis == nil || c.stateRedis.Client == nil {
 		return
 	}
 	ttl := time.Duration(c.buyerCfg.WalletLowHoldMinutes) * time.Minute
 	if ttl <= 0 {
 		ttl = defaultWalletLowHold
 	}
-	if err := walletlow.Mark(ctx, c.mainRedis.Client, ttl, time.Now()); err != nil {
+	if err := walletlow.Mark(ctx, c.stateRedis.Client, ttl, time.Now()); err != nil {
 		c.logger.Error().Ctx(ctx).Err(err).Msg("Failed to raise the KTMB wallet-low hold flag")
 		return
 	}
@@ -626,7 +629,7 @@ func (c *Client) transitionRecovering(ctx context.Context, id openapi_types.UUID
 // is the sole durable store of a captured ticket's identifiers
 func (c *Client) pushRecover(ctx context.Context, tracer trace.Tracer, enc string) error {
 	return retryBackoff(c.buyerCfg.ParkRetries, func(attempt int) error {
-		_, err := c.mainRedis.QueuePush(ctx, tracer, c.recovererCfg.QueueName, enc)
+		_, err := c.stateRedis.QueuePush(ctx, tracer, c.recovererCfg.QueueName, enc)
 		if err != nil {
 			c.logger.Error().Ctx(ctx).Err(err).Int("attempt", attempt).Str("queue", c.recovererCfg.QueueName).Msg("Failed to push recover dto")
 		}
@@ -654,36 +657,49 @@ func (c *Client) release(ctx context.Context, userData, bookingData string) erro
 // saveAttempt durably records the attempt zinc bound at Buying, with the stable
 // KTMB hold id, so recovery can find it after a lost queue item
 func (c *Client) saveAttempt(ctx context.Context, bookingId, attemptID, bookingData string) error {
-	if c.mainRedis == nil || c.mainRedis.Client == nil {
+	if c.stateRedis == nil || c.stateRedis.Client == nil {
 		return nil
 	}
 	sctx, cancel := detached(ctx, parkTimeout)
 	defer cancel()
-	return attempt.Save(sctx, c.mainRedis.Client, bookingId, attemptID, holdID(bookingData), c.now())
+	return attempt.Save(sctx, c.stateRedis.Client, bookingId, attemptID, holdID(bookingData), c.now())
 }
 
 // markUncertain persists the uncertain flag with the attempt, so a recovery
 // item reconstructed after a lost queue item keeps it
 func (c *Client) markUncertain(ctx context.Context, bookingId, attemptID string) {
-	if attemptID == "" || c.mainRedis == nil || c.mainRedis.Client == nil {
+	if attemptID == "" || c.stateRedis == nil || c.stateRedis.Client == nil {
 		return
 	}
 	sctx, cancel := detached(ctx, parkTimeout)
 	defer cancel()
-	if err := attempt.MarkUncertain(sctx, c.mainRedis.Client, bookingId, attemptID, c.now()); err != nil {
+	if err := attempt.MarkUncertain(sctx, c.stateRedis.Client, bookingId, attemptID, c.now()); err != nil {
 		c.logger.Error().Err(err).Str("bookingId", bookingId).Msg("Failed to persist the uncertain-outcome flag")
+	}
+}
+
+// markNoPay records, durably and explicitly, that this attempt never paid: the
+// only evidence the recoverer accepts for "Pay never ran"
+func (c *Client) markNoPay(ctx context.Context, bookingId, attemptID string) {
+	if attemptID == "" || c.stateRedis == nil || c.stateRedis.Client == nil {
+		return
+	}
+	sctx, cancel := detached(ctx, parkTimeout)
+	defer cancel()
+	if err := attempt.MarkNoPay(sctx, c.stateRedis.Client, bookingId, attemptID); err != nil {
+		c.logger.Error().Err(err).Str("bookingId", bookingId).Msg("Failed to record that the attempt never paid")
 	}
 }
 
 // markBooked records the KTMB booking number confirmed for the attempt: the
 // evidence recovery needs to link a ticket on our KTMB account to the attempt
 func (c *Client) markBooked(ctx context.Context, bookingId, attemptID, ktmbBookingNo string) {
-	if attemptID == "" || ktmbBookingNo == "" || c.mainRedis == nil || c.mainRedis.Client == nil {
+	if attemptID == "" || ktmbBookingNo == "" || c.stateRedis == nil || c.stateRedis.Client == nil {
 		return
 	}
 	sctx, cancel := detached(ctx, parkTimeout)
 	defer cancel()
-	if err := attempt.MarkBooked(sctx, c.mainRedis.Client, bookingId, attemptID, ktmbBookingNo); err != nil {
+	if err := attempt.MarkBooked(sctx, c.stateRedis.Client, bookingId, attemptID, ktmbBookingNo); err != nil {
 		c.logger.Error().Err(err).Str("bookingId", bookingId).Msg("Failed to record the KTMB booking number for the attempt")
 	}
 }

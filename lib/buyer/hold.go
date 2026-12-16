@@ -70,33 +70,38 @@ type guardKey struct{}
 type seatGuard struct {
 	mu     sync.Mutex
 	member string
+	owner  string // this buyer's ownership token for the guard
 }
 
 // guardHeartbeat is how often a live buyer pushes its guard's due time out, so a
 // guard only falls due when its buyer died or was cut off.
 var guardHeartbeat = 30 * time.Second
 
-// claimsKey is the hash of explicit ownership: member -> id of the drain that
-// claimed it. Ownership is a fact written by the drain's claim, never inferred
-// from clocks or scores, so a drainer whose clock disagrees with the buyer's can
-// at worst claim a guard early (the buyer then safely refuses to pay); it can
-// never leave a claimed guard looking like the buyer's own.
-func (c *Client) claimsKey() string { return c.pendingQueue() + ":claims" }
+// ownersKey is the hash of explicit, POSITIVE ownership: member -> the token of
+// the buyer that wrote the guard. The buyer may refresh or drop its guard (and so
+// proceed to Pay) only while its own token is still there; a drain's claim removes
+// it in the same script that claims the record. Ownership is therefore a fact that
+// has to be present, never inferred from a clock, a score or the absence of a claim
+// entry: if the token, the member or the whole hash is gone for any reason, Pay is
+// NOT allowed.
+func (c *Client) ownersKey() string { return c.pendingQueue() + ":owners" }
 
-// guardLiveScript runs ARGV[2] ("refresh" or "drop") on a guard member only while
-// no drain has claimed it (no entry in the claims hash). Returns 1 when it acted.
+// guardLiveScript runs ARGV[3] ("refresh" or "drop") on a guard member only while
+// the caller's owner token (ARGV[2]) is still the recorded owner and the member
+// exists. Returns 1 when it acted.
 var guardLiveScript = redis.NewScript(`
-if redis.call('HEXISTS', KEYS[2], ARGV[1]) == 1 then
+if redis.call('HGET', KEYS[2], ARGV[1]) ~= ARGV[2] then
   return 0
 end
 local s = redis.call('ZSCORE', KEYS[1], ARGV[1])
 if not s then
   return 0
 end
-if ARGV[2] == 'refresh' then
-  redis.call('ZADD', KEYS[1], ARGV[3], ARGV[1])
+if ARGV[3] == 'refresh' then
+  redis.call('ZADD', KEYS[1], ARGV[4], ARGV[1])
 else
   redis.call('ZREM', KEYS[1], ARGV[1])
+  redis.call('HDEL', KEYS[2], ARGV[1])
 end
 return 1`)
 
@@ -119,12 +124,23 @@ func (c *Client) guardSeat(ctx context.Context, tokens ktmbTokens) (context.Cont
 		c.logger.Error().Err(err).Msg("Could not write the hold guard record: a hard drain before the cleanup lands would leave the seat to expire on its own")
 		return ctx, func() {}
 	}
+	// positive ownership: the token must be durably recorded BEFORE the buy goes on
+	owner := uuid.NewString()
+	octx, ocancel := detached(ctx, cleanupWriteTimeout)
+	defer ocancel()
+	if err := c.stateRedis.Client.HSet(octx, c.ownersKey(), member, owner).Err(); err != nil {
+		c.logger.Error().Err(err).Msg("Could not record the hold guard owner: the buy proceeds but can never reach Pay")
+		g := &seatGuard{member: member} // no owner token: dropGuard(forPay) refuses
+		return context.WithValue(ctx, guardKey{}, g), func() {}
+	}
+	c.stateRedis.Client.Expire(octx, c.ownersKey(), 24*time.Hour)
+	g := &seatGuard{member: member, owner: owner}
 	hctx, stop := context.WithCancel(ctx)
-	go c.heartbeatGuard(hctx, member)
-	return context.WithValue(ctx, guardKey{}, &seatGuard{member: member}), stop
+	go c.heartbeatGuard(hctx, g)
+	return context.WithValue(ctx, guardKey{}, g), stop
 }
 
-func (c *Client) heartbeatGuard(ctx context.Context, member string) {
+func (c *Client) heartbeatGuard(ctx context.Context, g *seatGuard) {
 	tick := time.NewTicker(guardHeartbeat)
 	defer tick.Stop()
 	for {
@@ -133,7 +149,7 @@ func (c *Client) heartbeatGuard(ctx context.Context, member string) {
 			return
 		case <-tick.C:
 		}
-		owned, err := c.refreshGuard(ctx, member)
+		owned, err := c.refreshGuard(ctx, g)
 		if err == nil && !owned {
 			return // the drain claimed it: the buy no longer owns the seat
 		}
@@ -141,11 +157,14 @@ func (c *Client) heartbeatGuard(ctx context.Context, member string) {
 }
 
 // refreshGuard pushes the guard's due time out, only while no drain has claimed it
-func (c *Client) refreshGuard(ctx context.Context, member string) (bool, error) {
+func (c *Client) refreshGuard(ctx context.Context, g *seatGuard) (bool, error) {
+	if g.owner == "" {
+		return false, nil
+	}
 	rctx, cancel := detached(ctx, cleanupWriteTimeout)
 	defer cancel()
-	got, err := guardLiveScript.Run(rctx, c.mainRedis.Client, []string{c.pendingQueue(), c.claimsKey()}, member,
-		"refresh", c.now().Add(holdGuardLease).Unix()).Int()
+	got, err := guardLiveScript.Run(rctx, c.stateRedis.Client, []string{c.pendingQueue(), c.ownersKey()}, g.member,
+		g.owner, "refresh", c.now().Add(holdGuardLease).Unix()).Int()
 	return got == 1, err
 }
 
@@ -166,12 +185,17 @@ func (c *Client) dropGuard(ctx context.Context, forPay bool) error {
 	dctx, cancel := detached(ctx, cleanupWriteTimeout)
 	defer cancel()
 	if forPay {
-		got, err := guardLiveScript.Run(dctx, c.mainRedis.Client, []string{c.pendingQueue(), c.claimsKey()}, g.member, "drop", 0).Int()
+		// Pay needs the guard's ownership token to be present and still ours; a missing
+		// token, member or hash (a drain's claim, or any loss) all mean "do not pay"
+		if g.owner == "" {
+			return fmt.Errorf("no ownership of the hold guard is recorded: not paying")
+		}
+		got, err := guardLiveScript.Run(dctx, c.stateRedis.Client, []string{c.pendingQueue(), c.ownersKey()}, g.member, g.owner, "drop", 0).Int()
 		if err != nil {
 			return err
 		}
 		if got != 1 {
-			return fmt.Errorf("the hold guard was claimed by a release drain: the seat is being cancelled")
+			return fmt.Errorf("the hold guard is no longer this buyer's (claimed by a release drain, or its record is gone): not paying")
 		}
 	} else if err := c.removePending(dctx, g.member); err != nil {
 		return err
@@ -186,13 +210,13 @@ func (c *Client) dropGuard(ctx context.Context, forPay bool) error {
 // An error means ownership could not be determined: the caller must NOT touch
 // the seat, because another worker may own (and be paying with) it.
 func (c *Client) claimHold(ctx context.Context, id string) (bool, error) {
-	if c.mainRedis == nil || c.mainRedis.Client == nil {
+	if c.stateRedis == nil || c.stateRedis.Client == nil {
 		return true, nil
 	}
 	var err error
 	for i := 0; i < claimAttempts; i++ {
 		var ok bool
-		ok, err = c.mainRedis.Client.SetNX(ctx, holdKeyPrefix+id, holdClaimed, holdClaimTTL).Result()
+		ok, err = c.stateRedis.Client.SetNX(ctx, holdKeyPrefix+id, holdClaimed, holdClaimTTL).Result()
 		if err == nil {
 			return ok, nil
 		}
@@ -207,12 +231,12 @@ func (c *Client) claimHold(ctx context.Context, id string) (bool, error) {
 // finishHold moves the claim to its terminal state; it is never removed, so a
 // late duplicate stays rejected
 func (c *Client) finishHold(ctx context.Context, id string) {
-	if c.mainRedis == nil || c.mainRedis.Client == nil {
+	if c.stateRedis == nil || c.stateRedis.Client == nil {
 		return
 	}
 	fctx, cancel := detached(ctx, cleanupWriteTimeout*2)
 	defer cancel()
-	if err := c.mainRedis.Client.Set(fctx, holdKeyPrefix+id, holdDone, holdClaimTTL).Err(); err != nil {
+	if err := c.stateRedis.Client.Set(fctx, holdKeyPrefix+id, holdDone, holdClaimTTL).Err(); err != nil {
 		c.logger.Error().Err(err).Str("holdId", id).Msg("Failed to mark hold done")
 	}
 }
@@ -253,7 +277,7 @@ func (c *Client) pendingQueue() string {
 }
 
 func (c *Client) pendingEnabled() bool {
-	return c.mainRedis != nil && c.mainRedis.Client != nil && c.pendEncr != nil
+	return c.stateRedis != nil && c.stateRedis.Client != nil && c.pendEncr != nil
 }
 
 // tryRelease cancels the KTMB hold with the latest tokens, falling back to the
@@ -283,7 +307,7 @@ func (c *Client) addPending(ctx context.Context, p PendingRelease, delay time.Du
 		return "", err
 	}
 	score := float64(c.now().Add(delay).Unix())
-	if err = c.mainRedis.Client.ZAdd(ctx, c.pendingQueue(), redis.Z{Score: score, Member: enc}).Err(); err != nil {
+	if err = c.stateRedis.Client.ZAdd(ctx, c.pendingQueue(), redis.Z{Score: score, Member: enc}).Err(); err != nil {
 		return "", err
 	}
 	return enc, nil
@@ -298,9 +322,9 @@ func (c *Client) removePending(ctx context.Context, member string) error {
 
 // finishRecord removes a record and its claim entry together
 func (c *Client) finishRecord(ctx context.Context, member string) error {
-	pipe := c.mainRedis.Client.TxPipeline()
+	pipe := c.stateRedis.Client.TxPipeline()
 	pipe.ZRem(ctx, c.pendingQueue(), member)
-	pipe.HDel(ctx, c.claimsKey(), member)
+	pipe.HDel(ctx, c.ownersKey(), member)
 	_, err := pipe.Exec(ctx)
 	return err
 }
@@ -370,20 +394,17 @@ func (c *Client) recordCleanup(ctx context.Context, result string) {
 }
 
 // claimScript takes a due record: it moves its score out by the lease and
-// records WHO claimed it, only if nobody else did first (atomic, so concurrent
-// workers never both retry it, and a buyer can tell its own guard from a claimed one)
+// revokes any buyer's ownership token, only if nobody else claimed it first
+// (atomic, so concurrent workers never both retry it, and a buyer can never keep
+// treating a claimed guard as its own)
 var claimScript = redis.NewScript(`
 local s = redis.call('ZSCORE', KEYS[1], ARGV[1])
 if s and tonumber(s) <= tonumber(ARGV[2]) then
   redis.call('ZADD', KEYS[1], ARGV[3], ARGV[1])
-  redis.call('HSET', KEYS[2], ARGV[1], ARGV[4])
-  redis.call('EXPIRE', KEYS[2], 86400)
+  redis.call('HDEL', KEYS[2], ARGV[1])
   return 1
 end
 return 0`)
-
-// drainerID identifies this process's drain in the claims hash
-var drainerID = uuid.NewString()
 
 // drainPendingReleases retries every due pending release. A record is removed
 // only after KTMB confirms; a crash mid-retry leaves it to be retried after
@@ -392,7 +413,7 @@ func (c *Client) drainPendingReleases(ctx context.Context) {
 	if !c.pendingEnabled() {
 		return
 	}
-	rdb := c.mainRedis.Client
+	rdb := c.stateRedis.Client
 	now := c.now()
 	due, err := rdb.ZRangeByScore(ctx, c.pendingQueue(), &redis.ZRangeBy{Min: "-inf", Max: fmt.Sprint(now.Unix()), Count: pendingBatch}).Result()
 	if err != nil {
@@ -400,7 +421,7 @@ func (c *Client) drainPendingReleases(ctx context.Context) {
 		return
 	}
 	for _, member := range due {
-		got, e := claimScript.Run(ctx, rdb, []string{c.pendingQueue(), c.claimsKey()}, member, now.Unix(), now.Add(pendingLease).Unix(), drainerID).Int()
+		got, e := claimScript.Run(ctx, rdb, []string{c.pendingQueue(), c.ownersKey()}, member, now.Unix(), now.Add(pendingLease).Unix()).Int()
 		if e != nil || got != 1 {
 			continue
 		}

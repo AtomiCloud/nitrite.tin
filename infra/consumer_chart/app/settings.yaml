@@ -14,6 +14,16 @@ cache:
     ssl: false
     endpoints:
       0: 'zinc-streamcache-master:6379'
+  # STATE holds every key whose loss would change a seat or money decision (hold
+  # guards and ownership, pay intents and markers, attempt records, the recover
+  # queue, recycle history, the wallet-low flag). It MUST be a non-evicting,
+  # persistent instance: never the cache-mode MAIN. Password: ATOMI_CACHE__STATE__PASSWORD
+  # (secret nitrite-cache-passwords, key STATECACHE).
+  STATE:
+    password: ''
+    ssl: false
+    endpoints:
+      0: 'tin-statecache:6379'
 
 # the amount of time before the pollers and reserver stops
 buffers:

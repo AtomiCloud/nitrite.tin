@@ -37,6 +37,22 @@ var terminalStatuses = map[string]bool{
 // ProcessItem classifies and resolves one parked booking. An error return
 // means "retry later" (the caller re-queues); nil means resolved or dropped.
 func (c *Client) ProcessItem(ctx context.Context, dto lib.RecoverDto) error {
+	_, err := c.processItem(ctx, dto)
+	return err
+}
+
+// processItem is ProcessItem that also returns the item as it was RESOLVED (attempt
+// id, uncertainty): a caller that requeues it must store that, not the bare item it
+// started with, or every later pass would resolve it afresh and an exhausted park
+// would send an empty attempt id forever.
+func (c *Client) processItem(ctx context.Context, dto lib.RecoverDto) (lib.RecoverDto, error) {
+	resolved := dto
+	err := c.processInto(ctx, dto, &resolved)
+	return resolved, err
+}
+
+// processInto does the work; *out always holds the item as resolved so far
+func (c *Client) processInto(ctx context.Context, dto lib.RecoverDto, out *lib.RecoverDto) error {
 	l := c.logger.With().Ctx(ctx).Str("bookingId", dto.BookingId).Str("date", dto.Date).Str("time", dto.Time).Str("dir", dto.Direction).Logger()
 
 	booking, status, err := c.getBooking(ctx, dto.BookingId)
@@ -58,12 +74,14 @@ func (c *Client) ProcessItem(ctx context.Context, dto lib.RecoverDto) error {
 	if dto, stale = c.withZincAttempt(ctx, dto); stale {
 		return c.dropStale(ctx, l, dto, "a different live payment attempt than zinc reports")
 	}
+	*out = dto
 
 	// an item rebuilt from zinc knows nothing the buyer knew about Pay. Unless Redis
 	// positively shows the buyer never reached Pay (the attempt record exists and no
 	// pay marker was left), the outcome is treated as uncertain from the first sighting,
 	// so a lost Redis can never let a definitive scan miss recycle a possibly paid seat.
 	dto = c.assumeUncertainIfReconstructed(ctx, dto)
+	*out = dto
 
 	bookStatus := ""
 	if booking.Principal.Status != nil {
@@ -83,7 +101,7 @@ func (c *Client) ProcessItem(ctx context.Context, dto lib.RecoverDto) error {
 	if booking.Principal.BookingNo != nil && *booking.Principal.BookingNo != "" {
 		l.Error().Str("bookingNo", *booking.Principal.BookingNo).
 			Msg("Booking has a captured ticket but non-completed status (legacy corruption), parking for manual intervention")
-		return c.markManualIntervention(ctx, dto.BookingId, dto.AttemptId, bookStatus)
+		return c.parkItem(ctx, dto, bookStatus)
 	}
 
 	// a Pending booking is back in the pipeline (recycled by a previous item, or
@@ -113,7 +131,7 @@ func (c *Client) ProcessItem(ctx context.Context, dto lib.RecoverDto) error {
 	if bookStatus != "Recovering" {
 		// e.g. Pending — unexpected for a queued recover item; a human decides
 		l.Warn().Str("status", bookStatus).Msg("Unexpected status for recover item, parking for manual intervention")
-		return c.markManualIntervention(ctx, dto.BookingId, dto.AttemptId, bookStatus)
+		return c.parkItem(ctx, dto, bookStatus)
 	}
 
 	// deterministic path: the purchase is known to have succeeded
@@ -126,11 +144,11 @@ func (c *Client) ProcessItem(ctx context.Context, dto lib.RecoverDto) error {
 	target, err := time.ParseInLocation(zincDateTimeLayout, dto.Date+" "+dto.Time, c.loc)
 	if err != nil {
 		l.Error().Err(err).Msg("Failed to parse recover item date/time, parking for manual intervention")
-		return c.markManualIntervention(ctx, dto.BookingId, dto.AttemptId, bookStatus)
+		return c.parkItem(ctx, dto, bookStatus)
 	}
 	if target.Before(time.Now().In(c.loc)) {
 		l.Warn().Msg("Departure already passed, cannot verify against KTMB, parking for manual intervention")
-		return c.markManualIntervention(ctx, dto.BookingId, dto.AttemptId, bookStatus)
+		return c.parkItem(ctx, dto, bookStatus)
 	}
 
 	matches, scanErr := c.scanOurAccountAll(ctx, target, dto.Direction, dto.PassportNumber)
@@ -226,7 +244,7 @@ func (c *Client) resolveFound(ctx context.Context, l zerolog.Logger, dto lib.Rec
 				// attempt, and completing would capture the wrong authorisation
 				l.Error().Str("ktmbBookingNo", m.BookingNo).Str("attemptId", dto.AttemptId).
 					Msg("No evidence links this live ticket to the booking's current card attempt, parking for manual intervention")
-				return c.markManualIntervention(ctx, dto.BookingId, dto.AttemptId, "Recovering")
+				return c.parkItem(ctx, dto, "Recovering")
 			}
 			l.Info().Str("ktmbBookingNo", m.BookingNo).Str("ktmbTicketNo", m.TicketNo).Msg("Found uncaptured ticket on our KTMB account, force completing")
 			return c.completeBooking(ctx, dto.BookingId, m.BookingNo, m.TicketNo, dto.AttemptId, pdf)
@@ -789,16 +807,44 @@ func (c *Client) markDuplicate(ctx context.Context, bookingId, attemptId string)
 // status the decision was made in: zinc re-checks it inside the transition's own
 // transaction, so a concurrent recycle (which keeps the attempt id current) can
 // never have its freshly queued Pending booking parked by an older decision. A
-// refusal for that reason drops the item: the sweep re-derives from zinc.
+// stale_status refusal drops the item: the sweep re-derives from zinc.
 func (c *Client) markManualIntervention(ctx context.Context, bookingId, attemptId, expectedStatus string) error {
-	err := c.guarded(ctx, bookingId, "manual-intervention", attemptId, func(ctx context.Context, version string, id uuid.UUID, eds ...zinc.RequestEditorFn) (*http.Response, error) {
+	_, err := c.manualIntervention(ctx, bookingId, attemptId, expectedStatus)
+	return err
+}
+
+// manualIntervention is markManualIntervention that tells whether zinc refused
+// because the booking is no longer in expectedStatus (changed=true, nothing moved)
+func (c *Client) manualIntervention(ctx context.Context, bookingId, attemptId, expectedStatus string) (changed bool, err error) {
+	err = c.guarded(ctx, bookingId, "manual-intervention", attemptId, func(ctx context.Context, version string, id uuid.UUID, eds ...zinc.RequestEditorFn) (*http.Response, error) {
 		return c.zinc.PostApiVVersionBookingManualInterventionId(ctx, version, id, append(eds, zinc.WithExpectedStatus(expectedStatus))...)
 	})
 	if errors.Is(err, errStateChanged) {
-		c.logger.Warn().Ctx(ctx).Str("bookingId", bookingId).Str("expectedStatus", expectedStatus).Msg("Manual intervention refused: the booking is no longer in the status this decision was made in, dropping recover item")
-		return nil
+		c.logger.Warn().Ctx(ctx).Str("bookingId", bookingId).Str("expectedStatus", expectedStatus).Msg("Manual intervention refused: the booking is no longer in the status this decision was made in")
+		return true, nil
 	}
-	return err
+	return false, err
+}
+
+// provenTicket: the item carries KTMB booking AND ticket numbers: the ticket is KNOWN to exist
+func provenTicket(dto lib.RecoverDto) bool { return dto.BookingNo != "" && dto.TicketNo != "" }
+
+// errProvenTicketNotParked: a stale_status refusal of an item that carries a
+// proven ticket. The item must NOT be dropped (it is the only proof the ticket
+// exists): it is retried, which re-reads the booking and decides again.
+var errProvenTicketNotParked = errors.New("booking moved before the proven ticket could be parked, retrying with a fresh read")
+
+// parkItem is markManualIntervention for an item: it never lets a stale_status
+// refusal consume an item that carries a proven ticket
+func (c *Client) parkItem(ctx context.Context, dto lib.RecoverDto, expectedStatus string) error {
+	changed, err := c.manualIntervention(ctx, dto.BookingId, dto.AttemptId, expectedStatus)
+	if err != nil {
+		return err
+	}
+	if changed && provenTicket(dto) {
+		return errProvenTicketNotParked
+	}
+	return nil
 }
 
 // errStateChanged: zinc refused a transition because the booking is not in the status the caller expected
@@ -836,10 +882,10 @@ func (c *Client) postStatus(ctx context.Context, bookingId, name string,
 // durable attempt store when the record does not carry them (a lost queue item
 // reconstructed from zinc)
 func (c *Client) withAttempt(ctx context.Context, dto lib.RecoverDto) lib.RecoverDto {
-	if c.mainRedis == nil || c.mainRedis.Client == nil {
+	if c.stateRedis == nil || c.stateRedis.Client == nil {
 		return dto
 	}
-	rec, ok, err := attempt.Get(ctx, c.mainRedis.Client, dto.BookingId, dto.AttemptId)
+	rec, ok, err := attempt.Get(ctx, c.stateRedis.Client, dto.BookingId, dto.AttemptId)
 	if err != nil {
 		c.logger.Error().Err(err).Str("bookingId", dto.BookingId).Msg("Failed to read the stored payment attempt")
 		return dto
@@ -854,7 +900,7 @@ func (c *Client) withAttempt(ctx context.Context, dto lib.RecoverDto) lib.Recove
 	// the buyer's pay marker, written before KTMB Pay, covers wallet bookings and a
 	// failed attempt-record write: a rebuilt item still knows when Pay began
 	if !dto.Uncertain {
-		if at, found, perr := payintent.At(ctx, c.mainRedis.Client, dto.BookingId, dto.AttemptId); perr != nil {
+		if at, found, perr := payintent.At(ctx, c.stateRedis.Client, dto.BookingId, dto.AttemptId); perr != nil {
 			c.logger.Error().Err(perr).Str("bookingId", dto.BookingId).Msg("Failed to read the pay marker")
 		} else if found {
 			dto.Uncertain = true
@@ -878,10 +924,10 @@ func recycledKey(bookingId, attemptId string) string {
 // markRecycled records that this attempt was just recycled to Pending, so a
 // duplicated or delayed item for it is recognised as consumed. Best effort.
 func (c *Client) markRecycled(ctx context.Context, bookingId, attemptId string) {
-	if c.mainRedis == nil || c.mainRedis.Client == nil {
+	if c.stateRedis == nil || c.stateRedis.Client == nil {
 		return
 	}
-	if err := c.mainRedis.Client.Set(ctx, recycledKey(bookingId, attemptId), time.Now().UTC().Format(time.RFC3339), recycledTTL).Err(); err != nil {
+	if err := c.stateRedis.Client.Set(ctx, recycledKey(bookingId, attemptId), time.Now().UTC().Format(time.RFC3339), recycledTTL).Err(); err != nil {
 		c.logger.Warn().Err(err).Str("bookingId", bookingId).Msg("Failed to record the recycle")
 	}
 }
@@ -890,10 +936,10 @@ func (c *Client) markRecycled(ctx context.Context, bookingId, attemptId string) 
 // recycled. A card item is matched by its attempt. A wallet item has no attempt:
 // it is consumed only when its Pay began before the recycle (a later Pay is a new episode).
 func (c *Client) wasRecycled(ctx context.Context, dto lib.RecoverDto) bool {
-	if c.mainRedis == nil || c.mainRedis.Client == nil {
+	if c.stateRedis == nil || c.stateRedis.Client == nil {
 		return false
 	}
-	raw, err := c.mainRedis.Client.Get(ctx, recycledKey(dto.BookingId, dto.AttemptId)).Result()
+	raw, err := c.stateRedis.Client.Get(ctx, recycledKey(dto.BookingId, dto.AttemptId)).Result()
 	if err != nil {
 		return false
 	}
@@ -913,10 +959,10 @@ func (c *Client) attemptOwns(ctx context.Context, dto lib.RecoverDto, ktmbBookin
 	if dto.AttemptId == "" {
 		return true
 	}
-	if c.mainRedis == nil || c.mainRedis.Client == nil {
+	if c.stateRedis == nil || c.stateRedis.Client == nil {
 		return false
 	}
-	rec, ok, err := attempt.Get(ctx, c.mainRedis.Client, dto.BookingId, dto.AttemptId)
+	rec, ok, err := attempt.Get(ctx, c.stateRedis.Client, dto.BookingId, dto.AttemptId)
 	return err == nil && ok && rec.KtmbBookingNo != "" && rec.KtmbBookingNo == ktmbBookingNo
 }
 
@@ -1005,8 +1051,8 @@ func (c *Client) withZincAttempt(ctx context.Context, dto lib.RecoverDto) (lib.R
 // sight so the grace window runs from then, instead of restarting at every sweep.
 func (c *Client) firstUncertainAt(ctx context.Context, bookingId, attemptId string) string {
 	now := time.Now().UTC()
-	if c.mainRedis != nil && c.mainRedis.Client != nil {
-		at, err := payintent.SetIfAbsent(ctx, c.mainRedis.Client, bookingId, attemptId, now)
+	if c.stateRedis != nil && c.stateRedis.Client != nil {
+		at, err := payintent.SetIfAbsent(ctx, c.stateRedis.Client, bookingId, attemptId, now)
 		if err == nil {
 			return at.UTC().Format(time.RFC3339)
 		}
@@ -1015,29 +1061,30 @@ func (c *Client) firstUncertainAt(ctx context.Context, bookingId, attemptId stri
 	return now.Format(time.RFC3339)
 }
 
-// neverReachedPay is positive evidence that the buyer did not get to KTMB Pay
-// for this card booking: its attempt record survives (so Redis was not lost) and
-// the pay marker, written before every Pay, is absent. A wallet item has no
-// attempt record, so it can never prove this.
+// neverReachedPay is POSITIVE evidence that the buyer did not get to KTMB Pay for
+// this card attempt: the buyer's explicit NoPay record is there, and no pay marker
+// was left. Missing evidence is never evidence of absence (a lost marker, outbox or
+// attempt record all look the same as "never paid"), so anything less is uncertain.
+// A wallet item has no attempt record, so it can never prove this.
 func (c *Client) neverReachedPay(ctx context.Context, dto lib.RecoverDto) bool {
-	if dto.AttemptId == "" || c.mainRedis == nil || c.mainRedis.Client == nil {
+	if dto.AttemptId == "" || c.stateRedis == nil || c.stateRedis.Client == nil {
 		return false
 	}
-	if _, found, err := payintent.At(ctx, c.mainRedis.Client, dto.BookingId, dto.AttemptId); err != nil || found {
+	if _, found, err := payintent.At(ctx, c.stateRedis.Client, dto.BookingId, dto.AttemptId); err != nil || found {
 		return false
 	}
-	_, ok, err := attempt.Get(ctx, c.mainRedis.Client, dto.BookingId, dto.AttemptId)
-	return err == nil && ok
+	rec, ok, err := attempt.Get(ctx, c.stateRedis.Client, dto.BookingId, dto.AttemptId)
+	return err == nil && ok && rec.NoPay
 }
 
 // staleAttempt reports whether the item belongs to an attempt that is no longer
 // the booking's current one: acting on it (Buying -> Recovering, recycle,
 // complete) could mutate a newer live attempt, so such items are dropped
 func (c *Client) staleAttempt(ctx context.Context, dto lib.RecoverDto) bool {
-	if dto.AttemptId == "" || c.mainRedis == nil || c.mainRedis.Client == nil {
+	if dto.AttemptId == "" || c.stateRedis == nil || c.stateRedis.Client == nil {
 		return false
 	}
-	cur, err := c.mainRedis.Client.HGet(ctx, "attempt:"+dto.BookingId, "current").Result()
+	cur, err := c.stateRedis.Client.HGet(ctx, "attempt:"+dto.BookingId, "current").Result()
 	if err != nil || cur == "" {
 		return false
 	}

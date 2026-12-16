@@ -82,10 +82,10 @@ func (h *revertHarness) client(t *testing.T) *Client {
 	rc := redis.NewClient(&redis.Options{Addr: h.mr.Addr()})
 	l := zerolog.Nop()
 	return &Client{
-		zinc:      zc,
-		logger:    &l,
-		mainRedis: &otelredis.OtelRedis{Client: rc},
-		buyerCfg:  config.BuyerConfig{ParkRetries: 2, WalletLowHoldMinutes: 30},
+		zinc:       zc,
+		logger:     &l,
+		stateRedis: &otelredis.OtelRedis{Client: rc},
+		buyerCfg:   config.BuyerConfig{ParkRetries: 2, WalletLowHoldMinutes: 30},
 		releaseFn: func(_ context.Context, _, bookingData string) error {
 			h.record("release:" + bookingData)
 			if h.refuse[bookingData] {

@@ -77,12 +77,12 @@ func (c *Client) beginPayIntent(ctx context.Context, id openapi_types.UUID, dire
 	}
 	wctx, cancel := detached(ctx, cleanupWriteTimeout*2)
 	defer cancel()
-	if err := payintent.Begin(wctx, c.mainRedis.Client, c.payIntentQueue(), enc, id.String(), attemptID, at, payIntentLease); err != nil {
+	if err := payintent.Begin(wctx, c.stateRedis.Client, c.payIntentQueue(), enc, id.String(), attemptID, at, payIntentLease); err != nil {
 		return nil, err
 	}
 	in := &payIntent{member: enc, attemptID: attemptID, at: at}
 	if err := c.dropGuard(ctx, true); err != nil {
-		_ = payintent.Clean(wctx, c.mainRedis.Client, c.payIntentQueue(), enc, id.String(), attemptID, at)
+		_ = payintent.Clean(wctx, c.stateRedis.Client, c.payIntentQueue(), enc, id.String(), attemptID, at)
 		return nil, err
 	}
 	return in, nil
@@ -95,7 +95,7 @@ func (c *Client) cleanPayIntent(ctx context.Context, in *payIntent, id openapi_t
 	}
 	dctx, cancel := detached(ctx, cleanupWriteTimeout*2)
 	defer cancel()
-	if err := payintent.Clean(dctx, c.mainRedis.Client, c.payIntentQueue(), in.member, id.String(), in.attemptID, in.at); err != nil {
+	if err := payintent.Clean(dctx, c.stateRedis.Client, c.payIntentQueue(), in.member, id.String(), in.attemptID, in.at); err != nil {
 		c.logger.Warn().Err(err).Str("bookingId", id.String()).Msg("Failed to withdraw the pay intent (a drain promotes it to an uncertain recover record)")
 	}
 }
@@ -108,7 +108,7 @@ func (c *Client) finishPayIntent(ctx context.Context, in *payIntent, id openapi_
 	}
 	dctx, cancel := detached(ctx, cleanupWriteTimeout*2)
 	defer cancel()
-	if err := payintent.Done(dctx, c.mainRedis.Client, c.payIntentQueue(), in.member); err != nil {
+	if err := payintent.Done(dctx, c.stateRedis.Client, c.payIntentQueue(), in.member); err != nil {
 		c.logger.Warn().Err(err).Str("bookingId", id.String()).Msg("Failed to clear the pay intent (a drain promotes a duplicate recover record, which the recoverer ignores)")
 	}
 }
@@ -122,7 +122,7 @@ func (c *Client) drainPayIntents(ctx context.Context) {
 	if !c.payIntentsEnabled() {
 		return
 	}
-	rdb := c.mainRedis.Client
+	rdb := c.stateRedis.Client
 	now := c.now()
 	due, err := payintent.Due(ctx, rdb, c.payIntentQueue(), now, payIntentBatch)
 	if err != nil {

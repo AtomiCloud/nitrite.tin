@@ -20,7 +20,7 @@ func withRedis(t *testing.T, c *Client) *redis.Client {
 	t.Helper()
 	mr := miniredis.RunT(t)
 	rc := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	c.mainRedis = &otelredis.OtelRedis{Client: rc}
+	c.stateRedis = &otelredis.OtelRedis{Client: rc}
 	return rc
 }
 

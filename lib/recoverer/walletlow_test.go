@@ -79,7 +79,7 @@ func TestHoldFollowsTheSharedRedisFlag(t *testing.T) {
 	stub := &zincStub{t: t, recycleStatus: http.StatusConflict}
 	c, closeSrv := conflictClient(t, stub)
 	defer closeSrv()
-	c.mainRedis = &otelredis.OtelRedis{Client: rc}
+	c.stateRedis = &otelredis.OtelRedis{Client: rc}
 	ctx := context.Background()
 
 	if c.holdForWallet(ctx) {
@@ -105,7 +105,7 @@ func TestHoldOnRedisErrorIsCautious(t *testing.T) {
 	rc := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	mr.Close()
 	l := zerolog.Nop()
-	c := &Client{logger: &l, mainRedis: &otelredis.OtelRedis{Client: rc}}
+	c := &Client{logger: &l, stateRedis: &otelredis.OtelRedis{Client: rc}}
 	if !c.holdForWallet(context.Background()) {
 		t.Error("a redis error must read as held")
 	}
