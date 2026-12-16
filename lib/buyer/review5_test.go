@@ -63,7 +63,7 @@ func TestCleanupSupersedesTheGuardWithItsOwnRecord(t *testing.T) {
 	w := newWorld(t)
 	w.cancelStatus = false
 	c := w.client(config.BuyerConfig{})
-	ctx := c.guardSeat(context.Background(), ktmbTokens{"ud", "bd"})
+	ctx, _ := c.guardSeat(context.Background(), ktmbTokens{"ud", "bd"})
 	if w.pending() != 1 {
 		t.Fatalf("guard missing: %d", w.pending())
 	}
@@ -74,7 +74,7 @@ func TestCleanupSupersedesTheGuardWithItsOwnRecord(t *testing.T) {
 	// a confirmed release leaves nothing at all
 	w2 := newWorld(t)
 	c2 := w2.client(config.BuyerConfig{})
-	ctx2 := c2.guardSeat(context.Background(), ktmbTokens{"ud", "bd"})
+	ctx2, _ := c2.guardSeat(context.Background(), ktmbTokens{"ud", "bd"})
 	c2.cleanupSeat(ctx2, "test", ktmbTokens{"ud", "bd"}, ktmbTokens{"ud", "bd"})
 	if w2.pending() != 0 {
 		t.Fatalf("confirmed release must clear guard and record, got %d", w2.pending())

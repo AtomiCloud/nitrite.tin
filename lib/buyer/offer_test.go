@@ -1,6 +1,7 @@
 package buyer
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -65,10 +66,12 @@ type world struct {
 	payMode      string // "ok" | "http500" | "refuse"
 	cancelStatus bool   // KTMB Cancel answers HTTP 200 with this status
 
-	events []string
-	clock  time.Time
-	mr     *miniredis.Miniredis
-	rc     *redis.Client
+	passengerMsg string        // KTMB message of a refused SetPassenger (default "m")
+	logBuf       *bytes.Buffer // when set, the client logs here
+	events       []string
+	clock        time.Time
+	mr           *miniredis.Miniredis
+	rc           *redis.Client
 }
 
 func newWorld(t *testing.T) *world {
@@ -240,7 +243,11 @@ func (w *world) ktmbHandler() http.Handler {
 		w.rec("ktmb:" + step + ":" + body.BookingData)
 		rw.Header().Set("Content-Type", "application/json")
 		out := func(status bool, data any) {
-			_ = json.NewEncoder(rw).Encode(map[string]any{"status": status, "messages": []string{"m"}, "data": data})
+			msg := "m"
+			if step == "UpdatePassenger" && w.passengerMsg != "" {
+				msg = w.passengerMsg
+			}
+			_ = json.NewEncoder(rw).Encode(map[string]any{"status": status, "messages": []string{msg}, "data": data})
 		}
 		switch step {
 		case "GetBookingForUpdate":
@@ -278,6 +285,9 @@ func (w *world) client(cfg config.BuyerConfig) *Client {
 		w.t.Fatal(err)
 	}
 	l := zerolog.Nop()
+	if w.logBuf != nil {
+		l = zerolog.New(w.logBuf)
+	}
 	k := ktmb.New(context.Background(), ks.URL, ks.URL, "sig", &l, nil, ktmb.WarmConfig{})
 	b := NewBuyer(k, &l, "+10000000000", 0, nil, nil, true)
 	c := &Client{

@@ -3,6 +3,7 @@ package recoverer
 import (
 	"context"
 	"fmt"
+	"github.com/AtomiCloud/nitrite.tin/lib"
 	"strings"
 	"time"
 
@@ -269,7 +270,7 @@ func (c *Client) listPage(ctx context.Context, userData string, page int64) (ktm
 		return ktmb.TicketListRes{}, err
 	}
 	if !res.Status {
-		return ktmb.TicketListRes{}, fmt.Errorf("failed to list tickets (page %d): %+v", page, res.Messages)
+		return ktmb.TicketListRes{}, fmt.Errorf("failed to list tickets (page %d): %+v", page, lib.RedactMessages(res.Messages))
 	}
 	return res.Data, nil
 }

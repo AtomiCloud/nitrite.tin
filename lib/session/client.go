@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"errors"
+	"github.com/AtomiCloud/nitrite.tin/lib"
 	"strings"
 	"time"
 
@@ -74,8 +75,8 @@ func (s *Session) Login(ctx context.Context, email, password string) (string, er
 		return "", err
 	}
 	if !login.Status {
-		s.logger.Error().Strs("errors", login.Messages).Msg("Failed to login")
-		return "", errors.New(strings.Join(login.Messages, ", "))
+		s.logger.Error().Strs("errors", lib.RedactMessages(login.Messages)).Msg("Failed to login")
+		return "", errors.New(strings.Join(lib.RedactMessages(login.Messages), ", "))
 	}
 	l.Info().Msg("Successfully logged in. Encrypting login session token...")
 	token := login.Data.UserData

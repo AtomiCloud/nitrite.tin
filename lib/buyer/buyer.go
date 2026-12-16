@@ -3,6 +3,7 @@ package buyer
 import (
 	"context"
 	"fmt"
+	"github.com/AtomiCloud/nitrite.tin/lib"
 	"github.com/AtomiCloud/nitrite.tin/lib/ktmb"
 	"github.com/rs/zerolog"
 	"strings"
@@ -59,8 +60,8 @@ func (c *Buyer) Buy(ctx context.Context, userData, bookingData string, p Passeng
 	}
 
 	if !start.Status {
-		e := fmt.Errorf("failed to start booking process: %+v", start.Messages)
-		c.logger.Error().Err(e).Strs("errors", start.Messages).Msg("Failed to start booking process")
+		e := fmt.Errorf("failed to start booking process: %+v", lib.RedactMessages(start.Messages))
+		c.logger.Error().Err(e).Strs("errors", lib.RedactMessages(start.Messages)).Msg("Failed to start booking process")
 		return PurchaseResult{}, &PrePayError{Cause: e, Tokens: orig}
 	}
 	// the freshest tokens KTMB has issued for this hold, used to cancel it on any pre-payment failure
@@ -75,7 +76,7 @@ func (c *Buyer) Buy(ctx context.Context, userData, bookingData string, p Passeng
 
 	if len(start.Data.Passengers) == 0 {
 		// pre-payment: no money moved yet, so a plain error (retry) is safe
-		e := fmt.Errorf("book start response carries no passengers: %+v", start.Messages)
+		e := fmt.Errorf("book start response carries no passengers: %+v", lib.RedactMessages(start.Messages))
 		c.logger.Error().Err(e).Msg("Malformed book start response")
 		return PurchaseResult{}, &PrePayError{Cause: e, Tokens: latest}
 	}
@@ -113,11 +114,11 @@ func (c *Buyer) Buy(ctx context.Context, userData, bookingData string, p Passeng
 	if !passenger.Status {
 		if matchesConflict(c.conflictPatterns, passenger.Messages) {
 			e := &ConflictError{Messages: passenger.Messages}
-			c.logger.Error().Err(e).Strs("errors", passenger.Messages).Str("date", date).Str("time", t).Str("dir", direction).Msg("Passenger conflict detected (duplicate passport)")
+			c.logger.Error().Err(e).Strs("errors", lib.RedactMessages(passenger.Messages)).Str("date", date).Str("time", t).Str("dir", direction).Msg("Passenger conflict detected (duplicate passport)")
 			return PurchaseResult{}, e
 		}
-		e := fmt.Errorf("failed to set passenger: %+v", passenger.Messages)
-		c.logger.Error().Err(e).Strs("errors", passenger.Messages).Str("date", date).Str("time", t).Str("dir", direction).Msg("Failed to set passenger")
+		e := fmt.Errorf("failed to set passenger: %+v", lib.RedactMessages(passenger.Messages))
+		c.logger.Error().Err(e).Strs("errors", lib.RedactMessages(passenger.Messages)).Str("date", date).Str("time", t).Str("dir", direction).Msg("Failed to set passenger")
 		return PurchaseResult{}, &PrePayError{Cause: e, Tokens: latest}
 	}
 
@@ -135,7 +136,7 @@ func (c *Buyer) Buy(ctx context.Context, userData, bookingData string, p Passeng
 	// released and the booking reverted to Pending (RevertError) so nothing is
 	// left held at KTMB.
 	if !c.payEnabled {
-		e := &RevertError{Messages: []string{"buyer.payEnabled is false: refusing to call KTMB Pay"}, UserData: ud2, BookingData: bd2}
+		e := &RevertError{Messages: []string{"buyer.payEnabled is false: refusing to call KTMB Pay"}, UserData: ud2, BookingData: bd2, Fenced: true}
 		c.logger.Warn().Str("date", date).Str("time", t).Str("dir", direction).Msg("buyer.payEnabled is false: KTMB Pay refused (reservation will be released)")
 		return PurchaseResult{}, e
 	}
@@ -159,11 +160,11 @@ func (c *Buyer) Buy(ctx context.Context, userData, bookingData string, p Passeng
 	if !pay.Status {
 		if matchesConflict(c.revertPatterns, pay.Messages) {
 			e := &RevertError{Messages: pay.Messages, UserData: ud2, BookingData: bd2}
-			c.logger.Warn().Err(e).Strs("errors", pay.Messages).Str("date", date).Str("time", t).Str("dir", direction).Msg("Transient pay failure with no ticket bought (revertable)")
+			c.logger.Warn().Err(e).Strs("errors", lib.RedactMessages(pay.Messages)).Str("date", date).Str("time", t).Str("dir", direction).Msg("Transient pay failure with no ticket bought (revertable)")
 			return PurchaseResult{}, e
 		}
-		e := fmt.Errorf("failed to pay: %+v", pay.Messages)
-		c.logger.Error().Err(e).Strs("errors", pay.Messages).Msg("Failed to pay")
+		e := fmt.Errorf("failed to pay: %+v", lib.RedactMessages(pay.Messages))
+		c.logger.Error().Err(e).Strs("errors", lib.RedactMessages(pay.Messages)).Msg("Failed to pay")
 		return PurchaseResult{}, &UncertainError{Stage: "pay", Cause: e}
 	}
 
@@ -179,8 +180,8 @@ func (c *Buyer) Buy(ctx context.Context, userData, bookingData string, p Passeng
 		return PurchaseResult{}, &UncertainError{Stage: "complete", Cause: err}
 	}
 	if !complete.Status {
-		e := fmt.Errorf("failed to complete: %+v", complete.Messages)
-		c.logger.Error().Err(e).Strs("errors", complete.Messages).Msg("Failed to complete")
+		e := fmt.Errorf("failed to complete: %+v", lib.RedactMessages(complete.Messages))
+		c.logger.Error().Err(e).Strs("errors", lib.RedactMessages(complete.Messages)).Msg("Failed to complete")
 		return PurchaseResult{}, &UncertainError{Stage: "complete", Cause: e}
 	}
 

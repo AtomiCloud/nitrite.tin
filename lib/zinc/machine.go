@@ -102,6 +102,21 @@ func WithAttemptId(attemptId string) RequestEditorFn {
 	}
 }
 
+// WithExpectedStatus sends expectedStatus (zinc PR 18 contract): the booking must
+// still be in that status inside the transition's own transaction, else zinc
+// refuses and changes nothing. Sends nothing for an empty status.
+func WithExpectedStatus(status string) RequestEditorFn {
+	return func(_ context.Context, req *http.Request) error {
+		if status == "" {
+			return nil
+		}
+		q := req.URL.Query()
+		q.Set("expectedStatus", status)
+		req.URL.RawQuery = q.Encode()
+		return nil
+	}
+}
+
 // IsStaleAttempt reports whether a zinc answer is the 409 stale_attempt card problem
 func IsStaleAttempt(status int, body []byte) bool {
 	if status != http.StatusConflict {

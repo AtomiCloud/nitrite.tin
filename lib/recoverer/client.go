@@ -3,6 +3,7 @@ package recoverer
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -197,8 +198,7 @@ func (c *Client) Drain(ctx context.Context) (map[string]bool, error) {
 			c.logger.Info().Ctx(ctx).Str("bookingId", dto.BookingId).Int("attempts", dto.Attempts).Msg("Processing recover item")
 			pErr := c.ProcessItem(ctx, dto)
 			if pErr != nil {
-				c.logger.Error().Ctx(ctx).Err(pErr).Str("bookingId", dto.BookingId).Msg("Failed to process recover item, requeueing")
-				c.requeue(ctx, dto)
+				c.requeueAfter(ctx, dto, pErr, "Failed to process recover item, requeueing")
 			}
 			return nil
 		})
@@ -265,8 +265,7 @@ func (c *Client) Sweep(ctx context.Context, skip map[string]bool) error {
 			// repeated failures escalate to RequireManualIntervention (§5.7)
 			// instead of silently retrying every sweep forever. The live queue
 			// item also makes the next cycle's drain (not the sweep) retry it.
-			c.logger.Error().Ctx(ctx).Err(err).Str("bookingId", dto.BookingId).Msg("Sweep failed to process recovering booking, requeueing with attempt count")
-			c.requeue(ctx, dto)
+			c.requeueAfter(ctx, dto, err, "Sweep failed to process recovering booking, requeueing with attempt count")
 		}
 	}
 	return nil
@@ -329,14 +328,32 @@ func (c *Client) queuedBookingIds(ctx context.Context) (map[string]bool, error) 
 	return ids, nil
 }
 
+// requeueAfter requeues an item whose processing returned err. An item that is
+// only waiting out the uncertain-payment grace keeps its attempt count: waiting
+// is not a failure and must never run its budget out into manual intervention.
+func (c *Client) requeueAfter(ctx context.Context, dto lib.RecoverDto, err error, msg string) {
+	var wait *uncertainWaitError
+	if errors.As(err, &wait) {
+		c.logger.Info().Ctx(ctx).Str("bookingId", dto.BookingId).Str("uncertainSince", wait.since).Msg("Payment outcome uncertain, item waits out the grace without spending an attempt")
+		c.requeueItem(ctx, dto, false)
+		return
+	}
+	c.logger.Error().Ctx(ctx).Err(err).Str("bookingId", dto.BookingId).Msg(msg)
+	c.requeue(ctx, dto)
+}
+
 // requeue pushes the item back with an incremented attempt counter; past the
 // cap the booking is parked as RequireManualIntervention instead
-func (c *Client) requeue(ctx context.Context, dto lib.RecoverDto) {
-	dto.Attempts++
-	if dto.Attempts >= c.config.MaxAttempts {
+func (c *Client) requeue(ctx context.Context, dto lib.RecoverDto) { c.requeueItem(ctx, dto, true) }
+
+func (c *Client) requeueItem(ctx context.Context, dto lib.RecoverDto, countAttempt bool) {
+	if countAttempt {
+		dto.Attempts++
+	}
+	if countAttempt && dto.Attempts >= c.config.MaxAttempts {
 		c.logger.Error().Ctx(ctx).Str("bookingId", dto.BookingId).Int("attempts", dto.Attempts).
 			Msg("Recover item exceeded max attempts, parking for manual intervention")
-		if err := c.markManualIntervention(ctx, dto.BookingId, dto.AttemptId); err != nil {
+		if err := c.markManualIntervention(ctx, dto.BookingId, dto.AttemptId, ""); err != nil {
 			// keep it on the queue rather than lose it
 			c.logger.Error().Ctx(ctx).Err(err).Str("bookingId", dto.BookingId).Msg("Failed to park exhausted item, re-queueing anyway")
 		} else {

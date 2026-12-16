@@ -60,7 +60,7 @@ func TestManualAndDuplicateCarryAttemptAndDropWhenStale(t *testing.T) {
 	c, closeSrv := conflictClient(t, stub)
 	defer closeSrv()
 	ctx := context.Background()
-	if err := c.markManualIntervention(ctx, testBookingId, attemptA); err != nil {
+	if err := c.markManualIntervention(ctx, testBookingId, attemptA, "Recovering"); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.markDuplicate(ctx, testBookingId, attemptA); err != nil {
@@ -71,7 +71,7 @@ func TestManualAndDuplicateCarryAttemptAndDropWhenStale(t *testing.T) {
 	}
 	// wallet sends none
 	stub.gotAttempt = nil
-	_ = c.markManualIntervention(ctx, testBookingId, "")
+	_ = c.markManualIntervention(ctx, testBookingId, "", "Recovering")
 	if len(stub.gotAttempt) != 1 || stub.gotAttempt[0] != "" {
 		t.Fatalf("wallet sends no attempt: %v", stub.gotAttempt)
 	}

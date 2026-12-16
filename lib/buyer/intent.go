@@ -79,7 +79,7 @@ func (c *Client) beginPayIntent(ctx context.Context, id openapi_types.UUID, dire
 		return nil, err
 	}
 	in := &payIntent{member: enc}
-	if err := c.dropGuard(ctx); err != nil {
+	if err := c.dropGuard(ctx, true); err != nil {
 		_ = payintent.Clean(wctx, c.mainRedis.Client, c.payIntentQueue(), enc, id.String())
 		return nil, err
 	}

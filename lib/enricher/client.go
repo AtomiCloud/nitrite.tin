@@ -3,6 +3,7 @@ package enricher
 import (
 	"context"
 	"fmt"
+	"github.com/AtomiCloud/nitrite.tin/lib"
 	"github.com/AtomiCloud/nitrite.tin/lib/ktmb"
 	"github.com/AtomiCloud/nitrite.tin/lib/session"
 	"github.com/rs/zerolog"
@@ -42,8 +43,8 @@ func (c *Client) FindContext(ctx context.Context, userData, dir string, date str
 		return FindRes{}, err
 	}
 	if !all.Status {
-		c.logger.Error().Strs("errors", all.Messages).Msg("Failed to get all station")
-		return FindRes{}, fmt.Errorf("failed to get all station: %v", all.Messages)
+		c.logger.Error().Strs("errors", lib.RedactMessages(all.Messages)).Msg("Failed to get all station")
+		return FindRes{}, fmt.Errorf("failed to get all station: %v", lib.RedactMessages(all.Messages))
 	}
 
 	jId := "37500"
@@ -88,8 +89,8 @@ func (c *Client) FindContext(ctx context.Context, userData, dir string, date str
 	}
 
 	if !stations.Status {
-		c.logger.Error().Strs("errors", stations.Messages).Msg("Failed to search station")
-		return FindRes{}, fmt.Errorf("failed to search station: %v", stations.Messages)
+		c.logger.Error().Strs("errors", lib.RedactMessages(stations.Messages)).Msg("Failed to search station")
+		return FindRes{}, fmt.Errorf("failed to search station: %v", lib.RedactMessages(stations.Messages))
 	}
 
 	if err := sleepContext(ctx, 2*ti.Second); err != nil {
@@ -102,8 +103,8 @@ func (c *Client) FindContext(ctx context.Context, userData, dir string, date str
 	}
 
 	if !trip.Status {
-		c.logger.Error().Strs("errors", trip.Messages).Msg("Failed to get trips")
-		return FindRes{}, fmt.Errorf("failed to get trips: %v", trip.Messages)
+		c.logger.Error().Strs("errors", lib.RedactMessages(trip.Messages)).Msg("Failed to get trips")
+		return FindRes{}, fmt.Errorf("failed to get trips: %v", lib.RedactMessages(trip.Messages))
 	}
 
 	td := ""

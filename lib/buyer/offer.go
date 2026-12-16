@@ -153,7 +153,7 @@ func (c *Client) getReserve(ctx context.Context, direction, date, t string, offe
 		return data, false, fmt.Errorf("reserve lookup answered status %d", resp.StatusCode)
 	}
 	if er := json.Unmarshal(content, &data); er != nil {
-		c.logger.Error().Err(er).Str("content", string(content)).Msg("Failed to decode response from CDC endpoint")
+		c.logger.Error().Err(er).Int("bytes", len(content)).Msg("Failed to decode response from CDC endpoint")
 		return data, false, er
 	}
 	return data, true, nil

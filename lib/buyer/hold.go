@@ -71,12 +71,35 @@ type seatGuard struct {
 	member string
 }
 
+// guardHeartbeat is how often a live buyer pushes its guard's due time out. Its
+// lease (holdGuardLease) minus the drain's claim lease (pendingLease) must exceed
+// it, so a live guard always scores above now+pendingLease while a guard the drain
+// has claimed scores at or below it: that gap is how the buyer tells them apart.
+var guardHeartbeat = 30 * time.Second
+
+// guardLiveScript runs ARGV[3] ("refresh" or "drop") on a guard member only
+// while it is still the buyer's own: not yet claimed by a drain (a claim moves
+// the score to at most now+pendingLease). Returns 1 when it acted.
+var guardLiveScript = redis.NewScript(`
+local s = redis.call('ZSCORE', KEYS[1], ARGV[1])
+if not s or tonumber(s) <= tonumber(ARGV[2]) then
+  return 0
+end
+if ARGV[3] == 'refresh' then
+  redis.call('ZADD', KEYS[1], ARGV[4], ARGV[1])
+else
+  redis.call('ZREM', KEYS[1], ARGV[1])
+end
+return 1`)
+
 // guardSeat writes the guard record for the claimed hold and returns a context
-// carrying it. Best effort: without a durable store (or on a write failure) the
-// buy proceeds unguarded, as before.
-func (c *Client) guardSeat(ctx context.Context, tokens ktmbTokens) context.Context {
+// carrying it, plus a stop func that ends its heartbeat. While the buy runs, a
+// heartbeat keeps the guard from falling due, so the drain only ever claims the
+// guard of a buyer that died or was cut off. Best effort: without a durable
+// store (or on a write failure) the buy proceeds unguarded, as before.
+func (c *Client) guardSeat(ctx context.Context, tokens ktmbTokens) (context.Context, func()) {
 	if !c.pendingEnabled() {
-		return ctx
+		return ctx, func() {}
 	}
 	wctx, cancel := detached(ctx, cleanupWriteTimeout)
 	defer cancel()
@@ -86,16 +109,38 @@ func (c *Client) guardSeat(ctx context.Context, tokens ktmbTokens) context.Conte
 	}, holdGuardLease)
 	if err != nil {
 		c.logger.Error().Err(err).Msg("Could not write the hold guard record: a hard drain before the cleanup lands would leave the seat to expire on its own")
-		return ctx
+		return ctx, func() {}
 	}
-	return context.WithValue(ctx, guardKey{}, &seatGuard{member: member})
+	hctx, stop := context.WithCancel(ctx)
+	go c.heartbeatGuard(hctx, member)
+	return context.WithValue(ctx, guardKey{}, &seatGuard{member: member}), stop
 }
 
-// dropGuard removes the hold's guard record: the seat is now either released
-// (its own durable record took over) or about to be paid for. An error means the
-// guard is still there; it must then NOT be paid for, or the drain could cancel
-// the paid booking after the lease.
-func (c *Client) dropGuard(ctx context.Context) error {
+func (c *Client) heartbeatGuard(ctx context.Context, member string) {
+	tick := time.NewTicker(guardHeartbeat)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+		now := c.now()
+		rctx, cancel := detached(ctx, cleanupWriteTimeout)
+		got, err := guardLiveScript.Run(rctx, c.mainRedis.Client, []string{c.pendingQueue()}, member,
+			now.Add(pendingLease).Unix(), "refresh", now.Add(holdGuardLease).Unix()).Int()
+		cancel()
+		if err == nil && got == 0 {
+			return // the drain claimed it: the buy no longer owns the seat
+		}
+	}
+}
+
+// dropGuard removes the hold's guard record. With forPay it removes it ONLY if
+// the drain has not claimed it, and fails otherwise: a drain that claimed the
+// guard is cancelling this seat, so it must not be paid for. Without forPay (the
+// cleanup's own record has taken over) it removes it unconditionally.
+func (c *Client) dropGuard(ctx context.Context, forPay bool) error {
 	g, _ := ctx.Value(guardKey{}).(*seatGuard)
 	if g == nil {
 		return nil
@@ -107,7 +152,17 @@ func (c *Client) dropGuard(ctx context.Context) error {
 	}
 	dctx, cancel := detached(ctx, cleanupWriteTimeout)
 	defer cancel()
-	if err := c.removePending(dctx, g.member); err != nil {
+	if forPay {
+		now := c.now()
+		got, err := guardLiveScript.Run(dctx, c.mainRedis.Client, []string{c.pendingQueue()}, g.member,
+			now.Add(pendingLease).Unix(), "drop", 0).Int()
+		if err != nil {
+			return err
+		}
+		if got != 1 {
+			return fmt.Errorf("the hold guard was claimed by a release drain: the seat is being cancelled")
+		}
+	} else if err := c.removePending(dctx, g.member); err != nil {
 		return err
 	}
 	g.member = ""
@@ -284,7 +339,7 @@ func (c *Client) cleanupSeat(ctx context.Context, why string, latest, original k
 }
 
 func (c *Client) dropGuardLogged(ctx context.Context) {
-	if err := c.dropGuard(ctx); err != nil {
+	if err := c.dropGuard(ctx, false); err != nil {
 		// harmless: the drain re-cancels an already released hold after the lease
 		c.logger.Warn().Err(err).Msg("Failed to clear the hold guard record")
 	}

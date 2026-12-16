@@ -53,7 +53,8 @@ func TestUncertainItemForAPendingBookingOnlyDroppedAfterOurRecycle(t *testing.T)
 	}
 
 	stub.parked = nil
-	c.markRecycled(context.Background(), testBookingId)
+	c.markRecycled(context.Background(), testBookingId, "")
+	dto.UncertainAt = time.Now().Add(-time.Minute).UTC().Format(time.RFC3339) // Pay began before the recycle
 	if err := c.ProcessItem(context.Background(), dto); err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +67,7 @@ func TestProvenTicketOnAPendingBookingStillGoesToAHuman(t *testing.T) {
 	c, closeSrv := conflictClient(t, stub)
 	defer closeSrv()
 	withRedis(t, c)
-	c.markRecycled(context.Background(), testBookingId)
+	c.markRecycled(context.Background(), testBookingId, "")
 	dto := recoverDto()
 	dto.BookingNo, dto.TicketNo = "KTMB-K1", "T-1"
 	if err := c.ProcessItem(context.Background(), dto); err != nil {
@@ -77,9 +78,9 @@ func TestProvenTicketOnAPendingBookingStillGoesToAHuman(t *testing.T) {
 	}
 }
 
-// a recycle records itself and consumes the pay marker, so the same item delivered
-// twice cannot park the recycled booking
-func TestRecycleRecordsItselfAndClearsThePayMarker(t *testing.T) {
+// a recycle records itself per attempt, and leaves the pay marker alone (a newer
+// attempt's marker must survive it)
+func TestRecycleRecordsItselfPerAttemptAndKeepsThePayMarker(t *testing.T) {
 	stub := &zincStub{t: t}
 	c, closeSrv := conflictClient(t, stub)
 	defer closeSrv()
@@ -88,14 +89,18 @@ func TestRecycleRecordsItselfAndClearsThePayMarker(t *testing.T) {
 	if err := payintent.Begin(ctx, rc, payintent.DefaultQueue, "m", testBookingId, time.Now(), time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.recycleOrDuplicate(ctx, zerolog.Nop(), testBookingId, true, ""); err != nil {
+	if err := c.recycleOrDuplicate(ctx, zerolog.Nop(), testBookingId, true, attemptA); err != nil {
 		t.Fatal(err)
 	}
-	if len(stub.recycled) != 1 || !c.wasRecycled(ctx, testBookingId) {
-		t.Fatalf("recycled=%v wasRecycled=%v", stub.recycled, c.wasRecycled(ctx, testBookingId))
+	a1 := recoverDto()
+	a1.AttemptId = attemptA
+	a2 := recoverDto()
+	a2.AttemptId = "99999999-2222-4333-8444-555555555555"
+	if len(stub.recycled) != 1 || !c.wasRecycled(ctx, a1) || c.wasRecycled(ctx, a2) {
+		t.Fatalf("only attempt A is consumed: recycled=%v A=%v B=%v", stub.recycled, c.wasRecycled(ctx, a1), c.wasRecycled(ctx, a2))
 	}
-	if _, ok, _ := payintent.At(ctx, rc, testBookingId); ok {
-		t.Error("the recycle ends the uncertain episode: the pay marker must go")
+	if _, ok, _ := payintent.At(ctx, rc, testBookingId); !ok {
+		t.Error("a recycle must not delete a pay marker that may belong to a newer attempt")
 	}
 }
 

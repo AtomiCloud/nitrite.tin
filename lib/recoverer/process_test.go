@@ -52,6 +52,12 @@ type zincStub struct {
 	attemptIds []string
 	recycled   []string
 	parked     []string
+	// expectedStatus records the expectedStatus query of each manual-intervention POST
+	expectedStatus []string
+	// staleRecoveringOnly makes only POST Booking/recovering answer 409 stale_attempt
+	staleRecoveringOnly bool
+	// manualStatus makes manual-intervention answer this status (0 → 200)
+	manualStatus int
 }
 
 func (s *zincStub) server() *httptest.Server {
@@ -60,7 +66,7 @@ func (s *zincStub) server() *httptest.Server {
 			for _, g := range []string{"/Booking/recovering/", "/Booking/recover-revert/", "/Booking/manual-intervention/", "/Booking/duplicate/"} {
 				if strings.Contains(r.URL.Path, g) {
 					s.gotAttempt = append(s.gotAttempt, r.URL.Query().Get("attemptId"))
-					if s.staleAttempt {
+					if s.staleAttempt || (s.staleRecoveringOnly && g == "/Booking/recovering/") {
 						w.WriteHeader(http.StatusConflict)
 						_, _ = w.Write([]byte(`{"data":{"code":"stale_attempt"}}`))
 						return
@@ -104,6 +110,11 @@ func (s *zincStub) server() *httptest.Server {
 			s.completed = append(s.completed, strings.TrimPrefix(r.URL.Path, "/api/v1.0/Booking/machine/complete/"))
 			w.WriteHeader(http.StatusOK)
 		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/v1.0/Booking/manual-intervention/"):
+			s.expectedStatus = append(s.expectedStatus, r.URL.Query().Get("expectedStatus"))
+			if s.manualStatus != 0 && s.manualStatus != http.StatusOK {
+				w.WriteHeader(s.manualStatus)
+				return
+			}
 			s.parked = append(s.parked, strings.TrimPrefix(r.URL.Path, "/api/v1.0/Booking/manual-intervention/"))
 			w.WriteHeader(http.StatusOK)
 		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/v1.0/Booking/recover-revert/"):

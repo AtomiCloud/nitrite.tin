@@ -77,6 +77,9 @@ type BookingPrincipalRes struct {
 	// PaymentAttemptUncertain is true while the card attempt is Authorizing or
 	// Unknown (GET Booking/machine/booking/{id} only).
 	PaymentAttemptUncertain *bool `json:"paymentAttemptUncertain,omitempty"`
+	// PaymentAttemptUncertainAt is when the attempt's outcome became uncertain
+	// (GET Booking/machine/booking/{id} only; zinc PR 18 contract).
+	PaymentAttemptUncertainAt *time.Time `json:"paymentAttemptUncertainAt,omitempty"`
 }
 
 // BookingRes defines model for BookingRes.

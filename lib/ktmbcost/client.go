@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/AtomiCloud/nitrite.tin/lib"
 	"io"
 	"net/http"
 	"strings"
@@ -254,9 +255,9 @@ func (c *Client) process(ctx context.Context, userData string, item zinc.Booking
 	}
 	if !ticket.Status {
 		if isInvalidSession(ticket.Messages) {
-			return fmt.Errorf("%w: %s", errInvalidSession, strings.Join(ticket.Messages, ", "))
+			return fmt.Errorf("%w: %s", errInvalidSession, strings.Join(lib.RedactMessages(ticket.Messages), ", "))
 		}
-		return fmt.Errorf("get KTMB ticket: %s", strings.Join(ticket.Messages, ", "))
+		return fmt.Errorf("get KTMB ticket: %s", strings.Join(lib.RedactMessages(ticket.Messages), ", "))
 	}
 	booking, err := bookingFrom(ticket.Data, item.BookingNo)
 	if err != nil {
@@ -302,9 +303,9 @@ func (c *Client) processRefund(ctx context.Context, userData string, item zinc.B
 	}
 	if !rawTicket.Status {
 		if isInvalidSession(rawTicket.Messages) {
-			return fmt.Errorf("%w: %s", errInvalidSession, strings.Join(rawTicket.Messages, ", "))
+			return fmt.Errorf("%w: %s", errInvalidSession, strings.Join(lib.RedactMessages(rawTicket.Messages), ", "))
 		}
-		return fmt.Errorf("get raw KTMB ticket: %s", strings.Join(rawTicket.Messages, ", "))
+		return fmt.Errorf("get raw KTMB ticket: %s", strings.Join(lib.RedactMessages(rawTicket.Messages), ", "))
 	}
 	if c.options.DryRun && !c.rawDumped {
 		encoded, marshalErr := json.Marshal(rawTicket)
@@ -341,9 +342,9 @@ func (c *Client) processRefund(ctx context.Context, userData string, item zinc.B
 				c.logger.Warn().Err(policyErr).Str("bookingNo", item.BookingNo).Msg("KTMB refund-policy probe failed")
 			} else if !policy.Status {
 				if isInvalidSession(policy.Messages) {
-					return fmt.Errorf("%w: %s", errInvalidSession, strings.Join(policy.Messages, ", "))
+					return fmt.Errorf("%w: %s", errInvalidSession, strings.Join(lib.RedactMessages(policy.Messages), ", "))
 				}
-				c.logger.Debug().Strs("messages", policy.Messages).Str("bookingNo", item.BookingNo).Msg("KTMB refund-policy probe rejected the already-refunded ticket")
+				c.logger.Debug().Strs("messages", lib.RedactMessages(policy.Messages)).Str("bookingNo", item.BookingNo).Msg("KTMB refund-policy probe rejected the already-refunded ticket")
 			} else if policyAmount, policyCurrency, ok := refundFromPolicy(policy.Data, item.TicketNo); ok {
 				amount, currency, rawFound = policyAmount, policyCurrency, true
 			}

@@ -25,4 +25,7 @@ type RecoverDto struct {
 	// UncertainAt (RFC3339) is when it was parked.
 	Uncertain   bool   `json:"uncertain,omitempty"`
 	UncertainAt string `json:"uncertainAt,omitempty"`
+	// Reconstructed marks an item rebuilt from zinc by the sweep (never queued, so
+	// never serialized): nothing the buyer knew about Pay came with it
+	Reconstructed bool `json:"-"`
 }

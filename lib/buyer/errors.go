@@ -3,6 +3,8 @@ package buyer
 import (
 	"fmt"
 	"strings"
+
+	"github.com/AtomiCloud/nitrite.tin/lib"
 )
 
 // ConflictError marks a KTMB rejection that means this passenger already holds
@@ -14,7 +16,7 @@ type ConflictError struct {
 }
 
 func (e *ConflictError) Error() string {
-	return fmt.Sprintf("ktmb conflict (duplicate passenger): %+v", e.Messages)
+	return fmt.Sprintf("ktmb conflict (duplicate passenger): %+v", lib.RedactMessages(e.Messages))
 }
 
 // RevertError marks a KTMB buy that failed for a transient reason that captured
@@ -27,10 +29,13 @@ type RevertError struct {
 	// re-issues them at each step), used to cancel the reservation
 	UserData    string
 	BookingData string
+	// Fenced marks the buyer.payEnabled fence (dry run): Pay was never sent, so
+	// the KTMB wallet was never asked and must not be reported low
+	Fenced bool
 }
 
 func (e *RevertError) Error() string {
-	return fmt.Sprintf("ktmb transient failure (revert to pending): %+v", e.Messages)
+	return fmt.Sprintf("ktmb transient failure (revert to pending): %+v", lib.RedactMessages(e.Messages))
 }
 
 // PurchasedError marks a purchase that SUCCEEDED on KTMB (payment captured,

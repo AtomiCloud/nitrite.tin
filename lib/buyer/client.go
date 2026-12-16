@@ -217,7 +217,7 @@ func (c *Client) loop(ctx context.Context) (bool, error) {
 			c.logger.Error().Err(e).Msg("Failed to decrypt reserver emitted signal")
 			return e
 		}
-		c.logger.Info().Any("reserveDto", reserveDto).Ctx(ctx).Msg("Reserver emitted signal decrypted")
+		c.logReserve(ctx, reserveDto)
 		return c.handleHold(ctx, reserveDto)
 	})
 	if err != nil {
@@ -229,6 +229,12 @@ func (c *Client) loop(ctx context.Context) (bool, error) {
 		c.logger.Info().Msg("Buyer queue pop loop ended without failure")
 	}
 	return false, nil
+}
+
+// logReserve records that a hold arrived. It never logs the DTO itself: that
+// carries the KTMB session and hold tokens, which are credentials.
+func (c *Client) logReserve(ctx context.Context, r reserver.ReserveDto) {
+	c.logger.Info().Ctx(ctx).Str("holdId", holdID(r.BookingData)).Str("date", r.Date).Str("time", r.Time).Str("dir", r.Direction).Msg("Reserver emitted signal decrypted")
 }
 
 // handleHold claims the hold by its stable id (so a duplicated queue message
@@ -255,7 +261,8 @@ func (c *Client) handleHold(ctx context.Context, reserveDto reserver.ReserveDto)
 	defer c.finishHold(ctx, hid)
 	// write-ahead: the seat is durably recorded before any zinc or KTMB call, so a
 	// hard drain that closes Redis while a zinc call is stuck cannot lose it
-	ctx = c.guardSeat(ctx, ktmbTokens{reserveDto.UserData, reserveDto.BookingData})
+	ctx, stopGuard := c.guardSeat(ctx, ktmbTokens{reserveDto.UserData, reserveDto.BookingData})
+	defer stopGuard()
 	er := c.buy(ctx, reserveDto.Direction, reserveDto.Date, reserveDto.Time, reserveDto.UserData, reserveDto.BookingData, reserveDto.ReservedAt)
 	if er != nil {
 		c.logger.Error().Err(er).Str("date", reserveDto.Date).Str("time", reserveDto.Time).Str("dir", reserveDto.Direction).Msg("Failed to buy")
@@ -323,7 +330,7 @@ func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingD
 			// booking back to Pending. Safe: no ticket exists. Never errors.
 			c.logger.Warn().Ctx(ctx).Err(err).Str("date", date).Str("time", t).Str("dir", direction).Msg("Transient buy failure, reverting booking to Pending")
 			c.cleanPayIntent(ctx, intent, data.Id) // KTMB refused the Pay with a known answer: no money moved
-			return c.revert(ctx, data.Id, ktmbTokens{revertErr.UserData, revertErr.BookingData}, ktmbTokens{userData, bookingData}, attemptID)
+			return c.revertBooking(ctx, data.Id, ktmbTokens{revertErr.UserData, revertErr.BookingData}, ktmbTokens{userData, bookingData}, attemptID, !revertErr.Fenced)
 		case errors.As(err, &conflictErr):
 			// this passenger already holds a ticket for this slot — park the
 			// booking for the recoverer and free the KTMB reservation
@@ -466,8 +473,16 @@ func (c *Client) completeOnce(ctx context.Context, id openapi_types.UUID, bookin
 // step); the reservation is cancelled with those first and with the original
 // queue tokens only if KTMB refuses that.
 func (c *Client) revert(ctx context.Context, id openapi_types.UUID, latest, original ktmbTokens, attemptID string) error {
+	return c.revertBooking(ctx, id, latest, original, attemptID, true)
+}
+
+// revertBooking is revert; raiseWalletLow=false for the dry-run pay fence, where
+// KTMB was never asked to pay, so there is no evidence the wallet is low
+func (c *Client) revertBooking(ctx context.Context, id openapi_types.UUID, latest, original ktmbTokens, attemptID string, raiseWalletLow bool) error {
 	c.cleanupSeat(ctx, "ticket-less pay failure", latest, original)
-	c.markWalletLow(ctx)
+	if raiseWalletLow {
+		c.markWalletLow(ctx)
+	}
 
 	// exactly ONE force-revert, never retried: force skips zinc's age guard,
 	// so a re-sent (or late-arriving) copy could land after this booking was
@@ -630,7 +645,7 @@ func (c *Client) release(ctx context.Context, userData, bookingData string) erro
 	// KTMB answers a refused cancel with HTTP 2xx + Status=false (same rule as
 	// the prober); that reservation is still alive, so it is not "released"
 	if !res.Status {
-		return fmt.Errorf("KTMB refused to cancel the reservation: %v", res.Messages)
+		return fmt.Errorf("KTMB refused to cancel the reservation: %v", lib.RedactMessages(res.Messages))
 	}
 	return nil
 }
