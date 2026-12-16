@@ -1,3 +1,10 @@
+## [1.61.0](https://github.com/AtomiCloud/nitrite.tin/compare/v1.60.0...v1.61.0) (2026-12-16)
+
+
+### ✨ Features ✨
+
+* **auth:** start with M2M auth disabled when Logto client id/secret are empty (G13) ([#24](https://github.com/AtomiCloud/nitrite.tin/issues/24)) ([f5a419f](https://github.com/AtomiCloud/nitrite.tin/commit/f5a419f59aaee9995dd15e981d0ed98f7aaf0c67))
+
 ## [1.60.0](https://github.com/AtomiCloud/nitrite.tin/compare/v1.59.3...v1.60.0) (2026-12-16)
 
 
