@@ -84,8 +84,9 @@ dependencies:
     alias: ktmbcostbackfill
     tags:
       - active
+  # VENDORED Bitnami chart (infra/vendor/bitnami/README.md): CI never pulls Docker Hub.
   - name: redis
-    repository: oci://registry-1.docker.io/bitnamicharts
+    repository: file://../vendor/bitnami/redis-18.6.1
     version: 18.6.1
     alias: livecache
     condition: livecache.enable

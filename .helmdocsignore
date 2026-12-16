@@ -1,0 +1,3 @@
+# Vendored upstream charts (infra/vendor/bitnami/README.md) keep their own README.
+# helm-docs 1.11 matches by directory NAME, so "vendor" (not a path) is what works.
+vendor

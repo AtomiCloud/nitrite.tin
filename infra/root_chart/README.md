@@ -8,19 +8,19 @@ Root Chart to a single Service
 
 | Repository | Name | Version |
 |------------|------|---------|
-| file://../consumer_chart | reserver(golang-chart) | 0.1.0 |
+| file://../consumer_chart | cdc(golang-chart) | 0.1.0 |
 | file://../consumer_chart | poller(golang-chart) | 0.1.0 |
 | file://../consumer_chart | spawner(golang-chart) | 0.1.0 |
 | file://../consumer_chart | terminator(golang-chart) | 0.1.0 |
 | file://../consumer_chart | enricher(golang-chart) | 0.1.0 |
 | file://../consumer_chart | loginer(golang-chart) | 0.1.0 |
-| file://../consumer_chart | cdc(golang-chart) | 0.1.0 |
+| file://../consumer_chart | reserver(golang-chart) | 0.1.0 |
 | file://../consumer_chart | buyer(golang-chart) | 0.1.0 |
 | file://../consumer_chart | recoverer(golang-chart) | 0.1.0 |
 | file://../consumer_chart | withdrawer(golang-chart) | 0.1.0 |
 | file://../consumer_chart | ktmbcostbackfill(golang-chart) | 0.1.0 |
+| file://../vendor/bitnami/redis-18.6.1 | livecache(redis) | 18.6.1 |
 | oci://ghcr.io/atomicloud/sulfoxide.bromine | bromine(sulfoxide-bromine) | 1.8.0 |
-| oci://registry-1.docker.io/bitnamicharts | livecache(redis) | 18.6.1 |
 
 ## Values
 
