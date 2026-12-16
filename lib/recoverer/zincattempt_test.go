@@ -112,13 +112,13 @@ func TestMarkRecoveringStaleIsDroppedAndAttemptSent(t *testing.T) {
 	}
 }
 
-func TestCompleteStaleAttemptDropsItem(t *testing.T) {
+func TestCompleteStaleAttemptKeepsTheProvenTicket(t *testing.T) {
 	stub := &zincStub{t: t, staleAttempt: true}
 	c, closeSrv := conflictClient(t, stub)
 	defer closeSrv()
 	c.printTicket = printer(map[string]string{"KTMB-K1": livePDF})
-	if err := c.forceComplete(context.Background(), testBookingId, "KTMB-K1", "T-1", attemptA); err != nil {
-		t.Fatalf("a stale complete is dropped: %v", err)
+	if err := c.forceComplete(context.Background(), testBookingId, "KTMB-K1", "T-1", attemptA); err == nil {
+		t.Fatal("a stale complete of a PROVEN ticket must not be consumed: the item has to be requeued")
 	}
 	if len(stub.completed) != 0 {
 		t.Fatalf("nothing completed: %v", stub.completed)

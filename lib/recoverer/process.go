@@ -527,8 +527,10 @@ func (c *Client) completeBooking(ctx context.Context, bookingId, bookingNo, tick
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
 		if zinc.IsStaleAttempt(resp.StatusCode, body) {
-			c.logger.Warn().Ctx(ctx).Str("bookingId", bookingId).Str("attemptId", attemptId).Msg("Complete refused: stale payment attempt, dropping recover item")
-			return nil
+			// the ticket is real (we hold its numbers): this refusal must never consume
+			// it. Keep it queued so it is retried / parked, and say so loudly.
+			c.alertProvenTicket(ctx, lib.RecoverDto{BookingId: bookingId, AttemptId: attemptId, BookingNo: bookingNo, TicketNo: ticketNo}, "complete refused as stale attempt")
+			return errProvenTicketNotParked
 		}
 		return fmt.Errorf("failed to complete booking: status %d: %s", resp.StatusCode, safelog.Body(body))
 	}
@@ -785,22 +787,27 @@ func (c *Client) markRecovering(ctx context.Context, bookingId, attemptId string
 	})
 }
 
-// guarded sends the attempt id and treats a stale_attempt refusal as "a newer
-// attempt owns the booking": nothing moved, the item is dropped
+// guarded sends the attempt id. A stale_attempt refusal comes back as
+// errStaleAttempt (a newer attempt owns the booking, nothing moved): what that means
+// depends on the item, so the CALLER decides. An item with a proven ticket is never
+// dropped on it.
 func (c *Client) guarded(ctx context.Context, bookingId, name, attemptId string,
 	post func(ctx context.Context, version string, id uuid.UUID, reqEditors ...zinc.RequestEditorFn) (*http.Response, error)) error {
 	err := c.postStatus(ctx, bookingId, name, func(ctx context.Context, version string, id uuid.UUID, eds ...zinc.RequestEditorFn) (*http.Response, error) {
 		return post(ctx, version, id, append(eds, zinc.WithAttemptId(attemptId))...)
 	})
-	if errors.Is(err, errStaleAttempt) {
-		c.logger.Warn().Ctx(ctx).Str("bookingId", bookingId).Str("transition", name).Str("attemptId", attemptId).Msg("Transition refused: stale payment attempt, dropping recover item")
-		return nil
-	}
 	return err
 }
 
+// markDuplicate refunds as Duplicate. Only an item with NO proven ticket gets here
+// (a proven one is completed), so a stale_attempt refusal drops it.
 func (c *Client) markDuplicate(ctx context.Context, bookingId, attemptId string) error {
-	return c.guarded(ctx, bookingId, "duplicate", attemptId, c.zinc.PostApiVVersionBookingDuplicateId)
+	err := c.guarded(ctx, bookingId, "duplicate", attemptId, c.zinc.PostApiVVersionBookingDuplicateId)
+	if errors.Is(err, errStaleAttempt) {
+		c.logger.Warn().Ctx(ctx).Str("bookingId", bookingId).Str("transition", "duplicate").Str("attemptId", attemptId).Msg("Transition refused: stale payment attempt, dropping recover item")
+		return nil
+	}
+	return err
 }
 
 // markManualIntervention parks the booking for a human. expectedStatus is the
@@ -809,21 +816,50 @@ func (c *Client) markDuplicate(ctx context.Context, bookingId, attemptId string)
 // never have its freshly queued Pending booking parked by an older decision. A
 // stale_status refusal drops the item: the sweep re-derives from zinc.
 func (c *Client) markManualIntervention(ctx context.Context, bookingId, attemptId, expectedStatus string) error {
-	_, err := c.manualIntervention(ctx, bookingId, attemptId, expectedStatus)
-	return err
+	return c.markManualInterventionDrop(ctx, bookingId, attemptId, expectedStatus)
 }
 
 // manualIntervention is markManualIntervention that tells whether zinc refused
 // because the booking is no longer in expectedStatus (changed=true, nothing moved)
 func (c *Client) manualIntervention(ctx context.Context, bookingId, attemptId, expectedStatus string) (changed bool, err error) {
+	changed, _, err = c.manualInterventionX(ctx, bookingId, attemptId, expectedStatus)
+	return changed, err
+}
+
+// manualInterventionX also reports stale=true when zinc refused because the item's
+// attempt is no longer current (nothing moved). For an item with no proven ticket
+// that means "a newer attempt owns the booking": dropped.
+func (c *Client) manualInterventionX(ctx context.Context, bookingId, attemptId, expectedStatus string) (changed, stale bool, err error) {
 	err = c.guarded(ctx, bookingId, "manual-intervention", attemptId, func(ctx context.Context, version string, id uuid.UUID, eds ...zinc.RequestEditorFn) (*http.Response, error) {
 		return c.zinc.PostApiVVersionBookingManualInterventionId(ctx, version, id, append(eds, zinc.WithExpectedStatus(expectedStatus))...)
 	})
 	if errors.Is(err, errStateChanged) {
 		c.logger.Warn().Ctx(ctx).Str("bookingId", bookingId).Str("expectedStatus", expectedStatus).Msg("Manual intervention refused: the booking is no longer in the status this decision was made in")
-		return true, nil
+		return true, false, nil
 	}
-	return false, err
+	if errors.Is(err, errStaleAttempt) {
+		return false, true, nil
+	}
+	return false, false, err
+}
+
+// markManualInterventionDrop is markManualIntervention for callers with no proven
+// ticket: a stale attempt means a newer attempt owns the booking, so it is dropped
+func (c *Client) markManualInterventionDrop(ctx context.Context, bookingId, attemptId, expectedStatus string) error {
+	_, stale, err := c.manualInterventionX(ctx, bookingId, attemptId, expectedStatus)
+	if stale {
+		c.logger.Warn().Ctx(ctx).Str("bookingId", bookingId).Str("transition", "manual-intervention").Str("attemptId", attemptId).Msg("Transition refused: stale payment attempt, dropping recover item")
+		return nil
+	}
+	return err
+}
+
+// alertProvenTicket raises the alert for a proven ticket zinc will not take: it is
+// kept (queued) and a human must reconcile it. Fields: ids only, never passenger data.
+func (c *Client) alertProvenTicket(ctx context.Context, dto lib.RecoverDto, why string) {
+	c.logger.Error().Ctx(ctx).Str("alert", "proven_ticket_unhandled").Str("bookingId", dto.BookingId).
+		Str("attemptId", dto.AttemptId).Str("bookingNo", dto.BookingNo).Str("why", why).
+		Msg("ALERT: a proven KTMB ticket could not be completed or parked; it stays queued and needs manual handling")
 }
 
 // provenTicket: the item carries KTMB booking AND ticket numbers: the ticket is KNOWN to exist
@@ -837,11 +873,30 @@ var errProvenTicketNotParked = errors.New("booking moved before the proven ticke
 // parkItem is markManualIntervention for an item: it never lets a stale_status
 // refusal consume an item that carries a proven ticket
 func (c *Client) parkItem(ctx context.Context, dto lib.RecoverDto, expectedStatus string) error {
-	changed, err := c.manualIntervention(ctx, dto.BookingId, dto.AttemptId, expectedStatus)
+	changed, stale, err := c.manualInterventionX(ctx, dto.BookingId, dto.AttemptId, expectedStatus)
 	if err != nil {
 		return err
 	}
-	if changed && provenTicket(dto) {
+	proven := provenTicket(dto)
+	if stale {
+		if !proven {
+			c.logger.Warn().Ctx(ctx).Str("bookingId", dto.BookingId).Str("attemptId", dto.AttemptId).Msg("Transition refused: stale payment attempt, dropping recover item")
+			return nil
+		}
+		// the attempt is not current but the ticket is real: park it with NO attempt
+		// bound, if zinc allows that; otherwise it stays queued with an alert
+		changed, stale, err = c.manualInterventionX(ctx, dto.BookingId, "", expectedStatus)
+		if err != nil {
+			c.alertProvenTicket(ctx, dto, "unbound park refused")
+			return err
+		}
+		if stale || changed {
+			c.alertProvenTicket(ctx, dto, "unbound park not accepted")
+			return errProvenTicketNotParked
+		}
+		return nil
+	}
+	if changed && proven {
 		return errProvenTicketNotParked
 	}
 	return nil

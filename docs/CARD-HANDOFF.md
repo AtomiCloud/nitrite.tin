@@ -17,6 +17,7 @@ Everything whose loss would change a seat or money decision is on the **STATE** 
 - `buyer-paying` (sorted set): the pay-intent outbox
 - `paying:<bookingId>:<attemptId|->`: the Pay-began markers
 - `attempt:<bookingId>` (hash): attempt records (current pointer, KTMB booking number, uncertain, NoPay)
+- `{ps}:prober:release` (list): the prober's failed-dry-run hold-release records
 - `recover` (list, `recoverer.queueName`): the recover queue; it holds proven ticket numbers
 - `recovery:recycled:<bookingId>:<attemptId|->`: recycle history
 - `nitrite.tin:ktmb-wallet-low`: the wallet-low flag that turns a Duplicate refund into a hold

@@ -60,6 +60,8 @@ type zincStub struct {
 	manualStatus int
 	// recoveringStatus makes POST Booking/recovering answer this status (0 → 200)
 	recoveringStatus int
+	// staleBoundManual makes manual-intervention answer 409 stale_attempt only when an attemptId is sent
+	staleBoundManual bool
 	// manualBody is the body of that refusal
 	manualBody string
 }
@@ -70,7 +72,8 @@ func (s *zincStub) server() *httptest.Server {
 			for _, g := range []string{"/Booking/recovering/", "/Booking/recover-revert/", "/Booking/manual-intervention/", "/Booking/duplicate/"} {
 				if strings.Contains(r.URL.Path, g) {
 					s.gotAttempt = append(s.gotAttempt, r.URL.Query().Get("attemptId"))
-					if s.staleAttempt || (s.staleRecoveringOnly && g == "/Booking/recovering/") {
+					if s.staleAttempt || (s.staleRecoveringOnly && g == "/Booking/recovering/") ||
+						(s.staleBoundManual && g == "/Booking/manual-intervention/" && r.URL.Query().Get("attemptId") != "") {
 						w.WriteHeader(http.StatusConflict)
 						_, _ = w.Write([]byte(`{"data":{"code":"stale_attempt"}}`))
 						return

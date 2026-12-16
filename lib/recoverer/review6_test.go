@@ -14,6 +14,7 @@ import (
 	"github.com/AtomiCloud/nitrite.tin/lib/otelredis"
 	"github.com/AtomiCloud/nitrite.tin/lib/payintent"
 	"github.com/AtomiCloud/nitrite.tin/lib/zinc"
+	"github.com/redis/go-redis/v9"
 	"github.com/rs/zerolog"
 )
 
@@ -481,5 +482,68 @@ func TestScanErrorsCarryNoMalformedUpstreamFields(t *testing.T) {
 	odd := ticket("2026-07-03T13:45:00", "SECRET STATION NAME", "KST0001", "TST0001", "E1234567X")
 	if _, err := matchPage(ktmb.TicketListRes{Bookings: []ktmb.TicketListBookingRes{odd}}, target, "WToJ", "E1234567X", loc); err == nil || strings.Contains(err.Error(), "SECRET") {
 		t.Fatalf("unconfirmed station must be fingerprinted: %v", err)
+	}
+}
+
+// ---- round 4 #1: a proven ticket is never dropped on ANY zinc refusal ----
+
+func exhaustedClient(t *testing.T, stub *zincStub) (*Client, *redis.Client, func()) {
+	c, closeSrv := conflictClient(t, stub)
+	rc := withRedis(t, c)
+	c.encr = jsonEnc{}
+	c.config.QueueName = "recover"
+	c.config.MaxAttempts = 1
+	return c, rc, closeSrv
+}
+
+func TestProvenTicketAtTheCapStaysQueuedOnStaleAttempt(t *testing.T) {
+	// Pending after a recycle (A voided): zinc answers stale_attempt to every bound transition
+	stub := &zincStub{t: t, bookingBody: pendingBooking(), staleAttempt: true}
+	c, rc, closeSrv := exhaustedClient(t, stub)
+	defer closeSrv()
+	c.requeue(context.Background(), provenItem())
+	if n, _ := rc.LLen(context.Background(), "recover").Result(); n != 1 {
+		t.Fatalf("the only proof of the ticket must stay queued (queue length %d)", n)
+	}
+	if len(stub.parked) != 0 {
+		t.Fatalf("nothing was parked: %v", stub.parked)
+	}
+}
+
+func TestProvenTicketIsParkedUnboundWhenZincAllowsIt(t *testing.T) {
+	stub := &zincStub{t: t, bookingBody: pendingBooking(), staleBoundManual: true}
+	c, rc, closeSrv := exhaustedClient(t, stub)
+	defer closeSrv()
+	c.requeue(context.Background(), provenItem())
+	if len(stub.parked) != 1 {
+		t.Fatalf("must park once it can be done without the stale attempt: %v", stub.parked)
+	}
+	if got := stub.gotAttempt; len(got) != 2 || got[0] != attemptA || got[1] != "" {
+		t.Fatalf("bound attempt first, then unbound: %v", got)
+	}
+	if n, _ := rc.LLen(context.Background(), "recover").Result(); n != 0 {
+		t.Fatalf("parked, so not queued: %d", n)
+	}
+}
+
+func TestItemWithoutATicketStillDropsOnStaleAttempt(t *testing.T) {
+	stub := &zincStub{t: t, bookingBody: recoveringBooking(), staleAttempt: true}
+	c, rc, closeSrv := exhaustedClient(t, stub)
+	defer closeSrv()
+	dto := recoverDto()
+	dto.AttemptId = attemptA
+	c.requeue(context.Background(), dto)
+	if n, _ := rc.LLen(context.Background(), "recover").Result(); n != 0 {
+		t.Fatalf("an item with no proven ticket is dropped on stale_attempt: %d", n)
+	}
+}
+
+func TestProvenItemWhoseCompleteIsRefusedAsStaleIsRequeuedNotDropped(t *testing.T) {
+	stub := &zincStub{t: t, bookingBody: recoveringBooking(), staleAttempt: true}
+	c, closeSrv := conflictClient(t, stub)
+	defer closeSrv()
+	c.printTicket = printer(map[string]string{"KTMB-K1": livePDF})
+	if err := c.forceComplete(context.Background(), testBookingId, "KTMB-K1", "T-1", attemptA); err == nil {
+		t.Fatal("a stale complete of a proven ticket is an error (requeue), never a silent success")
 	}
 }

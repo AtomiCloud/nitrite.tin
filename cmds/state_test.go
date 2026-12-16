@@ -19,7 +19,7 @@ func has(list []string, name string) bool {
 // that own such keys must require it, and the buyer must not even open the
 // cache-mode MAIN
 func TestDurableStateCommandsRequireTheStateCache(t *testing.T) {
-	for _, cmd := range []string{"buyer", "recoverer", "recover"} {
+	for _, cmd := range []string{"buyer", "recoverer", "recover", "prober"} {
 		if !has(RequiredCaches[cmd], "state") {
 			t.Errorf("%s must require the STATE cache: %v", cmd, RequiredCaches[cmd])
 		}

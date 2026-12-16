@@ -121,8 +121,10 @@ func (c *Client) guardSeat(ctx context.Context, tokens ktmbTokens) (context.Cont
 		AltUserData: tokens.UserData, AltBookingData: tokens.BookingData, Guard: true,
 	}, holdGuardLease)
 	if err != nil {
-		c.logger.Error().Err(err).Msg("Could not write the hold guard record: a hard drain before the cleanup lands would leave the seat to expire on its own")
-		return ctx, func() {}
+		c.logger.Error().Err(err).Msg("Could not write the hold guard record: the buy proceeds but can never reach Pay")
+		// FAIL CLOSED for Pay: an unguarded hold must never be paid for. The empty
+		// guard stays in the context so dropGuard(forPay) refuses.
+		return context.WithValue(ctx, guardKey{}, &seatGuard{}), func() {}
 	}
 	// positive ownership: the token must be durably recorded BEFORE the buy goes on
 	owner := uuid.NewString()
@@ -175,11 +177,14 @@ func (c *Client) refreshGuard(ctx context.Context, g *seatGuard) (bool, error) {
 func (c *Client) dropGuard(ctx context.Context, forPay bool) error {
 	g, _ := ctx.Value(guardKey{}).(*seatGuard)
 	if g == nil {
-		return nil
+		return nil // no guard machinery on this path (no durable store)
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.member == "" {
+		if forPay {
+			return fmt.Errorf("the hold guard could not be written: not paying")
+		}
 		return nil
 	}
 	dctx, cancel := detached(ctx, cleanupWriteTimeout)

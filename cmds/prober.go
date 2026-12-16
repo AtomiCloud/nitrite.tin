@@ -29,6 +29,7 @@ func (state *State) Prober(c *cli.Context) error {
 	defer cancel()
 
 	mainRedis := state.Redis("main")
+	stateRedis := state.Redis("state") // the durable hold-release list
 	streamRedis := state.Redis("stream")
 	ktmbConfig := state.Config.Ktmb
 	warmSize := len(targets)
@@ -44,7 +45,7 @@ func (state *State) Prober(c *cli.Context) error {
 	store := prober.NewStore(&mainRedis, &sharedSession, &finder, storeEncryptor, state.Config.Enricher,
 		ktmbConfig.LoginKey, state.Ps+":prober:session-dead", state.Logger)
 	reserveEncryptor := encryptor.NewSymEncryptor[reserver.ReserveDto](state.Config.Encryptor.Key, state.Logger)
-	runner := prober.NewRunner(&k, store, &mainRedis, &streamRedis, reserveEncryptor, state.Config.Prober,
+	runner := prober.NewRunner(&k, store, &mainRedis, &stateRedis, &streamRedis, reserveEncryptor, state.Config.Prober,
 		state.Config.Stream, ktmbAppInfo, state.Ps, state.Psm, state.Location, state.Logger)
 	state.Logger.Info().Int("slots", len(targets)).Int64("epoch", c.Int64("epoch")).Bool("dryRun", state.Config.Prober.DryRun).
 		Msg("Starting epoch prober Job")

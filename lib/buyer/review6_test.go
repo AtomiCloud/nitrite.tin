@@ -302,3 +302,31 @@ func TestNoPayIsRecordedOnlyWhenPayProvablyNeverRan(t *testing.T) {
 		}
 	}
 }
+
+// round 4 #2: a failed INITIAL guard write fails closed for Pay
+func TestFailedGuardWriteNeverReachesPay(t *testing.T) {
+	w := newWorld(t)
+	w.queue = []string{id("01")}
+	c := w.client(config.BuyerConfig{ParkRetries: 1})
+	w.mr.SetError("READONLY simulated") // every write fails: the guard ZADD included
+	ctx, stop := c.guardSeat(context.Background(), ktmbTokens{"ud", "bd"})
+	w.mr.SetError("")
+	defer stop()
+	if err := c.dropGuard(ctx, true); err == nil {
+		t.Fatal("no guard could be written: the Pay gate must stay shut")
+	}
+	// end to end: the buy never pays when the guard ZADD fails
+	w2 := newWorld(t)
+	w2.queue = []string{id("01")}
+	w2.onEvent = func(e string) {
+		if e == "reserve:01" {
+			w2.mr.SetError("READONLY simulated")
+		}
+	}
+	c2 := w2.client(config.BuyerConfig{ParkRetries: 1})
+	_ = c2.handleHold(context.Background(), dto())
+	w2.mr.SetError("")
+	if w2.count("ktmb:UpdatePayment") != 0 {
+		t.Fatalf("no Pay without a guard: %s", w2.log())
+	}
+}

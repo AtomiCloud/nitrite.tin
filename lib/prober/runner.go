@@ -46,7 +46,10 @@ type Runner struct {
 	signalSessionDead func(context.Context, string) error
 }
 
-func NewRunner(k ktmbClient, store *Store, mainRedis, streamRedis *otelredis.OtelRedis,
+// NewRunner wires the prober. The durable hold-release list lives on stateRedis (the
+// non-evicting STATE cache): losing a record there would leave a held seat until KTMB
+// expires it. Tallies and the session-dead signal are pure caches on mainRedis.
+func NewRunner(k ktmbClient, store *Store, mainRedis, stateRedis, streamRedis *otelredis.OtelRedis,
 	encr encryptor.Encryptor[reserver.ReserveDto], cfg config.ProberConfig, streams config.StreamConfig,
 	appInfo, ps, psm string, location *time.Location, logger *zerolog.Logger) *Runner {
 	runner := &Runner{ktmb: k, store: store, encryptor: encr,
@@ -60,13 +63,13 @@ func NewRunner(k ktmbClient, store *Store, mainRedis, streamRedis *otelredis.Ote
 	}
 	releaseKey := ps + ":prober:release"
 	runner.persistRelease = func(ctx context.Context, encrypted string) error {
-		return mainRedis.LPush(ctx, releaseKey, encrypted).Err()
+		return stateRedis.LPush(ctx, releaseKey, encrypted).Err()
 	}
 	runner.listReleases = func(ctx context.Context, limit int) ([]string, error) {
-		return mainRedis.LRange(ctx, releaseKey, 0, int64(limit-1)).Result()
+		return stateRedis.LRange(ctx, releaseKey, 0, int64(limit-1)).Result()
 	}
 	runner.removeRelease = func(ctx context.Context, encrypted string) error {
-		return mainRedis.LRem(ctx, releaseKey, 1, encrypted).Err()
+		return stateRedis.LRem(ctx, releaseKey, 1, encrypted).Err()
 	}
 	runner.signalSessionDead = func(ctx context.Context, fingerprint string) error {
 		key := ps + ":prober:session-dead"
