@@ -45,7 +45,10 @@ type Confirmation struct {
 	Phase     string    `json:"phase"`
 	Attempts  int       `json:"attempts,omitempty"`
 	LastTry   time.Time `json:"lastTry,omitempty"`
-	At        time.Time `json:"at"`
+	// SentAt: when the KTMB cancel was last sent. A cancel that may still be in flight is
+	// not repeated until it has had time to land, even if KTMB still shows the ticket active.
+	SentAt time.Time `json:"sentAt,omitempty"`
+	At     time.Time `json:"at"`
 	// Rejected: zinc refused it permanently (unknown booking / invalid id). It is kept,
 	// never retried, so the cancel is still never re-run, and it needs a human.
 	Rejected bool `json:"rejected,omitempty"`
@@ -100,34 +103,106 @@ func (s *ConfirmStore) Begin(ctx context.Context, id openapi_types.UUID, booking
 	return got, nil
 }
 
-// Put overwrites a record (phase changes, attempts)
-func (s *ConfirmStore) Put(ctx context.Context, id openapi_types.UUID, c Confirmation) error {
+// ForcePut overwrites a record WITHOUT holding the lease. Only for tests and operator
+// tooling: the terminator itself always writes through a Lease.
+func (s *ConfirmStore) ForcePut(ctx context.Context, id openapi_types.UUID, c Confirmation) error {
 	raw, err := json.Marshal(c)
 	if err != nil {
 		return err
 	}
 	return s.r.HSet(ctx, confirmedKey, id.String(), raw).Err()
+}
+
+func leaseKey(id openapi_types.UUID) string { return leasePrefix + id.String() }
+
+// leasePrefix: one lease per booking; whoever holds it is the only worker allowed to
+// talk to KTMB about that booking
+const leasePrefix = "nitrite.tin:terminator:lease:"
+
+// leaseTTL is how long a lease lives without being renewed; a worker renews it while it
+// works, so only a dead or stuck worker's lease expires
+var leaseTTL = 60 * time.Second
+
+// Lease is one worker's exclusive claim on a booking's termination across ALL pods
+// (SET NX PX with an owner token, renewed while working, released by compare-and-delete).
+// Every record write is conditional on still holding it.
+type Lease struct {
+	s     *ConfirmStore
+	id    openapi_types.UUID
+	token string
+}
+
+var renewScript = redis.NewScript(`
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('PEXPIRE', KEYS[1], ARGV[2])
+end
+return 0`)
+
+var releaseScript = redis.NewScript(`
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0`)
+
+// the record write happens only while the lease is still ours
+var putIfLeasedScript = redis.NewScript(`
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then
+  return 0
+end
+redis.call('HSET', KEYS[2], ARGV[2], ARGV[3])
+return 1`)
+
+// Acquire takes the booking's lease, or reports false when another worker holds it
+func (s *ConfirmStore) Acquire(ctx context.Context, id openapi_types.UUID) (*Lease, bool, error) {
+	token := uuid.NewString()
+	ok, err := s.r.SetNX(ctx, leaseKey(id), token, leaseTTL).Result()
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	return &Lease{s: s, id: id, token: token}, true, nil
+}
+
+// Renew extends the lease; false means it is no longer ours
+func (l *Lease) Renew(ctx context.Context) (bool, error) {
+	n, err := renewScript.Run(ctx, l.s.r, []string{leaseKey(l.id)}, l.token, leaseTTL.Milliseconds()).Int()
+	return n == 1, err
+}
+
+// Release gives the lease up (only if it is still ours)
+func (l *Lease) Release(ctx context.Context) {
+	_, _ = releaseScript.Run(ctx, l.s.r, []string{leaseKey(l.id)}, l.token).Result()
+}
+
+// ErrLeaseLost: a write was refused because the lease is no longer ours
+var ErrLeaseLost = fmt.Errorf("the termination lease is no longer held")
+
+// Put writes the record only while the lease is held
+func (l *Lease) Put(ctx context.Context, c Confirmation) error {
+	raw, err := json.Marshal(c)
+	if err != nil {
+		return err
+	}
+	n, err := putIfLeasedScript.Run(ctx, l.s.r, []string{leaseKey(l.id), confirmedKey}, l.token, l.id.String(), string(raw)).Int()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrLeaseLost
+	}
+	return nil
 }
 
 // Ack marks a confirmation zinc acknowledged. It is kept, not deleted: deleting it
 // would let a duplicate termination message re-run the KTMB cancel.
-func (s *ConfirmStore) Ack(ctx context.Context, id openapi_types.UUID, c Confirmation) error {
+func (l *Lease) Ack(ctx context.Context, c Confirmation) error {
 	c.Acked = true
-	raw, err := json.Marshal(c)
-	if err != nil {
-		return err
-	}
-	return s.r.HSet(ctx, confirmedKey, id.String(), raw).Err()
+	return l.Put(ctx, c)
 }
 
 // Reject marks a confirmation zinc refused permanently
-func (s *ConfirmStore) Reject(ctx context.Context, id openapi_types.UUID, c Confirmation) error {
+func (l *Lease) Reject(ctx context.Context, c Confirmation) error {
 	c.Rejected = true
-	raw, err := json.Marshal(c)
-	if err != nil {
-		return err
-	}
-	return s.r.HSet(ctx, confirmedKey, id.String(), raw).Err()
+	return l.Put(ctx, c)
 }
 
 // Pending lists the confirmed cancellations still to be reported to zinc
@@ -214,11 +289,12 @@ func (t *Terminator) report(ctx context.Context, id openapi_types.UUID, c Confir
 // settle reports a stored confirmation once and updates the store: acked -> removed,
 // permanent refusal -> kept as rejected (alert), anything else -> kept for the next try.
 // It reports whether zinc acknowledged it.
-func (t *Terminator) settle(ctx context.Context, id openapi_types.UUID, c Confirmation) bool {
+func (t *Terminator) settle(ctx context.Context, ls *Lease, c Confirmation) bool {
+	id := ls.id
 	out, err := t.report(ctx, id, c)
 	switch out {
 	case reportAcked:
-		if e := t.store.Ack(ctx, id, c); e != nil {
+		if e := ls.Ack(ctx, c); e != nil {
 			t.logger.Warn().Err(e).Str("bookingId", id.String()).Msg("zinc acknowledged the cancellation but the local record could not be marked; a later report is harmless (idempotent)")
 		}
 		t.logger.Info().Str("bookingId", id.String()).Msg("zinc acknowledged the KTMB cancellation")
@@ -226,7 +302,7 @@ func (t *Terminator) settle(ctx context.Context, id openapi_types.UUID, c Confir
 	case reportPermanent:
 		t.logger.Error().Err(err).Str("alert", "ktmb_cancellation_rejected").Str("bookingId", id.String()).
 			Msg("ALERT: zinc permanently refused the KTMB cancellation report; the cancel is NOT re-run, the refund needs manual handling")
-		if e := t.store.Reject(ctx, id, c); e != nil {
+		if e := ls.Reject(ctx, c); e != nil {
 			t.logger.Error().Err(e).Str("bookingId", id.String()).Msg("Failed to mark the cancellation report as rejected")
 		}
 		return false

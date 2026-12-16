@@ -29,6 +29,10 @@ bromine:
 
 terminator:
   stateful: false
+  # never two terminator pods at once: a rolling update would overlap the old and new pod
+  # (the cross-pod STATE lease already keeps them from both cancelling; this is belt and braces)
+  strategy:
+    type: Recreate
   annotations:
     argocd.argoproj.io/sync-wave: '4'
 

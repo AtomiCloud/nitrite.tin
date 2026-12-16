@@ -45,6 +45,14 @@ serviceAccount:
   annotations: {}
   name: ''
 
+# -- Deployment strategy. RollingUpdate 0/1 is the default; a module that must never overlap
+# with its own previous pod (the terminator) sets `type: Recreate`.
+strategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxUnavailable: 0
+    maxSurge: 1
+
 # -- Drain budget (cache-and-drain §2): preStop sleep + 5 s drain + close must fit the grace.
 terminationGracePeriodSeconds: 18
 preStopSleepSeconds: 3

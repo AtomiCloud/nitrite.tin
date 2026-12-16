@@ -166,8 +166,8 @@ func TestTerminateRefundsTheRequestedTicketFromAMultiTicketPolicy(t *testing.T) 
 			BookingNo:   "B-1",
 			BookingData: "booking-data",
 			Trips: []ktmb.TicketListTripRes{{Tickets: []ktmb.TicketListTicketRes{
-				{TicketNo: "T-1", TicketData: "list-ticket-data-1"},
-				{TicketNo: "T-2", TicketData: "list-ticket-data-2"},
+				{TicketNo: "T-1", TicketData: "list-ticket-data-1", TicketStatusKey: "ACTIVE"},
+				{TicketNo: "T-2", TicketData: "list-ticket-data-2", TicketStatusKey: "ACTIVE"},
 			}}},
 		}},
 	}}

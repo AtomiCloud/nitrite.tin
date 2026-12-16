@@ -41,7 +41,7 @@ func (state *State) Terminator(c *cli.Context) error {
 		return fmt.Errorf("create zinc client: %w", err)
 	}
 
-	term := terminator.NewTerminator(&k, &s, zClient, zClient, terminator.NewConfirmStore(stateRedis.Client), state.Logger, enricherConfig)
+	term := terminator.NewTerminator(&k, &s, zClient, zClient, terminator.NewConfirmStore(stateRedis.Client), state.Logger, enricherConfig, termConfig)
 	client := terminator.New(&term, &streamRedis, state.OtelConfigurator, termConfig, state.Logger, state.Psm)
 
 	state.MarkReady()

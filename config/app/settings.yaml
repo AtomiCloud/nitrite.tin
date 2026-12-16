@@ -89,6 +89,10 @@ buyer:
 terminator:
   backoffLimit: 3
   queueName: 'terminator'
+  # KTMB ticket status keys/labels (exact, case-insensitive). Anything else is treated as
+  # unknown: the terminator alerts and retries, it never cancels or confirms on it.
+  activeStatuses: ['active', 'confirmed', 'booked', 'paid', 'issued', 'valid']
+  cancelledStatuses: ['cancelled', 'canceled', 'refunded', 'voided', 'void']
 
 recoverer:
   queueName: 'recover'

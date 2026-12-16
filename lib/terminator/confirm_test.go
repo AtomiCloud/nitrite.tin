@@ -6,10 +6,10 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
+	"github.com/AtomiCloud/nitrite.tin/lib/ktmb"
 	"github.com/AtomiCloud/nitrite.tin/lib/zinc"
 	"github.com/AtomiCloud/nitrite.tin/system/config"
 	"github.com/alicebob/miniredis/v2"
@@ -51,7 +51,7 @@ func newTermWith(t *testing.T, k *fakeRefundClient, reporter *fakeReporter, conf
 	mr := miniredis.RunT(t)
 	store := NewConfirmStore(redis.NewClient(&redis.Options{Addr: mr.Addr()}))
 	logger := zerolog.Nop()
-	term := NewTerminator(k, &fakeTermSession{}, reporter, confirm, store, &logger, config.EnricherConfig{Email: "e", Password: "p"})
+	term := NewTerminator(k, &fakeTermSession{}, reporter, confirm, store, &logger, config.EnricherConfig{Email: "e", Password: "p"}, config.TerminatorConfig{})
 	return &term, mr
 }
 
@@ -262,13 +262,13 @@ func TestStalledZincDoesNotBlockTheDrain(t *testing.T) {
 	mr := miniredis.RunT(t)
 	store := NewConfirmStore(redis.NewClient(&redis.Options{Addr: mr.Addr()}))
 	logger := zerolog.Nop()
-	term := NewTerminator(successfulKTMB(), &fakeTermSession{}, &fakeReporter{}, h, store, &logger, config.EnricherConfig{})
+	term := NewTerminator(successfulKTMB(), &fakeTermSession{}, &fakeReporter{}, h, store, &logger, config.EnricherConfig{}, config.TerminatorConfig{})
 	rec, err := store.Begin(context.Background(), terminationID(t), "B-1", "T-1", "run-1", time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
 	rec.Phase = PhaseConfirmed
-	if err := store.Put(context.Background(), terminationID(t), rec); err != nil {
+	if err := store.ForcePut(context.Background(), terminationID(t), rec); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan struct{})
@@ -364,12 +364,12 @@ func TestLostCancelReplyIsReconciledNotRecancelled(t *testing.T) {
 	}
 	// a restart: a brand-new terminator over the same STATE
 	term2 := *term
-	term2.locks = &sync.Map{}
+
 	term2.DrainConfirmations(context.Background())
 	// (the first try just failed, so the backoff applies: force it due)
 	r := recordOf(t, &term2)
 	r.LastTry = time.Time{}
-	_ = term2.store.Put(context.Background(), terminationID(t), r)
+	_ = term2.store.ForcePut(context.Background(), terminationID(t), r)
 	term2.DrainConfirmations(context.Background())
 	if confirm.calls != 1 || k.refundCalls != 1 {
 		t.Fatalf("reported once, cancelled once: reports=%d cancels=%d", confirm.calls, k.refundCalls)
@@ -386,9 +386,19 @@ func TestAmbiguousCancelIsRepeatedOnlyWhenKTMBShowsTheTicketActive(t *testing.T)
 	term, confirm := newTerm(t, k, &fakeReporter{})
 	_ = term.Terminate(context.Background(), termination(t))
 	k.refundErr = nil // KTMB is reachable again
+	// still inside the settle window: the cancel may yet land, so it is not repeated
+	r0 := recordOf(t, term)
+	r0.LastTry = time.Time{}
+	_ = term.store.ForcePut(context.Background(), terminationID(t), r0)
+	term.DrainConfirmations(context.Background())
+	if k.refundCalls != 1 {
+		t.Fatalf("a cancel sent moments ago must be given time to land: cancels=%d", k.refundCalls)
+	}
+	cancelSettle = 0
+	defer func() { cancelSettle = 3 * time.Minute }()
 	r := recordOf(t, term)
 	r.LastTry = time.Time{}
-	_ = term.store.Put(context.Background(), terminationID(t), r)
+	_ = term.store.ForcePut(context.Background(), terminationID(t), r)
 	term.DrainConfirmations(context.Background())
 	if k.refundCalls != 2 || confirm.calls != 1 {
 		t.Fatalf("KTMB proved it still active: cancels=%d reports=%d", k.refundCalls, confirm.calls)
@@ -406,7 +416,7 @@ func TestUnprovableOutcomeIsNeitherRecancelledNorConfirmed(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		r := recordOf(t, term)
 		r.LastTry = time.Time{}
-		_ = term.store.Put(context.Background(), terminationID(t), r)
+		_ = term.store.ForcePut(context.Background(), terminationID(t), r)
 		term.DrainConfirmations(context.Background())
 	}
 	if k.refundCalls != 1 || confirm.calls != 0 {
@@ -461,5 +471,171 @@ func TestReportStatusClassification(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("%d %q: got %d want %d", tc.status, tc.body, got, tc.want)
 		}
+	}
+}
+
+// ---- round 3: cross-pod lease, explicit statuses ----
+
+// two independent terminator instances over one shared STATE
+func twoInstances(t *testing.T, k1, k2 *fakeRefundClient, c1, c2 *fakeConfirm) (*Terminator, *Terminator, *miniredis.Miniredis) {
+	t.Helper()
+	mr := miniredis.RunT(t)
+	mk := func(k *fakeRefundClient, c *fakeConfirm) *Terminator {
+		store := NewConfirmStore(redis.NewClient(&redis.Options{Addr: mr.Addr()}))
+		logger := zerolog.Nop()
+		term := NewTerminator(k, &fakeTermSession{}, &fakeReporter{}, c, store, &logger, config.EnricherConfig{Email: "e", Password: "p"}, config.TerminatorConfig{})
+		return &term
+	}
+	return mk(k1, c1), mk(k2, c2), mr
+}
+
+// pod A is stuck inside the KTMB cancel; pod B (a rolling update overlap) must not
+// submit a second cancel
+func TestOverlappingPodsNeverBothSubmitACancel(t *testing.T) {
+	kA, kB := successfulKTMB(), successfulKTMB()
+	entered, release := make(chan struct{}), make(chan struct{})
+	kA.onRefund = func() { close(entered); <-release } // A is stuck mid-cancel
+	a, b, _ := twoInstances(t, kA, kB, &fakeConfirm{}, &fakeConfirm{})
+	done := make(chan struct{})
+	go func() { _ = a.Terminate(context.Background(), termination(t)); close(done) }()
+	<-entered
+
+	// B, over the same STATE, handles the very same job (and the sweep) meanwhile
+	_ = b.Terminate(context.Background(), termination(t))
+	b.DrainConfirmations(context.Background())
+	if kB.refundCalls != 0 {
+		t.Fatalf("B must not cancel while A holds the termination: %d", kB.refundCalls)
+	}
+	close(release)
+	<-done
+	if kA.refundCalls != 1 || kB.refundCalls != 0 {
+		t.Fatalf("exactly one KTMB cancel: A=%d B=%d", kA.refundCalls, kB.refundCalls)
+	}
+}
+
+// only the lease holder may write the record: a stale owner is refused
+func TestRecordWritesAreConditionalOnTheLease(t *testing.T) {
+	a, b, mr := twoInstances(t, successfulKTMB(), successfulKTMB(), &fakeConfirm{}, &fakeConfirm{})
+	ctx := context.Background()
+	rec, _ := a.store.Begin(ctx, terminationID(t), "B-1", "T-1", "run", time.Now())
+	la, ok, _ := a.store.Acquire(ctx, terminationID(t))
+	if !ok {
+		t.Fatal("A takes the lease")
+	}
+	if _, ok, _ := b.store.Acquire(ctx, terminationID(t)); ok {
+		t.Fatal("B must not take a held lease")
+	}
+	rec.Phase = PhaseCancelling
+	if err := la.Put(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	mr.FastForward(leaseTTL + time.Second) // A's lease expires (A is stuck)
+	lb, ok, _ := b.store.Acquire(ctx, terminationID(t))
+	if !ok {
+		t.Fatal("B takes the expired lease")
+	}
+	defer lb.Release(ctx)
+	rec.Phase = PhaseConfirmed
+	if err := la.Put(ctx, rec); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("a stale owner's write must be refused: %v", err)
+	}
+	if held, _ := la.Renew(ctx); held {
+		t.Fatal("a stale owner cannot renew")
+	}
+	la.Release(ctx) // a stale owner releasing must not drop B's lease
+	if _, ok, _ := a.store.Acquire(ctx, terminationID(t)); ok {
+		t.Fatal("B's lease survives A's late release")
+	}
+	if got := recordOf(t, a); got.Phase != PhaseCancelling {
+		t.Fatalf("the stale write must not have landed: %+v", got)
+	}
+}
+
+// A died mid-cancel; its lease expires; B reconciles from KTMB: the cancel landed, so
+// it confirms and does NOT cancel again
+func TestExpiredLeaseIsReconciledBeforeAnyRecancel(t *testing.T) {
+	kA, kB := successfulKTMB(), successfulKTMB()
+	cB := &fakeConfirm{}
+	a, b, mr := twoInstances(t, kA, kB, &fakeConfirm{}, cB)
+	kA.refundErr, kA.refundEffective = errors.New("pod killed"), true // the cancel committed, A never saw the reply
+	_ = a.Terminate(context.Background(), termination(t))
+	kB.cancelled = true // KTMB is shared truth
+	mr.FastForward(leaseTTL + time.Second)
+	r := recordOf(t, b)
+	r.LastTry = time.Time{}
+	_ = b.store.ForcePut(context.Background(), terminationID(t), r)
+	b.DrainConfirmations(context.Background())
+	if kB.refundCalls != 0 || cB.calls != 1 {
+		t.Fatalf("B reconciles instead of re-cancelling: cancels=%d reports=%d", kB.refundCalls, cB.calls)
+	}
+}
+
+// A is stuck with an expired lease while KTMB still shows the ticket active: inside the
+// settle window B waits; only after it, and only because KTMB shows it active, B cancels
+func TestStuckCancelIsRepeatedOnlyAfterTheSettleWindow(t *testing.T) {
+	kA, kB := successfulKTMB(), successfulKTMB()
+	kA.refundErr, kA.refundEffective = errors.New("hang"), false
+	a, b, mr := twoInstances(t, kA, kB, &fakeConfirm{}, &fakeConfirm{})
+	_ = a.Terminate(context.Background(), termination(t))
+	mr.FastForward(leaseTTL + time.Second)
+	due := func() {
+		r := recordOf(t, b)
+		r.LastTry = time.Time{}
+		_ = b.store.ForcePut(context.Background(), terminationID(t), r)
+	}
+	due()
+	b.DrainConfirmations(context.Background())
+	if kB.refundCalls != 0 {
+		t.Fatalf("inside the settle window B must wait: %d", kB.refundCalls)
+	}
+	cancelSettle = 0
+	defer func() { cancelSettle = 3 * time.Minute }()
+	due()
+	b.DrainConfirmations(context.Background())
+	if kB.refundCalls != 1 {
+		t.Fatalf("after the window, KTMB still showing it active: B cancels once: %d", kB.refundCalls)
+	}
+}
+
+// an unknown or pending KTMB status is ambiguous: never cancelled, never confirmed
+func TestUnknownOrPendingStatusIsNeitherCancelledNorConfirmed(t *testing.T) {
+	for _, status := range []string{"", "PENDING", "PROCESSING", "SOMETHING_NEW"} {
+		k := successfulKTMB()
+		list := ktmb.GenericRes[ktmb.TicketListRes]{Status: true, Data: ktmb.TicketListRes{TotalPage: 1,
+			Bookings: []ktmb.TicketListBookingRes{{BookingNo: "B-1", BookingData: "bd", Trips: []ktmb.TicketListTripRes{{Tickets: []ktmb.TicketListTicketRes{
+				{TicketNo: "T-1", TicketData: "td", TicketStatusKey: status, TicketStatusLabel: status}}}}}}}}
+		k.list = &list
+		term, confirm := newTerm(t, k, &fakeReporter{})
+		if err := term.Terminate(context.Background(), termination(t)); err != nil {
+			t.Fatal(err)
+		}
+		if k.refundCalls != 0 || confirm.calls != 0 {
+			t.Fatalf("%q: ambiguous: cancels=%d reports=%d", status, k.refundCalls, confirm.calls)
+		}
+		if r := recordOf(t, term); r.Attempts != 1 || r.Phase != PhaseStarted {
+			t.Fatalf("%q: stays recorded for retry: %+v", status, r)
+		}
+	}
+}
+
+// the vocabularies are exact-match and configurable: "cancelled-pending" is not "cancelled"
+func TestStatusVocabularyIsExactAndConfigurable(t *testing.T) {
+	logger := zerolog.Nop()
+	term := NewTerminator(nil, nil, nil, nil, nil, &logger, config.EnricherConfig{}, config.TerminatorConfig{
+		ActiveStatuses: []string{"LIVE"}, CancelledStatuses: []string{"GONE"}})
+	cases := map[string]ticketState{"live": stateActive, "GONE": stateCancelled, "active": stateUnknown,
+		"cancelled-pending": stateUnknown, "": stateUnknown}
+	for s, want := range cases {
+		if got := term.classify(false, s, ""); got != want {
+			t.Errorf("%q: got %d want %d", s, got, want)
+		}
+	}
+	if term.classify(true, "", "") != stateCancelled {
+		t.Error("a cancelled trip is cancelled")
+	}
+	def := NewTerminator(nil, nil, nil, nil, nil, &logger, config.EnricherConfig{}, config.TerminatorConfig{})
+	if def.classify(false, "Cancelled", "") != stateCancelled || def.classify(false, "ACTIVE", "") != stateActive ||
+		def.classify(false, "cancel", "") != stateUnknown {
+		t.Error("defaults apply when nothing is configured")
 	}
 }

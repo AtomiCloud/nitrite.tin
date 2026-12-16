@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/AtomiCloud/nitrite.tin/lib/ktmb"
@@ -38,42 +37,92 @@ type Terminator struct {
 	zinc         refundReporter
 	confirm      confirmReporter
 	store        *ConfirmStore
-	locks        *sync.Map // bookingId -> *sync.Mutex: one advance per booking at a time
 	logger       *zerolog.Logger
 	enrichConfig config.EnricherConfig
+
+	activeStatuses    map[string]bool
+	cancelledStatuses map[string]bool
 }
 
 // NewTerminator wires the terminator. zinc is the refund-amount reporter (best effort);
 // confirm reports the KTMB cancellation (the only signal that makes a refund payable)
 // and store is the durable STATE-cache record that lets that report be retried without
 // ever re-running the cancel.
-func NewTerminator(ktmb refundClient, s sessionProvider, zinc refundReporter, confirm confirmReporter, store *ConfirmStore, logger *zerolog.Logger, enrichConfig config.EnricherConfig) Terminator {
+func NewTerminator(ktmb refundClient, s sessionProvider, zinc refundReporter, confirm confirmReporter, store *ConfirmStore, logger *zerolog.Logger, enrichConfig config.EnricherConfig, cfg config.TerminatorConfig) Terminator {
 	return Terminator{
-		ktmb:         ktmb,
-		logger:       logger,
-		session:      s,
-		zinc:         zinc,
-		confirm:      confirm,
-		store:        store,
-		locks:        &sync.Map{},
-		enrichConfig: enrichConfig,
+		ktmb:    ktmb,
+		logger:  logger,
+		session: s,
+		zinc:    zinc,
+		confirm: confirm,
+		store:   store,
+
+		activeStatuses:    statusSet(cfg.ActiveStatuses, defaultActiveStatuses),
+		cancelledStatuses: statusSet(cfg.CancelledStatuses, defaultCancelledStatuses),
+		enrichConfig:      enrichConfig,
 	}
 }
+
+// ticketState is what KTMB's own status says about a listed ticket
+type ticketState int
+
+const (
+	stateUnknown   ticketState = iota // an unfamiliar or pending status: never acted on
+	stateActive                       // an explicitly known-active status: the only one a cancel may follow
+	stateCancelled                    // an explicitly known cancelled/refunded status
+)
 
 // foundTicket is a ticket as KTMB lists it right now
 type foundTicket struct {
 	bookingData string
 	ticketData  string
-	// cancelled: KTMB itself says this ticket (or its trip) is cancelled/refunded
-	cancelled bool
+	state       ticketState
+	status      string // the raw status, for the alert only
 }
 
 var errTicketNotFound = fmt.Errorf("ticket not found")
 
-// isCancelledLabel reads a KTMB status key/label: cancelled, refunded or voided
-func isCancelledLabel(s string) bool {
-	s = strings.ToLower(s)
-	return strings.Contains(s, "cancel") || strings.Contains(s, "refunded") || strings.Contains(s, "void")
+// errStatusUnknown: KTMB lists the ticket in a status that is neither a known-active nor a
+// known-cancelled one (for example pending), so it is neither cancelled nor confirmed
+var errStatusUnknown = fmt.Errorf("the KTMB ticket status is unknown or pending")
+
+// errCancelInFlight: a cancel was sent moments ago and may still land
+var errCancelInFlight = fmt.Errorf("a KTMB cancel was sent recently and may still be in flight")
+
+// Default KTMB status vocabularies, overridable in config (terminator.activeStatuses /
+// terminator.cancelledStatuses). Matching is exact (case-insensitive) on the ticket's
+// status key or label, never a substring: anything else is unknown and is never acted on.
+var (
+	defaultActiveStatuses    = []string{"active", "confirmed", "booked", "paid", "issued", "valid"}
+	defaultCancelledStatuses = []string{"cancelled", "canceled", "refunded", "voided", "void"}
+)
+
+// cancelSettle is how long a sent cancel is given to land before KTMB still showing the
+// ticket active is read as "it did not happen"
+var cancelSettle = 3 * time.Minute
+
+func statusSet(configured, defaults []string) map[string]bool {
+	list := configured
+	if len(list) == 0 {
+		list = defaults
+	}
+	out := map[string]bool{}
+	for _, s := range list {
+		out[strings.ToLower(strings.TrimSpace(s))] = true
+	}
+	return out
+}
+
+// classify reads the ticket's status key and label (and its trip's cancelled flag)
+func (t *Terminator) classify(tripCancelled bool, key, label string) ticketState {
+	k, l := strings.ToLower(strings.TrimSpace(key)), strings.ToLower(strings.TrimSpace(label))
+	if tripCancelled || t.cancelledStatuses[k] || t.cancelledStatuses[l] {
+		return stateCancelled
+	}
+	if t.activeStatuses[k] || t.activeStatuses[l] {
+		return stateActive
+	}
+	return stateUnknown
 }
 
 func (t *Terminator) find(ctx context.Context, userData, bookingNo, ticketNo string, page int64) (foundTicket, error) {
@@ -97,8 +146,8 @@ func (t *Terminator) find(ctx context.Context, userData, bookingNo, ticketNo str
 						return foundTicket{
 							bookingData: booking.BookingData,
 							ticketData:  ticket.TicketData,
-							cancelled: trip.IsCanceled || isCancelledLabel(ticket.TicketStatusKey) ||
-								isCancelledLabel(ticket.TicketStatusLabel),
+							state:       t.classify(trip.IsCanceled, ticket.TicketStatusKey, ticket.TicketStatusLabel),
+							status:      ticket.TicketStatusKey + "/" + ticket.TicketStatusLabel,
 						}, nil
 					}
 				}
@@ -156,10 +205,30 @@ func (t *Terminator) begin(ctx context.Context, termination BookingTermination) 
 
 // advance moves one recorded termination as far as it can go. It never returns an
 // error: failures are recorded on the record and retried by the sweep.
+//
+// Only the holder of the booking's cross-pod LEASE may talk to KTMB about it, so two
+// terminator pods that overlap (a rolling update) can never both cancel. The lease is
+// renewed while working; if it is lost mid-way the work is cancelled, and the next worker
+// reconciles from KTMB's state before any re-cancel.
 func (t *Terminator) advance(ctx context.Context, id openapi_types.UUID, seen Confirmation) {
-	mu := t.lock(id)
-	mu.Lock()
-	defer mu.Unlock()
+	ls, ok, err := t.store.Acquire(ctx, id)
+	if err != nil {
+		t.logger.Warn().Err(err).Str("bookingId", id.String()).Msg("Could not take the termination lease; leaving it for the next sweep")
+		return
+	}
+	if !ok {
+		t.logger.Info().Str("bookingId", id.String()).Msg("Another worker holds this termination; leaving it to them")
+		return
+	}
+	wctx, cancel := context.WithCancel(ctx)
+	stopped := make(chan struct{})
+	go t.keepLease(wctx, cancel, ls, stopped)
+	defer func() {
+		cancel()
+		<-stopped
+		ls.Release(context.WithoutCancel(ctx))
+	}()
+
 	rec, ok, err := t.store.Get(ctx, id) // always act on the latest record
 	if err != nil || !ok {
 		rec = seen
@@ -168,13 +237,13 @@ func (t *Terminator) advance(ctx context.Context, id openapi_types.UUID, seen Co
 		return // done: zinc has it, or it needs a human; never cancel again
 	}
 	if rec.Phase == PhaseConfirmed {
-		t.settle(ctx, id, rec)
+		t.settle(wctx, ls, rec)
 		return
 	}
-	if err := t.cancelOrReconcile(ctx, id, &rec); err != nil {
+	if err := t.cancelOrReconcile(wctx, ls, &rec); err != nil {
 		rec.Attempts++
 		rec.LastTry = time.Now().UTC()
-		if e := t.store.Put(context.WithoutCancel(ctx), id, rec); e != nil {
+		if e := ls.Put(context.WithoutCancel(ctx), rec); e != nil {
 			t.logger.Warn().Err(e).Str("bookingId", id.String()).Msg("Failed to note the failed termination attempt")
 		}
 		t.logger.Error().Err(err).Str("bookingId", id.String()).Str("phase", rec.Phase).Int("attempts", rec.Attempts).
@@ -182,9 +251,26 @@ func (t *Terminator) advance(ctx context.Context, id openapi_types.UUID, seen Co
 	}
 }
 
-func (t *Terminator) lock(id openapi_types.UUID) *sync.Mutex {
-	m, _ := t.locks.LoadOrStore(id.String(), &sync.Mutex{})
-	return m.(*sync.Mutex)
+// keepLease renews the lease until ctx ends; losing it cancels the work
+func (t *Terminator) keepLease(ctx context.Context, cancel context.CancelFunc, ls *Lease, stopped chan struct{}) {
+	defer close(stopped)
+	tick := time.NewTicker(leaseTTL / 3)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), leaseTTL/3)
+			held, err := ls.Renew(rctx)
+			rcancel()
+			if err == nil && !held {
+				t.logger.Error().Str("bookingId", ls.id.String()).Msg("The termination lease was lost; abandoning this attempt (the next worker reconciles from KTMB)")
+				cancel()
+				return
+			}
+		}
+	}
 }
 
 // cancelOrReconcile reads KTMB's own state and acts on it:
@@ -192,7 +278,8 @@ func (t *Terminator) lock(id openapi_types.UUID) *sync.Mutex {
 //   - the ticket is still active: cancel it (recording the intent first);
 //   - the ticket is not listed: if a cancel was already sent that is AMBIGUOUS
 //     (cancelled-and-gone, or never existed) so it is never guessed: an alert and a retry.
-func (t *Terminator) cancelOrReconcile(ctx context.Context, id openapi_types.UUID, rec *Confirmation) error {
+func (t *Terminator) cancelOrReconcile(ctx context.Context, ls *Lease, rec *Confirmation) error {
+	id := ls.id
 	t.logger.Info().Msg("Logging in")
 	cred, err := t.session.Login(ctx, t.enrichConfig.Email, t.enrichConfig.Password)
 	if err != nil {
@@ -210,9 +297,21 @@ func (t *Terminator) cancelOrReconcile(ctx context.Context, id openapi_types.UUI
 		t.logger.Error().Err(err).Msg("Failed to get ticket information")
 		return err
 	}
-	if ticket.cancelled {
+	switch ticket.state {
+	case stateCancelled:
 		t.logger.Info().Str("bookingId", id.String()).Msg("KTMB shows the ticket already cancelled; confirming without cancelling")
-		return t.confirmed(ctx, id, rec)
+		return t.confirmed(ctx, ls, rec)
+	case stateUnknown:
+		t.logger.Error().Str("alert", "ktmb_ticket_status_unknown").Str("bookingId", id.String()).
+			Str("bookingNo", rec.BookingNo).Str("ticketNo", rec.TicketNo).Str("ktmbStatus", ticket.status).
+			Msg("ALERT: KTMB lists the ticket in a status that is neither known-active nor known-cancelled; not cancelling and not confirming, retrying")
+		return errStatusUnknown
+	}
+	// a known-active ticket: but if a cancel was sent moments ago it may still be in
+	// flight (a stuck or lost-reply worker), so give it time to land before repeating it
+	if rec.Phase == PhaseCancelling && !rec.SentAt.IsZero() && time.Since(rec.SentAt) < cancelSettle {
+		t.logger.Info().Str("bookingId", id.String()).Msg("A cancel was sent recently; waiting for it to land before considering a repeat")
+		return errCancelInFlight
 	}
 
 	t.logger.Info().Msg("Obtain Refund Policy")
@@ -235,7 +334,8 @@ func (t *Terminator) cancelOrReconcile(ctx context.Context, id openapi_types.UUI
 	// the point of no return: record that the cancel is being sent BEFORE sending it. If
 	// that cannot be recorded KTMB is not called, so an unrecorded cancel never happens.
 	rec.Phase = PhaseCancelling
-	if err := t.store.Put(ctx, id, *rec); err != nil {
+	rec.SentAt = time.Now().UTC()
+	if err := ls.Put(ctx, *rec); err != nil {
 		rec.Phase = PhaseStarted
 		return fmt.Errorf("record the cancel before sending it: %w", err)
 	}
@@ -249,13 +349,13 @@ func (t *Terminator) cancelOrReconcile(ctx context.Context, id openapi_types.UUI
 	if !r.Status {
 		// a definitive refusal: nothing was cancelled
 		rec.Phase = PhaseStarted
-		_ = t.store.Put(context.WithoutCancel(ctx), id, *rec)
+		_ = ls.Put(context.WithoutCancel(ctx), *rec)
 		e := fmt.Errorf("failed to refund ticket: %+v", safelog.Messages(r.Messages))
 		t.logger.Error().Err(e).Strs("errors", safelog.Messages(r.Messages)).Msg("Failed to refund ticket")
 		return e
 	}
 
-	if err := t.confirmed(ctx, id, rec); err != nil {
+	if err := t.confirmed(ctx, ls, rec); err != nil {
 		return err
 	}
 
@@ -282,16 +382,21 @@ func (t *Terminator) cancelOrReconcile(ctx context.Context, id openapi_types.UUI
 // confirmed records that KTMB confirmed the cancel and reports it to zinc. If it cannot
 // be recorded the record stays in "cancelling", so the next sweep finds the ticket
 // cancelled at KTMB and confirms it then.
-func (t *Terminator) confirmed(ctx context.Context, id openapi_types.UUID, rec *Confirmation) error {
+func (t *Terminator) confirmed(ctx context.Context, ls *Lease, rec *Confirmation) error {
+	id := ls.id
 	rec.Phase = PhaseConfirmed
 	var lastErr error
 	for attempt := 0; attempt < recordAttempts; attempt++ {
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
-		err := t.store.Put(rctx, id, *rec)
+		err := ls.Put(rctx, *rec)
 		cancel()
 		if err == nil {
-			t.settle(ctx, id, *rec)
+			t.settle(ctx, ls, *rec)
 			return nil
+		}
+		if errors.Is(err, ErrLeaseLost) {
+			lastErr = err
+			break
 		}
 		lastErr = err
 		time.Sleep(time.Duration(attempt+1) * recordBackoff)
