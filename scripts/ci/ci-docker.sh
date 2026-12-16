@@ -69,11 +69,12 @@ if [[ -n ${CI_DOCKER_VERSION} ]]; then
 fi
 
 # Build cache: the GitHub Actions cache (type=gha), scoped per image. No external cache secret.
+# A cache export failure (service outage) must never fail an otherwise good build.
 cache=()
 if [[ ${CI_DOCKER_GHA_CACHE} == 'true' ]]; then
   cache=(
     --cache-from "type=gha,scope=${CI_DOCKER_IMAGE}"
-    --cache-to "type=gha,scope=${CI_DOCKER_IMAGE},mode=max"
+    --cache-to "type=gha,scope=${CI_DOCKER_IMAGE},mode=max,ignore-error=true"
   )
 fi
 
