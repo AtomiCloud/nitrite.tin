@@ -147,7 +147,8 @@ Operational / utility subcommands:
   form fields, token cached until 30s before expiry, single-flight refresh, request timeout, errors never
   contain secrets). Env overlay `NITRITE_AUTH__{TOKEN_ENDPOINT,CLIENT_ID,CLIENT_SECRET,RESOURCE,SCOPES,TIMEOUT_SECONDS}`
   (config keys `auth.logto.*`). Zinc reads the `roles` claim; the M2M app needs the `tin` role. `RequestEditor()` injects
-  a Bearer header on outbound HTTP.
+  a Bearer header on outbound HTTP. Empty `CLIENT_ID` or `CLIENT_SECRET` selects `auth.DisabledProvider`
+  (no Logto call; zinc-dependent commands idle, see `cmds/auth_idle.go`).
 - **lib/ktmb** — Hand-written HTTP client for the KTMB API (login, search, trip, reserve,
   book, pay, ticket). Supports a proxy pool (random pick from a `;`-separated list).
 - **lib/zinc** — **Generated** `oapi-codegen` client for `zinc`'s OpenAPI spec

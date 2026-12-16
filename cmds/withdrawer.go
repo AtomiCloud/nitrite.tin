@@ -30,6 +30,9 @@ func (state *State) buildWithdrawer() (*withdrawer.Client, error) {
 // stuck without a payout confirmation, and a 6-hourly reconcile sweep that
 // asks zinc to reconcile every Processing withdrawal against Airwallex
 func (state *State) Withdrawer(c *cli.Context) error {
+	if state.idleWithoutAuth(c, "withdrawer", true) {
+		return nil
+	}
 	state.Logger.Info().Msg("Starting Withdrawer")
 
 	client, err := state.buildWithdrawer()

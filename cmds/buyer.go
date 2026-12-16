@@ -13,6 +13,9 @@ import (
 )
 
 func (state *State) Buyer(c *cli.Context) error {
+	if state.idleWithoutAuth(c, "buyer", true) {
+		return nil
+	}
 	state.Logger.Info().Msg("Starting Buyer")
 
 	ktmbConfig := state.Config.Ktmb

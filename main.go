@@ -69,9 +69,12 @@ func main() {
 	cfgApp := cfg.App
 
 	config.ApplyAuthEnv(&cfg.Auth.Logto, nil)
-	cred, authErr := auth.NewLogtoM2MCredentialProvider(cfg.Auth.Logto)
+	cred, authErr := auth.NewCredentialsProvider(cfg.Auth.Logto)
 	if authErr != nil {
 		panic(authErr)
+	}
+	if auth.IsDisabled(cred) {
+		logger.Warn().Msg("M2M auth disabled: auth.logto.clientId or clientSecret is empty (NITRITE_AUTH__CLIENT_ID/_CLIENT_SECRET); Logto is never called and modules that need zinc stay idle")
 	}
 
 	psm := fmt.Sprintf("%s.%s.%s", cfgApp.Platform, cfgApp.Service, cfgApp.Module)
@@ -221,6 +224,9 @@ func main() {
 						Str("endpoint", endpoint).
 						Msg("Starting manual buy")
 
+					if state.AuthDisabled() {
+						return auth.ErrAuthDisabled
+					}
 					path := context.Args()
 					ticketPath := path.Get(0)
 					bookingNo := path.Get(1)

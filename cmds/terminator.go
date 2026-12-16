@@ -13,6 +13,9 @@ import (
 )
 
 func (state *State) Terminator(c *cli.Context) error {
+	if state.idleWithoutAuth(c, "terminator", true) {
+		return nil
+	}
 	state.Logger.Info().Msg("Starting Terminator")
 
 	ktmbConfig := state.Config.Ktmb
