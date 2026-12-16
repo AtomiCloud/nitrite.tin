@@ -33,6 +33,10 @@ type Confirmation struct {
 	// Rejected: zinc refused it permanently (unknown booking / invalid id). It is kept,
 	// never retried, so the cancel is still never re-run, and it needs a human.
 	Rejected bool `json:"rejected,omitempty"`
+	// Acked: zinc acknowledged it. The record is KEPT (never deleted): it is the proof
+	// that the cancel already ran, so a later duplicate termination message cannot
+	// re-run it. It is excluded from Pending.
+	Acked bool `json:"acked,omitempty"`
 }
 
 // ConfirmStore persists confirmations durably
@@ -79,9 +83,15 @@ func (s *ConfirmStore) Record(ctx context.Context, id openapi_types.UUID, runId 
 	return got, nil
 }
 
-// Ack removes a confirmation zinc acknowledged
-func (s *ConfirmStore) Ack(ctx context.Context, id openapi_types.UUID) error {
-	return s.r.HDel(ctx, confirmedKey, id.String()).Err()
+// Ack marks a confirmation zinc acknowledged. It is kept, not deleted: deleting it
+// would let a duplicate termination message re-run the KTMB cancel.
+func (s *ConfirmStore) Ack(ctx context.Context, id openapi_types.UUID, c Confirmation) error {
+	c.Acked = true
+	raw, err := json.Marshal(c)
+	if err != nil {
+		return err
+	}
+	return s.r.HSet(ctx, confirmedKey, id.String(), raw).Err()
 }
 
 // Reject marks a confirmation zinc refused permanently
@@ -94,7 +104,7 @@ func (s *ConfirmStore) Reject(ctx context.Context, id openapi_types.UUID, c Conf
 	return s.r.HSet(ctx, confirmedKey, id.String(), raw).Err()
 }
 
-// Pending lists the confirmations still to be reported (rejected ones excluded)
+// Pending lists the confirmations still to be reported (acknowledged and rejected ones excluded)
 func (s *ConfirmStore) Pending(ctx context.Context) (map[string]Confirmation, error) {
 	all, err := s.r.HGetAll(ctx, confirmedKey).Result()
 	if err != nil {
@@ -103,7 +113,7 @@ func (s *ConfirmStore) Pending(ctx context.Context) (map[string]Confirmation, er
 	out := map[string]Confirmation{}
 	for id, raw := range all {
 		var c Confirmation
-		if json.Unmarshal([]byte(raw), &c) != nil || c.Rejected {
+		if json.Unmarshal([]byte(raw), &c) != nil || c.Rejected || c.Acked {
 			continue
 		}
 		out[id] = c
@@ -123,6 +133,9 @@ const (
 	reportPermanent                      // 400 / 404: retrying cannot help
 )
 
+// reportTimeout bounds one report to zinc
+var reportTimeout = 15 * time.Second
+
 func newRunID() string { return uuid.NewString() }
 
 // report sends one confirmation and classifies the answer
@@ -134,7 +147,11 @@ func (t *Terminator) report(ctx context.Context, id openapi_types.UUID, c Confir
 	if !attemptIDPattern.MatchString(runId) {
 		runId = newRunID() // never send an id zinc would reject
 	}
-	resp, err := t.confirm.PostApiVVersionBookingIdKtmbCancellationConfirmed(ctx, "1.0", id,
+	// bound the whole exchange (headers and body): a zinc that accepts the connection
+	// and goes quiet must not stall the drain of every other pending report
+	rctx, cancel := context.WithTimeout(ctx, reportTimeout)
+	defer cancel()
+	resp, err := t.confirm.PostApiVVersionBookingIdKtmbCancellationConfirmed(rctx, "1.0", id,
 		zinc.PostApiVVersionBookingIdKtmbCancellationConfirmedJSONBody{AttemptId: runId})
 	if err != nil {
 		return reportRetry, err
@@ -159,8 +176,8 @@ func (t *Terminator) settle(ctx context.Context, id openapi_types.UUID, c Confir
 	out, err := t.report(ctx, id, c)
 	switch out {
 	case reportAcked:
-		if e := t.store.Ack(ctx, id); e != nil {
-			t.logger.Warn().Err(e).Str("bookingId", id.String()).Msg("zinc acknowledged the cancellation but the local record could not be removed; a later report is harmless (idempotent)")
+		if e := t.store.Ack(ctx, id, c); e != nil {
+			t.logger.Warn().Err(e).Str("bookingId", id.String()).Msg("zinc acknowledged the cancellation but the local record could not be marked; a later report is harmless (idempotent)")
 		}
 		t.logger.Info().Str("bookingId", id.String()).Msg("zinc acknowledged the KTMB cancellation")
 		return true

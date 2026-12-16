@@ -242,3 +242,58 @@ func TestFirstRecordedRunIdWins(t *testing.T) {
 		t.Fatalf("got %q then %q", a.RunId, b.RunId)
 	}
 }
+
+// an ACKNOWLEDGED confirmation is kept: a duplicate termination message after the
+// first 2xx must neither cancel again nor report again
+func TestDuplicateTerminationAfterAckNeverCancelsOrReports(t *testing.T) {
+	k := successfulKTMB()
+	term, confirm := newTerm(t, k, &fakeReporter{})
+	if err := term.Terminate(context.Background(), termination(t)); err != nil {
+		t.Fatal(err)
+	}
+	if c, ok, _ := term.store.Get(context.Background(), terminationID(t)); !ok || !c.Acked {
+		t.Fatalf("the acknowledged confirmation must stay recorded: %+v ok=%v", c, ok)
+	}
+	if err := term.Terminate(context.Background(), termination(t)); err != nil {
+		t.Fatal(err)
+	}
+	if k.refundCalls != 1 || confirm.calls != 1 {
+		t.Fatalf("cancels=%d reports=%d, want 1 and 1", k.refundCalls, confirm.calls)
+	}
+	term.DrainConfirmations(context.Background())
+	if confirm.calls != 1 {
+		t.Fatalf("an acknowledged record is not drained again: %d", confirm.calls)
+	}
+}
+
+type hangingConfirm struct{ called chan struct{} }
+
+func (h *hangingConfirm) PostApiVVersionBookingIdKtmbCancellationConfirmed(ctx context.Context, _ string, _ openapi_types.UUID, _ zinc.PostApiVVersionBookingIdKtmbCancellationConfirmedJSONBody, _ ...zinc.RequestEditorFn) (*http.Response, error) {
+	h.called <- struct{}{}
+	<-ctx.Done() // a zinc that accepts the connection and never answers
+	return nil, ctx.Err()
+}
+
+// a stalled zinc cannot block the drain: each report is bounded
+func TestStalledZincDoesNotBlockTheDrain(t *testing.T) {
+	reportTimeout = 50 * time.Millisecond
+	defer func() { reportTimeout = 15 * time.Second }()
+	h := &hangingConfirm{called: make(chan struct{}, 4)}
+	mr := miniredis.RunT(t)
+	store := NewConfirmStore(redis.NewClient(&redis.Options{Addr: mr.Addr()}))
+	logger := zerolog.Nop()
+	term := NewTerminator(successfulKTMB(), &fakeTermSession{}, &fakeReporter{}, h, store, &logger, config.EnricherConfig{})
+	if _, err := store.Record(context.Background(), terminationID(t), "run-1", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { term.DrainConfirmations(context.Background()); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the drain must return once the report times out")
+	}
+	if pendingCount(t, &term) != 1 {
+		t.Fatal("the timed-out report stays pending for the next try")
+	}
+}

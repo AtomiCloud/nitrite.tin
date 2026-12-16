@@ -107,7 +107,7 @@ func (t *Terminator) Terminate(ctx context.Context, termination BookingTerminati
 		return fmt.Errorf("read the recorded cancellation: %w", err)
 	} else if ok {
 		t.logger.Info().Str("bookingId", termination.Id.String()).Msg("KTMB cancellation already confirmed for this booking; reporting it without cancelling again")
-		if !c.Rejected {
+		if !c.Rejected && !c.Acked {
 			t.settle(ctx, termination.Id, c)
 		}
 		return nil
