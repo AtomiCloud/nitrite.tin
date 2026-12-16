@@ -48,6 +48,16 @@ File keys `auth.logto.{tokenEndpoint,clientId,clientSecret,resource,scopes,timeo
 | `NITRITE_AUTH__SCOPES`          | space-separated scopes, default `tin`                                                                                   |
 | `NITRITE_AUTH__TIMEOUT_SECONDS` | HTTP timeout                                                                                                            |
 
+## Disabled mode (Logto not provisioned yet)
+
+If `NITRITE_AUTH__CLIENT_ID` or `NITRITE_AUTH__CLIENT_SECRET` (or the file keys) is empty, tin starts with M2M
+auth **disabled**: it logs one warning, never calls Logto and never builds a zinc client. The modules that need
+zinc (`buyer`, `terminator`, `cdc`, `withdrawer`, `recoverer`) log that they are idle, are marked ready and wait
+for the termination signal (no crash loop). `ktmb-cost-backfill` logs and exits 0; the interactive `recover` and
+`manual-buy` commands fail with `m2m auth is disabled`. Modules that do not call zinc (poller, reserver, enricher,
+loginer, spawner, prober) are unaffected. With both values present the config is validated exactly as before
+(`resource` required, malformed endpoint fails startup). Provide both values and restart to enable auth.
+
 Local run: map the zinc seed `.env` values `LOGTO_TIN_CLIENT_ID` / `LOGTO_TIN_CLIENT_SECRET` to
 `NITRITE_AUTH__CLIENT_ID` / `NITRITE_AUTH__CLIENT_SECRET`. Never commit them.
 

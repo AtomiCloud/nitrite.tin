@@ -7,6 +7,9 @@ import (
 )
 
 func (state *State) Cdc(c *cli.Context) error {
+	if state.idleWithoutAuth(c, "cdc", true) {
+		return nil
+	}
 	state.Logger.Info().Msg("Starting Count Syncer")
 
 	mainRedis := state.Redis("main")

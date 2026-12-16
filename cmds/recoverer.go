@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/AtomiCloud/nitrite.tin/lib"
+	"github.com/AtomiCloud/nitrite.tin/lib/auth"
 	"github.com/AtomiCloud/nitrite.tin/lib/encryptor"
 	"github.com/AtomiCloud/nitrite.tin/lib/ktmb"
 	"github.com/AtomiCloud/nitrite.tin/lib/recoverer"
@@ -50,6 +51,9 @@ func (state *State) buildRecoverer(ctx context.Context) (*recoverer.Client, *zin
 
 // Recoverer runs the drain/sweep daemon and answers admin KTMB account checks
 func (state *State) Recoverer(c *cli.Context) error {
+	if state.idleWithoutAuth(c, "recoverer", true) {
+		return nil
+	}
 	state.Logger.Info().Msg("Starting Recoverer")
 
 	client, _, err := state.buildRecoverer(c.Context)
@@ -70,6 +74,10 @@ func (state *State) Recoverer(c *cli.Context) error {
 // direction: looks them up via zinc, confirms interactively, parks them in
 // Recovering and runs the standard classification synchronously
 func (state *State) Recover(c *cli.Context) error {
+	// interactive admin command: fail loudly instead of idling
+	if state.AuthDisabled() {
+		return auth.ErrAuthDisabled
+	}
 	args := c.Args()
 	passport := args.Get(0)
 	date := args.Get(1)

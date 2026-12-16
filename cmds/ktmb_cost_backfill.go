@@ -14,6 +14,9 @@ import (
 )
 
 func (state *State) KtmbCostBackfill(c *cli.Context) error {
+	if state.idleWithoutAuth(c, "ktmb-cost-backfill", false) {
+		return nil
+	}
 	status := ktmbcost.StatusCompleted
 	switch c.String("status") {
 	case "completed":
