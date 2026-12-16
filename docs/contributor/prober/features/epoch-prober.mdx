@@ -432,5 +432,5 @@ fanout 1 → ~12 Jobs; fanout 2 → ~24 Jobs. Each Job ≈ 250 mCPU / 128 Mi.
 | Detection pods         | ~12 × (1 CPU / 1 Gi) pollees + 2 pollers + 1 loginer | 1 spawner + ~12–24 short-lived prober Jobs (≈ 3–6 CPU / 1.5–3 Gi total), scaling with demand × fanout |
 | Redis                  | MAIN + STREAM + **LIVE**                             | MAIN + STREAM                                                                                         |
 | Accounts               | N disposable (pool) + 1 funded                       | the same 1 funded account, pool deleted                                                               |
-| Cross-repo pins        | tin↔helium image/config/CLI triple                   | none                                                                                                  |
+| Cross-repo pins        | tin↔helium image/config/CLI triple                  | none                                                                                                  |
 | Detection→hold latency | poll + pub/sub + diff + normalizer + reserve         | one Reserve RTT                                                                                       |
