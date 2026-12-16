@@ -17,4 +17,15 @@ type RecoverDto struct {
 	BookingNo      string `json:"bookingNo"`
 	TicketNo       string `json:"ticketNo"`
 	Attempts       int    `json:"attempts"`
+	// AttemptId is the card payment attempt zinc bound at buying (empty for
+	// wallet bookings); the recoverer sends it back on complete
+	AttemptId string `json:"attemptId,omitempty"`
+	// Uncertain marks a Pay/Complete whose outcome is unknown (the ticket may
+	// exist); the recoverer must not recycle or refund it until reconciled.
+	// UncertainAt (RFC3339) is when it was parked.
+	Uncertain   bool   `json:"uncertain,omitempty"`
+	UncertainAt string `json:"uncertainAt,omitempty"`
+	// Reconstructed marks an item rebuilt from zinc by the sweep (never queued, so
+	// never serialized): nothing the buyer knew about Pay came with it
+	Reconstructed bool `json:"-"`
 }

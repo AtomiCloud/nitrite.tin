@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"github.com/AtomiCloud/nitrite.tin/lib/auth"
 	"github.com/AtomiCloud/nitrite.tin/lib/otelredis"
+	"github.com/AtomiCloud/nitrite.tin/lib/safelog"
 	"github.com/AtomiCloud/nitrite.tin/lib/zinc"
 	"github.com/AtomiCloud/nitrite.tin/system/config"
 	"github.com/AtomiCloud/nitrite.tin/system/telemetry"
@@ -144,7 +145,7 @@ func (c *Cdc) sync(ctx context.Context, tracer trace.Tracer) error {
 	er = json.Unmarshal(content, &data)
 	if er != nil {
 		c.logger.Error().Err(er).
-			Str("content", string(content)).
+			Str("content", safelog.Body(content)).
 			Msg("Failed to decode response from CDC endpoint")
 		return er
 	}

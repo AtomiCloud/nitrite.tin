@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/AtomiCloud/nitrite.tin/lib/safelog"
 	"sync"
 	"time"
 
@@ -45,7 +46,10 @@ type Runner struct {
 	signalSessionDead func(context.Context, string) error
 }
 
-func NewRunner(k ktmbClient, store *Store, mainRedis, streamRedis *otelredis.OtelRedis,
+// NewRunner wires the prober. The durable hold-release list lives on stateRedis (the
+// non-evicting STATE cache): losing a record there would leave a held seat until KTMB
+// expires it. Tallies and the session-dead signal are pure caches on mainRedis.
+func NewRunner(k ktmbClient, store *Store, mainRedis, stateRedis, streamRedis *otelredis.OtelRedis,
 	encr encryptor.Encryptor[reserver.ReserveDto], cfg config.ProberConfig, streams config.StreamConfig,
 	appInfo, ps, psm string, location *time.Location, logger *zerolog.Logger) *Runner {
 	runner := &Runner{ktmb: k, store: store, encryptor: encr,
@@ -59,13 +63,13 @@ func NewRunner(k ktmbClient, store *Store, mainRedis, streamRedis *otelredis.Ote
 	}
 	releaseKey := ps + ":prober:release"
 	runner.persistRelease = func(ctx context.Context, encrypted string) error {
-		return mainRedis.LPush(ctx, releaseKey, encrypted).Err()
+		return stateRedis.LPush(ctx, releaseKey, encrypted).Err()
 	}
 	runner.listReleases = func(ctx context.Context, limit int) ([]string, error) {
-		return mainRedis.LRange(ctx, releaseKey, 0, int64(limit-1)).Result()
+		return stateRedis.LRange(ctx, releaseKey, 0, int64(limit-1)).Result()
 	}
 	runner.removeRelease = func(ctx context.Context, encrypted string) error {
-		return mainRedis.LRem(ctx, releaseKey, 1, encrypted).Err()
+		return stateRedis.LRem(ctx, releaseKey, 1, encrypted).Err()
 	}
 	runner.signalSessionDead = func(ctx context.Context, fingerprint string) error {
 		key := ps + ":prober:session-dead"
@@ -199,7 +203,7 @@ func (r *Runner) probeSlot(ctx context.Context, cancelEpoch context.CancelFunc, 
 					continue
 				default:
 					r.logger.Warn().Str("slot", target.Key()).Int("status", statusErr.StatusCode).
-						Str("body", statusErr.Body).Msg("Unclassified KTMB HTTP response")
+						Str("body", safelog.Text(statusErr.Body)).Msg("Unclassified KTMB HTTP response")
 				}
 			}
 			tally.Errors++
@@ -262,7 +266,7 @@ func (r *Runner) probeSlot(ctx context.Context, cancelEpoch context.CancelFunc, 
 			}
 		default:
 			tally.Errors++
-			r.logger.Warn().Str("slot", target.Key()).Strs("messages", response.Messages).
+			r.logger.Warn().Str("slot", target.Key()).Strs("messages", safelog.Messages(response.Messages)).
 				Msg("Unclassified KTMB Reserve response")
 			errorsSeen++
 			if errorsSeen >= errorLimit || !sleepContext(ctx, exponential(baseBackoff, errorsSeen)) {
@@ -278,7 +282,7 @@ func (r *Runner) markSessionDead(ctx context.Context, cancelEpoch context.Cancel
 	signalCtx, signalCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer signalCancel()
 	if err := r.signalSessionDead(signalCtx, SessionFingerprint(userData)); err != nil {
-		r.logger.Error().Err(err).Str("slot", target.Key()).Strs("messages", messages).
+		r.logger.Error().Err(err).Str("slot", target.Key()).Strs("messages", safelog.Messages(messages)).
 			Msg("Failed to persist dead KTMB session signal")
 	}
 }
@@ -295,7 +299,7 @@ func (r *Runner) refreshSlot(ctx context.Context, userData string, target Target
 }
 
 func (r *Runner) acceptHold(ctx context.Context, userData, bookingData string, target Target) (bool, error) {
-	dto := reserver.ReserveDto{UserData: userData, BookingData: bookingData, Direction: target.Direction, Date: target.Date, Time: target.Time}
+	dto := reserver.ReserveDto{UserData: userData, BookingData: bookingData, Direction: target.Direction, Date: target.Date, Time: target.Time, ReservedAt: time.Now().UTC().Format(time.RFC3339)}
 	if r.config.DryRun {
 		return r.compensateHold(ctx, dto, errors.New("dry-run hold must be released"))
 	}
@@ -323,7 +327,7 @@ func (r *Runner) compensateHold(ctx context.Context, dto reserver.ReserveDto, ca
 		return false, cause
 	}
 	if cancelErr == nil {
-		cancelErr = fmt.Errorf("KTMB cancel rejected: %v", response.Messages)
+		cancelErr = fmt.Errorf("KTMB cancel rejected: %v", safelog.Messages(response.Messages))
 	}
 	encrypted, encryptErr := r.encryptor.EncryptAny(dto)
 	if encryptErr != nil {
@@ -386,7 +390,7 @@ func (r *Runner) drainReleases(ctx context.Context, currentUserData string) erro
 				if signalErr := r.signalSessionDead(cleanupCtx, SessionFingerprint(cancelUserData)); signalErr != nil {
 					r.logger.Error().Err(signalErr).Msg("Failed to signal session rejected during durable hold release")
 				}
-				r.logger.Error().Err(cancelErr).Strs("messages", messages).
+				r.logger.Error().Err(cancelErr).Strs("messages", safelog.Messages(messages)).
 					Msg("Session-rejected durable prober hold release remains pending")
 				return nil
 			}
@@ -394,10 +398,10 @@ func (r *Runner) drainReleases(ctx context.Context, currentUserData string) erro
 				if removeErr := r.removeRelease(cleanupCtx, encrypted); removeErr != nil {
 					return removeErr
 				}
-				r.logger.Warn().Strs("messages", response.Messages).Msg("Removed terminal durable prober release")
+				r.logger.Warn().Strs("messages", safelog.Messages(response.Messages)).Msg("Removed terminal durable prober release")
 				continue
 			}
-			r.logger.Error().Err(cancelErr).Strs("messages", response.Messages).
+			r.logger.Error().Err(cancelErr).Strs("messages", safelog.Messages(response.Messages)).
 				Msg("Durable prober hold release remains pending")
 			continue
 		}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/AtomiCloud/nitrite.tin/lib/ktmb"
+	"github.com/AtomiCloud/nitrite.tin/lib/safelog"
 	"github.com/rs/zerolog"
 	"strings"
 	"time"
@@ -39,31 +40,45 @@ type PurchaseResult struct {
 	KtmbCurrency string
 }
 
-func (c *Buyer) Buy(ctx context.Context, userData, bookingData string, p Passenger, direction, date, t string) (PurchaseResult, error) {
+// BuyHooks are optional callbacks into the buy flow
+type BuyHooks struct {
+	// BeforePay runs after the pay fence and immediately before KTMB Pay. An error
+	// aborts the purchase as a pre-payment failure (the seat is released): it is
+	// where the caller makes its durable "Pay is about to run" records.
+	BeforePay func(ctx context.Context) error
+}
+
+func (c *Buyer) Buy(ctx context.Context, userData, bookingData string, p Passenger, direction, date, t string, hooks ...BuyHooks) (PurchaseResult, error) {
 
 	sd := time.Duration(c.sleepBuffer) * time.Second
 	c.logger.Info().Msg("Initialize booking...")
+	orig := ktmbTokens{UserData: userData, BookingData: bookingData}
 	start, err := c.ktmb.BookStartContext(ctx, userData, bookingData)
 	if err != nil {
 		c.logger.Error().Err(err).Msg("Failed to start booking process")
-		return PurchaseResult{}, err
+		return PurchaseResult{}, &PrePayError{Cause: err, Tokens: orig}
 	}
 
 	if !start.Status {
-		e := fmt.Errorf("failed to start booking process: %+v", start.Messages)
-		c.logger.Error().Err(e).Strs("errors", start.Messages).Msg("Failed to start booking process")
-		return PurchaseResult{}, e
+		e := fmt.Errorf("failed to start booking process: %+v", safelog.Messages(start.Messages))
+		c.logger.Error().Err(e).Strs("errors", safelog.Messages(start.Messages)).Msg("Failed to start booking process")
+		return PurchaseResult{}, &PrePayError{Cause: e, Tokens: orig}
 	}
+	// the freshest tokens KTMB has issued for this hold, used to cancel it on any pre-payment failure
+	latest := tokensOr(ktmbTokens{UserData: start.Data.UserData, BookingData: start.Data.BookingData}, orig)
 
+	c.logger.Info().Str("bookingExpiryDateTime", start.Data.BookingExpiryDateTime).Any("bookingExpiryTimeSpan", start.Data.BookingExpiryTimeSpan).Msg("KTMB hold expiry at BookStart")
 	c.logger.Info().Int("sleepDuration", c.sleepBuffer).Msg("Booking Complete. Sleeping to prevent overloading...")
-	time.Sleep(sd)
+	if e := pause(ctx, sd); e != nil {
+		return PurchaseResult{}, &PrePayError{Cause: e, Tokens: latest}
+	}
 	c.logger.Info().Int("sleepDuration", c.sleepBuffer).Msg("Sleep Complete. Setting Passenger...")
 
 	if len(start.Data.Passengers) == 0 {
 		// pre-payment: no money moved yet, so a plain error (retry) is safe
-		e := fmt.Errorf("book start response carries no passengers: %+v", start.Messages)
+		e := fmt.Errorf("book start response carries no passengers: %+v", safelog.Messages(start.Messages))
 		c.logger.Error().Err(e).Msg("Malformed book start response")
-		return PurchaseResult{}, e
+		return PurchaseResult{}, &PrePayError{Cause: e, Tokens: latest}
 	}
 	bd1 := start.Data.BookingData
 	ud1 := start.Data.UserData
@@ -92,22 +107,26 @@ func (c *Buyer) Buy(ctx context.Context, userData, bookingData string, p Passeng
 	})
 	if err != nil {
 		c.logger.Error().Err(err).Str("date", date).Str("time", t).Str("dir", direction).Msg("Failed to set passenger")
-		return PurchaseResult{}, err
+		return PurchaseResult{}, &PrePayError{Cause: err, Tokens: latest}
 	}
+	latest = tokensOr(ktmbTokens{UserData: passenger.Data.UserData, BookingData: passenger.Data.BookingData}, latest)
 
 	if !passenger.Status {
 		if matchesConflict(c.conflictPatterns, passenger.Messages) {
 			e := &ConflictError{Messages: passenger.Messages}
-			c.logger.Error().Err(e).Strs("errors", passenger.Messages).Str("date", date).Str("time", t).Str("dir", direction).Msg("Passenger conflict detected (duplicate passport)")
+			c.logger.Error().Err(e).Strs("errors", safelog.Messages(passenger.Messages)).Str("date", date).Str("time", t).Str("dir", direction).Msg("Passenger conflict detected (duplicate passport)")
 			return PurchaseResult{}, e
 		}
-		e := fmt.Errorf("failed to set passenger: %+v", passenger.Messages)
-		c.logger.Error().Err(e).Strs("errors", passenger.Messages).Str("date", date).Str("time", t).Str("dir", direction).Msg("Failed to set passenger")
-		return PurchaseResult{}, e
+		e := fmt.Errorf("failed to set passenger: %+v", safelog.Messages(passenger.Messages))
+		c.logger.Error().Err(e).Strs("errors", safelog.Messages(passenger.Messages)).Str("date", date).Str("time", t).Str("dir", direction).Msg("Failed to set passenger")
+		return PurchaseResult{}, &PrePayError{Cause: e, Tokens: latest}
 	}
 
+	c.logger.Info().Str("bookingExpiryDateTime", passenger.Data.BookingExpiryDateTime).Any("bookingExpiryTimeSpan", passenger.Data.BookingExpiryTimeSpan).Msg("KTMB hold expiry at SetPassenger")
 	c.logger.Info().Int("sleepDuration", c.sleepBuffer).Float32("walletBalance", passenger.Data.EWalletBalanceAmount).Float32("paymentAmount", passenger.Data.PaymentAmount).Msg("Passenger Set. Sleeping to prevent overloading...")
-	time.Sleep(sd)
+	if e := pause(ctx, sd); e != nil {
+		return PurchaseResult{}, &PrePayError{Cause: e, Tokens: latest}
+	}
 	c.logger.Info().Int("sleepDuration", c.sleepBuffer).Msg("Sleep Complete. Performing Payment...")
 
 	bd2 := passenger.Data.BookingData
@@ -117,25 +136,36 @@ func (c *Buyer) Buy(ctx context.Context, userData, bookingData string, p Passeng
 	// released and the booking reverted to Pending (RevertError) so nothing is
 	// left held at KTMB.
 	if !c.payEnabled {
-		e := &RevertError{Messages: []string{"buyer.payEnabled is false: refusing to call KTMB Pay"}, UserData: ud2, BookingData: bd2}
+		e := &RevertError{Messages: []string{"buyer.payEnabled is false: refusing to call KTMB Pay"}, UserData: ud2, BookingData: bd2, Fenced: true}
 		c.logger.Warn().Str("date", date).Str("time", t).Str("dir", direction).Msg("buyer.payEnabled is false: KTMB Pay refused (reservation will be released)")
 		return PurchaseResult{}, e
+	}
+
+	for _, h := range hooks {
+		if h.BeforePay == nil {
+			continue
+		}
+		if e := h.BeforePay(ctx); e != nil {
+			c.logger.Error().Err(e).Msg("Pre-pay durable records could not be written, not paying")
+			return PurchaseResult{}, &PrePayError{Cause: e, Tokens: latest}
+		}
 	}
 
 	pay, err := c.ktmb.PayContext(ctx, ud2, bd2, "KtmbEWallet", passenger.Data.PaymentAmount)
 	if err != nil {
 		c.logger.Error().Err(err).Msg("Failed to pay")
-		return PurchaseResult{}, err
+		// the request may have reached KTMB: never release, reconcile first
+		return PurchaseResult{}, &UncertainError{Stage: "pay", Cause: err}
 	}
 	if !pay.Status {
 		if matchesConflict(c.revertPatterns, pay.Messages) {
 			e := &RevertError{Messages: pay.Messages, UserData: ud2, BookingData: bd2}
-			c.logger.Warn().Err(e).Strs("errors", pay.Messages).Str("date", date).Str("time", t).Str("dir", direction).Msg("Transient pay failure with no ticket bought (revertable)")
+			c.logger.Warn().Err(e).Strs("errors", safelog.Messages(pay.Messages)).Str("date", date).Str("time", t).Str("dir", direction).Msg("Transient pay failure with no ticket bought (revertable)")
 			return PurchaseResult{}, e
 		}
-		e := fmt.Errorf("failed to pay: %+v", pay.Messages)
-		c.logger.Error().Err(e).Strs("errors", pay.Messages).Msg("Failed to pay")
-		return PurchaseResult{}, e
+		e := fmt.Errorf("failed to pay: %+v", safelog.Messages(pay.Messages))
+		c.logger.Error().Err(e).Strs("errors", safelog.Messages(pay.Messages)).Msg("Failed to pay")
+		return PurchaseResult{}, &UncertainError{Stage: "pay", Cause: e}
 	}
 
 	c.logger.Info().Int("sleepDuration", c.sleepBuffer).Msg("Payment Complete. Sleeping to prevent overloading...")
@@ -147,12 +177,12 @@ func (c *Buyer) Buy(ctx context.Context, userData, bookingData string, p Passeng
 	complete, err := c.ktmb.CompleteContext(ctx, ud2, bd3)
 	if err != nil {
 		c.logger.Error().Err(err).Msg("Failed to complete")
-		return PurchaseResult{}, err
+		return PurchaseResult{}, &UncertainError{Stage: "complete", Cause: err}
 	}
 	if !complete.Status {
-		e := fmt.Errorf("failed to complete: %+v", complete.Messages)
-		c.logger.Error().Err(e).Strs("errors", complete.Messages).Msg("Failed to complete")
-		return PurchaseResult{}, e
+		e := fmt.Errorf("failed to complete: %+v", safelog.Messages(complete.Messages))
+		c.logger.Error().Err(e).Strs("errors", safelog.Messages(complete.Messages)).Msg("Failed to complete")
+		return PurchaseResult{}, &UncertainError{Stage: "complete", Cause: e}
 	}
 
 	c.logger.Info().Int("sleepDuration", c.sleepBuffer).Msg("Purchase flow completed. Sleeping to prevent overloading...")
@@ -218,4 +248,19 @@ func ticketIdsOf(complete ktmb.CompleteRes) (string, string, error) {
 
 func (c *Buyer) Release(ctx context.Context, userData, bookingData string) (ktmb.GenericRes[*interface{}], error) {
 	return c.ktmb.CancelContext(ctx, userData, bookingData)
+}
+
+// pause sleeps for d, returning early with the context's error when cancelled
+func pause(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }

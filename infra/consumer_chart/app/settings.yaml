@@ -14,6 +14,16 @@ cache:
     ssl: false
     endpoints:
       0: 'zinc-streamcache-master:6379'
+  # STATE holds every key whose loss would change a seat or money decision (hold
+  # guards and ownership, pay intents and markers, attempt records, the recover
+  # queue, recycle history, the wallet-low flag). It MUST be a non-evicting,
+  # persistent instance: never the cache-mode MAIN. Password: ATOMI_CACHE__STATE__PASSWORD
+  # (secret nitrite-statecache-password, key STATECACHE).
+  STATE:
+    password: ''
+    ssl: false
+    endpoints:
+      0: 'tin-statecache:6379'
 
 # the amount of time before the pollers and reserver stops
 buffers:
@@ -60,6 +70,21 @@ buyer:
   # refusal; meanwhile the recoverer HOLDS bookings (manual intervention) and
   # never refunds them as Duplicate, nor expires recycled ones.
   walletLowHoldMinutes: 60
+  # card bookings: when zinc answers buying with 402 card_declined / 409
+  # card_auth_unknown|stale the held seat is offered to the NEXT pending booking
+  # for the slot, at most this many offers or this many seconds per seat, then
+  # it is released
+  maxCardOffersPerSeat: 3
+  cardOfferBudgetSeconds: 30
+  # a seat older than this (reservedAt) is released rather than re-offered to
+  # another card booking
+  maxSeatAgeForCardSeconds: 120
+  # every zinc call of the offer loop has this deadline
+  zincCallTimeoutSeconds: 15
+  # seat releases KTMB could not confirm before shutdown are queued here and retried
+  pendingReleaseQueue: 'buyer-pending-release'
+  # send every already-offered booking id to GET reserve as repeated exclude=<id> params (max 20)
+  passOfferedIds: true
 
 terminator:
   backoffLimit: 3
@@ -88,6 +113,10 @@ recoverer:
   # idempotent, so it is safe to leave enabled everywhere.
   repairEnable: true
   repairLimit: 100
+  # a booking parked after an uncertain Pay/Complete is not recycled before this
+  uncertainGraceMinutes: 60
+  # the sweep also reconciles bookings stuck in Buying this long (paid but never parked)
+  stuckBuyingMinutes: 15
   # KTMB PrintTicket error substrings that DEFINITIVELY mean the booking or
   # ticket is unknown to KTMB — only these park the booking for a human; any
   # other error (network, 5xx, session expiry) is retried next sweep. An empty

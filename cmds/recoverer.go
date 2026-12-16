@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/AtomiCloud/nitrite.tin/lib/safelog"
 	"io"
 	"net/http"
 	"os"
@@ -26,7 +27,8 @@ func (state *State) buildRecoverer(ctx context.Context) (*recoverer.Client, *zin
 	ktmbConfig := state.Config.Ktmb
 	buyerCfg := state.Config.Buyer
 
-	mainRedis := state.Redis("main")
+	mainRedis := state.Redis("main") // the KTMB login session cache only
+	stateRedis := state.Redis("state")
 	streamRedis := state.Redis("stream")
 	k := ktmb.New(ctx, ktmbConfig.ApiUrl, ktmbConfig.AppUrl, ktmbConfig.RequestSignature, state.Logger, ktmbConfig.Proxy, ktmb.WarmConfig{})
 
@@ -44,7 +46,7 @@ func (state *State) buildRecoverer(ctx context.Context) (*recoverer.Client, *zin
 
 	s := session.New(&k, &mainRedis, state.Logger, state.Config.Ktmb.LoginKey, loginEncr)
 
-	client := recoverer.New(k, &s, &mainRedis, &streamRedis, zClient, recoverEncr, state.OtelConfigurator,
+	client := recoverer.New(k, &s, &stateRedis, &streamRedis, zClient, recoverEncr, state.OtelConfigurator,
 		state.Logger, state.Config.Recoverer, state.Config.Enricher, state.Psm, state.Location)
 	return client, zClient, nil
 }
@@ -105,7 +107,7 @@ func (state *State) Recover(c *cli.Context) error {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("failed to search bookings: status %d: %s", resp.StatusCode, string(body))
+		return fmt.Errorf("failed to search bookings: status %d: %s", resp.StatusCode, safelog.Body(body))
 	}
 	content, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -174,7 +176,7 @@ func postTransition(c *cli.Context, id uuid.UUID, name string,
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("failed to mark booking as %s: status %d: %s", name, resp.StatusCode, string(body))
+		return fmt.Errorf("failed to mark booking as %s: status %d: %s", name, resp.StatusCode, safelog.Body(body))
 	}
 	return nil
 }

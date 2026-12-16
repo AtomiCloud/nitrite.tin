@@ -396,3 +396,36 @@ func TestProcessSignalStuckWorkerReportsExhaustedDrainAndStillCloses(t *testing.
 		t.Fatalf("not-ready must precede the drain: %s", joined)
 	}
 }
+
+// work tracked as durable finishes its write BEFORE the closers run, even when
+// the drain budget is exhausted and the work only unwinds after the hard cancel
+func TestTrackedDurableWorkFinishesBeforeClosersRunOnHardDrain(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	var mu sync.Mutex
+	var order []string
+	rec := func(s string) { mu.Lock(); order = append(order, s); mu.Unlock() }
+	reg := &Registry{}
+	reg.Add(func(context.Context) error { rec("redis-closed"); return nil })
+	started := make(chan struct{})
+	work := func(wctx context.Context) error {
+		done := reg.Track()
+		go func() {
+			defer done()
+			ictx, end := InFlight(wctx)
+			defer end()
+			close(started)
+			<-ictx.Done()                      // stuck until the hard cancel
+			time.Sleep(100 * time.Millisecond) // the cleanup's durable write
+			rec("record-written")
+		}()
+		<-wctx.Done()
+		select {} // ignores the stop: abandoned after the drain
+	}
+	go func() { <-started; cancel() }()
+	_ = Run(ctx, 1500*time.Millisecond, reg, work)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(order) != 2 || order[0] != "record-written" || order[1] != "redis-closed" {
+		t.Fatalf("order = %v, want the record written before Redis closes", order)
+	}
+}

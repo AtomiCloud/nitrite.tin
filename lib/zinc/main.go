@@ -69,6 +69,17 @@ type BookingPrincipalRes struct {
 	// NOTE: manually added for the zinc recovery-retry contract (zinc PR #35);
 	// regenerate via `pls sdk:gen` against a zinc carrying that PR to reconcile.
 	RecoveryRetries *int32 `json:"recoveryRetries,omitempty"`
+	// PaymentAttemptId is the card payment attempt zinc bound to this booking
+	// when POST Booking/buying/{id} answered 200 (null for wallet bookings);
+	// machine/complete must send it back as the attemptId form field.
+	// NOTE: manually added for the card attempt-binding contract (zinc PR #18).
+	PaymentAttemptId *openapi_types.UUID `json:"paymentAttemptId,omitempty"`
+	// PaymentAttemptUncertain is true while the card attempt is Authorizing or
+	// Unknown (GET Booking/machine/booking/{id} only).
+	PaymentAttemptUncertain *bool `json:"paymentAttemptUncertain,omitempty"`
+	// PaymentAttemptUncertainAt is when the attempt's outcome became uncertain
+	// (GET Booking/machine/booking/{id} only; zinc PR 18 contract).
+	PaymentAttemptUncertainAt *time.Time `json:"paymentAttemptUncertainAt,omitempty"`
 }
 
 // BookingRes defines model for BookingRes.
@@ -442,6 +453,10 @@ type GetApiVVersionBookingParams struct {
 	// NOTE: manually added for the zinc recovery-retry contract (zinc PR #35);
 	// regenerate via `pls sdk:gen` against a zinc carrying that PR to reconcile.
 	MissingTicket *bool `form:"MissingTicket,omitempty" json:"MissingTicket,omitempty"`
+	// StuckForMinutes filters to bookings that have sat in their status for at
+	// least this long (the helium reverter uses it with Status=Buying).
+	// NOTE: manually added; regenerate via `pls sdk:gen`.
+	StuckForMinutes *int32 `form:"StuckForMinutes,omitempty" json:"StuckForMinutes,omitempty"`
 }
 
 // PostApiVVersionBookingCancelIdParams defines parameters for PostApiVVersionBookingCancelId.
@@ -2516,6 +2531,10 @@ func NewGetApiVVersionBookingRequest(server string, version string, params *GetA
 				}
 			}
 
+		}
+
+		if params.StuckForMinutes != nil {
+			queryValues.Add("StuckForMinutes", fmt.Sprint(*params.StuckForMinutes))
 		}
 
 		queryURL.RawQuery = queryValues.Encode()

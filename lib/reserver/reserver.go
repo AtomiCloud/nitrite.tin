@@ -7,6 +7,7 @@ import (
 	"github.com/AtomiCloud/nitrite.tin/lib/enricher"
 	"github.com/AtomiCloud/nitrite.tin/lib/ktmb"
 	"github.com/AtomiCloud/nitrite.tin/lib/otelredis"
+	"github.com/AtomiCloud/nitrite.tin/lib/safelog"
 	"github.com/AtomiCloud/nitrite.tin/system/config"
 	"github.com/AtomiCloud/nitrite.tin/system/telemetry"
 	"github.com/rs/zerolog"
@@ -51,6 +52,9 @@ type ReserveDto struct {
 	Direction     string `json:"direction"`
 	Date          string `json:"date"`
 	Time          string `json:"time"`
+	// ReservedAt (RFC3339) is when KTMB confirmed the hold; the buyer logs the
+	// seat age at pop to measure the KTMB hold length
+	ReservedAt string `json:"reservedAt,omitempty"`
 }
 
 func New(k ktmb.Ktmb, logger *zerolog.Logger, mainRedis, streamRedis *otelredis.OtelRedis, encr encryptor.Encryptor[ReserveDto],
@@ -286,7 +290,7 @@ func (c *Client) reserve(ctx context.Context, direction, date, t, userData, sear
 	}
 	if !reserve.Status {
 		e := fmt.Errorf("failed to reserve")
-		c.logger.Error().Err(e).Strs("errors", reserve.Messages).Str("date", date).Str("time", t).Str("dir", direction).Msg("Failed to reserve")
+		c.logger.Error().Err(e).Strs("errors", safelog.Messages(reserve.Messages)).Str("date", date).Str("time", t).Str("dir", direction).Msg("Failed to reserve")
 		return e
 	}
 
@@ -296,6 +300,7 @@ func (c *Client) reserve(ctx context.Context, direction, date, t, userData, sear
 		Direction:   direction,
 		Date:        date,
 		Time:        t,
+		ReservedAt:  time.Now().UTC().Format(time.RFC3339),
 	}
 
 	encrypted, err := c.encr.EncryptAny(dto)

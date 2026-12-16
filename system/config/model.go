@@ -81,6 +81,24 @@ type BuyerConfig struct {
 	// it is up the recoverer holds bookings instead of refunding them as
 	// Duplicate. Must be > 0.
 	WalletLowHoldMinutes int
+	// MaxCardOffersPerSeat caps how many card bookings one held seat is offered
+	// to (declined 402 / unknown 409 -> next booking) before it is released.
+	// 0 = 3.
+	MaxCardOffersPerSeat int
+	// CardOfferBudgetSeconds caps the time from popping a seat to the last card
+	// offer for it; past it the seat is released. 0 = 30.
+	CardOfferBudgetSeconds int
+	// MaxSeatAgeForCardSeconds: a seat older than this (from reservedAt) is
+	// released instead of being offered to another card booking. 0 = 120.
+	MaxSeatAgeForCardSeconds int
+	// ZincCallTimeoutSeconds bounds each zinc call of the offer loop. 0 = 15.
+	ZincCallTimeoutSeconds int
+	// PendingReleaseQueue is the Redis list of seat releases KTMB could not
+	// confirm before shutdown; the buyer retries them. Empty = buyer-pending-release.
+	PendingReleaseQueue string
+	// PassOfferedIds sends the already-offered booking ids to GET reserve as
+	// repeated exclude=<id> params (zinc PR 18). Keep on once zinc ships it.
+	PassOfferedIds bool
 }
 
 // Terminator Config
@@ -113,6 +131,12 @@ type RecovererConfig struct {
 	// RepairLimit bounds how many missing-ticket bookings one repair sweep
 	// processes (a single zinc page; leftovers are picked up next sweep).
 	RepairLimit int
+	// UncertainGraceMinutes: a booking parked after a Pay/Complete whose outcome
+	// was unknown is never recycled before this long has passed. 0 = 60.
+	UncertainGraceMinutes int
+	// StuckBuyingMinutes: the sweep also reconciles bookings stuck in Buying for
+	// at least this long (a buyer that paid but could not park). 0 = 15.
+	StuckBuyingMinutes int
 	// RepairNotFoundPatterns are case-insensitive substrings of KTMB
 	// PrintTicket error messages that DEFINITIVELY mean the booking/ticket is
 	// unknown to KTMB (same matching style as Buyer.ConflictPatterns). A match

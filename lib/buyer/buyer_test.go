@@ -79,7 +79,7 @@ func TestCompleteOnceIncludesKtmbCostMultipartFields(t *testing.T) {
 	if err := id.UnmarshalText([]byte("aaaaaaaa-0000-4000-8000-000000000001")); err != nil {
 		t.Fatal(err)
 	}
-	if err := client.completeOnce(context.Background(), id, "B-1", "T-1", 31.5, "MYR", []byte("ticket-pdf")); err != nil {
+	if err := client.completeOnce(context.Background(), id, "B-1", "T-1", 31.5, "MYR", []byte("ticket-pdf"), ""); err != nil {
 		t.Fatalf("completeOnce returned error: %v", err)
 	}
 }
@@ -117,5 +117,48 @@ func TestTicketIdsOf(t *testing.T) {
 	// fully blank response still errors without panicking
 	if _, _, err = ticketIdsOf(ktmb.CompleteRes{}); err == nil {
 		t.Error("blank response: expected error, got nil")
+	}
+}
+
+// complete carries the card attempt id as a multipart form field; a wallet
+// booking (no attempt) sends none
+func TestCompleteOnceSendsAttemptIdOnlyForCard(t *testing.T) {
+	for _, tc := range []struct{ name, attempt string }{{"card", "11111111-2222-4333-8444-555555555555"}, {"wallet", ""}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got []string
+			var present bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = r.ParseMultipartForm(1 << 20)
+				got = r.MultipartForm.Value["attemptId"]
+				_, present = r.MultipartForm.Value["attemptId"]
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer server.Close()
+			zc, _ := zinc.NewClient(server.URL)
+			l := zerolog.Nop()
+			c := &Client{zinc: zc, logger: &l}
+			var id openapi_types.UUID
+			_ = id.UnmarshalText([]byte("aaaaaaaa-0000-4000-8000-000000000001"))
+			if err := c.completeOnce(context.Background(), id, "B", "T", 1, "MYR", []byte("pdf"), tc.attempt); err != nil {
+				t.Fatal(err)
+			}
+			if tc.attempt == "" && present {
+				t.Errorf("wallet must send no attemptId, got %q", got)
+			}
+			if tc.attempt != "" && (len(got) != 1 || got[0] != tc.attempt) {
+				t.Errorf("attemptId = %q, want %q", got, tc.attempt)
+			}
+		})
+	}
+}
+
+func TestAttemptIdOf(t *testing.T) {
+	if got := attemptIdOf(`{"paymentAttemptId":"11111111-2222-4333-8444-555555555555"}`); got == nil || got.String() != "11111111-2222-4333-8444-555555555555" {
+		t.Errorf("card: %v", got)
+	}
+	for _, b := range []string{`{"paymentAttemptId":null}`, `{}`, `nope`, `{"paymentAttemptId":"x"}`} {
+		if attemptIdOf(b) != nil {
+			t.Errorf("%s must give nil", b)
+		}
 	}
 }

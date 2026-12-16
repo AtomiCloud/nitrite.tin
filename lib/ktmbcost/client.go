@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/AtomiCloud/nitrite.tin/lib/safelog"
 	"io"
 	"net/http"
 	"strings"
@@ -192,7 +193,7 @@ func (c *Client) listMissing(ctx context.Context) ([]zinc.BookingKtmbCostMissing
 			return nil, fmt.Errorf("read missing KTMB cost response: %w", readErr)
 		}
 		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("list bookings missing KTMB cost: status %d: %s", resp.StatusCode, string(body))
+			return nil, fmt.Errorf("list bookings missing KTMB cost: status %d: %s", resp.StatusCode, safelog.Body(body))
 		}
 		var page []zinc.BookingKtmbCostMissingRes
 		if err := json.Unmarshal(body, &page); err != nil {
@@ -232,7 +233,7 @@ func (c *Client) listMissingRefunds(ctx context.Context) ([]zinc.BookingKtmbCost
 		return nil, fmt.Errorf("read missing KTMB refund response: %w", readErr)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("list bookings missing KTMB refund: status %d: %s", resp.StatusCode, string(body))
+		return nil, fmt.Errorf("list bookings missing KTMB refund: status %d: %s", resp.StatusCode, safelog.Body(body))
 	}
 	var work []zinc.BookingKtmbCostMissingRes
 	if err := json.Unmarshal(body, &work); err != nil {
@@ -254,9 +255,9 @@ func (c *Client) process(ctx context.Context, userData string, item zinc.Booking
 	}
 	if !ticket.Status {
 		if isInvalidSession(ticket.Messages) {
-			return fmt.Errorf("%w: %s", errInvalidSession, strings.Join(ticket.Messages, ", "))
+			return fmt.Errorf("%w: %s", errInvalidSession, strings.Join(safelog.Messages(ticket.Messages), ", "))
 		}
-		return fmt.Errorf("get KTMB ticket: %s", strings.Join(ticket.Messages, ", "))
+		return fmt.Errorf("get KTMB ticket: %s", strings.Join(safelog.Messages(ticket.Messages), ", "))
 	}
 	booking, err := bookingFrom(ticket.Data, item.BookingNo)
 	if err != nil {
@@ -290,7 +291,7 @@ func (c *Client) process(ctx context.Context, userData string, item zinc.Booking
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return fmt.Errorf("post KTMB actual cost: status %d: %s", resp.StatusCode, string(body))
+		return fmt.Errorf("post KTMB actual cost: status %d: %s", resp.StatusCode, safelog.Body(body))
 	}
 	return nil
 }
@@ -302,9 +303,9 @@ func (c *Client) processRefund(ctx context.Context, userData string, item zinc.B
 	}
 	if !rawTicket.Status {
 		if isInvalidSession(rawTicket.Messages) {
-			return fmt.Errorf("%w: %s", errInvalidSession, strings.Join(rawTicket.Messages, ", "))
+			return fmt.Errorf("%w: %s", errInvalidSession, strings.Join(safelog.Messages(rawTicket.Messages), ", "))
 		}
-		return fmt.Errorf("get raw KTMB ticket: %s", strings.Join(rawTicket.Messages, ", "))
+		return fmt.Errorf("get raw KTMB ticket: %s", strings.Join(safelog.Messages(rawTicket.Messages), ", "))
 	}
 	if c.options.DryRun && !c.rawDumped {
 		encoded, marshalErr := json.Marshal(rawTicket)
@@ -341,9 +342,9 @@ func (c *Client) processRefund(ctx context.Context, userData string, item zinc.B
 				c.logger.Warn().Err(policyErr).Str("bookingNo", item.BookingNo).Msg("KTMB refund-policy probe failed")
 			} else if !policy.Status {
 				if isInvalidSession(policy.Messages) {
-					return fmt.Errorf("%w: %s", errInvalidSession, strings.Join(policy.Messages, ", "))
+					return fmt.Errorf("%w: %s", errInvalidSession, strings.Join(safelog.Messages(policy.Messages), ", "))
 				}
-				c.logger.Debug().Strs("messages", policy.Messages).Str("bookingNo", item.BookingNo).Msg("KTMB refund-policy probe rejected the already-refunded ticket")
+				c.logger.Debug().Strs("messages", safelog.Messages(policy.Messages)).Str("bookingNo", item.BookingNo).Msg("KTMB refund-policy probe rejected the already-refunded ticket")
 			} else if policyAmount, policyCurrency, ok := refundFromPolicy(policy.Data, item.TicketNo); ok {
 				amount, currency, rawFound = policyAmount, policyCurrency, true
 			}
@@ -374,7 +375,7 @@ func (c *Client) processRefund(ctx context.Context, userData string, item zinc.B
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return fmt.Errorf("post KTMB refund: status %d: %s", resp.StatusCode, string(body))
+		return fmt.Errorf("post KTMB refund: status %d: %s", resp.StatusCode, safelog.Body(body))
 	}
 	return nil
 }

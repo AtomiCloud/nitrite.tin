@@ -5,6 +5,8 @@ cache:
     password: ''
   STREAM:
     password: ''
+  STATE:
+    password: ''
 app:
   landscape: pikachu
 

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/AtomiCloud/nitrite.tin/lib/safelog"
 	"github.com/rs/zerolog"
 	"io"
 	"math/rand"
@@ -32,7 +33,8 @@ type HttpStatusError struct {
 }
 
 func (e *HttpStatusError) Error() string {
-	return fmt.Sprintf("status code %d, body %s", e.StatusCode, e.Body)
+	// the body can echo passenger details: only its fingerprint is ever printed
+	return fmt.Sprintf("status code %d, body %s", e.StatusCode, safelog.Text(e.Body))
 }
 
 type HttpClient[T any, Y any] struct {
@@ -225,13 +227,13 @@ func (k HttpClient[T, Y]) SendWithContext(ctx context.Context, method string, pa
 	}
 
 	if res.StatusCode > 399 {
-		k.logger.Error().Str("body", string(resp)).Int("status", res.StatusCode).Msg("HTTP request failed")
+		k.logger.Error().Str("body", safelog.Body(resp)).Int("status", res.StatusCode).Msg("HTTP request failed")
 		return y, &HttpStatusError{StatusCode: res.StatusCode, Body: string(resp)}
 	}
 
 	err = json.Unmarshal(resp, &y)
 	if err != nil {
-		k.logger.Error().Err(err).Str("body", string(resp)).Msg("Failed to decode response")
+		k.logger.Error().Err(err).Str("body", safelog.Body(resp)).Msg("Failed to decode response")
 		return y, err
 	}
 	return y, nil
@@ -279,7 +281,7 @@ func (k HttpClient[T, Y]) BinarySendWithContext(ctx context.Context, method stri
 	}
 
 	if res.StatusCode > 399 {
-		k.logger.Error().Str("body", string(bin)).Int("status", res.StatusCode).Msg("HTTP request failed")
+		k.logger.Error().Str("body", safelog.Body(bin)).Int("status", res.StatusCode).Msg("HTTP request failed")
 		return nil, &HttpStatusError{StatusCode: res.StatusCode, Body: string(bin)}
 	}
 

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/AtomiCloud/nitrite.tin/lib/safelog"
 	"io"
 	"net/http"
 	"strings"
@@ -99,7 +100,7 @@ func (c *Client) repairOne(ctx context.Context, b zinc.BookingPrincipalRes, prin
 	if bookingNo == "" || ticketNo == "" {
 		// nothing to re-download with — only a human can source this ticket
 		l.Error().Msg("Completed booking has no ticket file and no KTMB identifiers, parking for manual intervention")
-		if err := c.markManualIntervention(ctx, bookingId); err != nil {
+		if err := c.markManualIntervention(ctx, bookingId, "", ""); err != nil {
 			l.Error().Err(err).Msg("Failed to park identifier-less booking for manual intervention")
 		}
 		return
@@ -111,7 +112,7 @@ func (c *Client) repairOne(ctx context.Context, b zinc.BookingPrincipalRes, prin
 			// KTMB definitively does not know this booking/ticket — re-download
 			// can never succeed; a human must source the ticket
 			l.Error().Err(err).Msg("KTMB does not know this booking/ticket, parking for manual intervention")
-			if miErr := c.markManualIntervention(ctx, bookingId); miErr != nil {
+			if miErr := c.markManualIntervention(ctx, bookingId, "", ""); miErr != nil {
 				l.Error().Err(miErr).Msg("Failed to park unknown-ticket booking for manual intervention")
 			}
 			return
@@ -156,7 +157,7 @@ func (c *Client) listMissingTickets(ctx context.Context) ([]zinc.BookingPrincipa
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("failed to list missing-ticket bookings: status %d: %s", resp.StatusCode, string(content))
+		return nil, fmt.Errorf("failed to list missing-ticket bookings: status %d: %s", resp.StatusCode, safelog.Body(content))
 	}
 	var bookings []zinc.BookingPrincipalRes
 	if err := json.Unmarshal(content, &bookings); err != nil {
@@ -188,7 +189,7 @@ func (c *Client) uploadTicket(ctx context.Context, bookingId, bookingNo, ticketN
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("failed to attach ticket to booking: status %d: %s", resp.StatusCode, string(body))
+		return fmt.Errorf("failed to attach ticket to booking: status %d: %s", resp.StatusCode, safelog.Body(body))
 	}
 	return nil
 }

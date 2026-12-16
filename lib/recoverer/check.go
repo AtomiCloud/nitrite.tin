@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/AtomiCloud/nitrite.tin/lib/safelog"
 	"io"
 	"net/http"
 	"time"
@@ -142,7 +143,7 @@ func (c *Client) reportCheck(ctx context.Context, checkId uuid.UUID, res CheckRe
 	}
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("failed to report KTMB check: status %d: %s", resp.StatusCode, string(b))
+		return fmt.Errorf("failed to report KTMB check: status %d: %s", resp.StatusCode, safelog.Body(b))
 	}
 	return nil
 }

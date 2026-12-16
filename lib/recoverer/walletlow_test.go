@@ -29,7 +29,7 @@ func TestRecycleExhaustedWhileWalletLowParksInsteadOfDuplicate(t *testing.T) {
 	c.walletLow = held
 
 	l := zerolog.Nop()
-	if err := c.recycleOrDuplicate(context.Background(), l, testBookingId, true); err != nil {
+	if err := c.recycleOrDuplicate(context.Background(), l, testBookingId, true, ""); err != nil {
 		t.Fatal(err)
 	}
 	if len(stub.duplicated) != 0 {
@@ -48,7 +48,7 @@ func TestRecycleWhileWalletLowStillRecycles(t *testing.T) {
 	c.walletLow = held
 
 	l := zerolog.Nop()
-	if err := c.recycleOrDuplicate(context.Background(), l, testBookingId, true); err != nil {
+	if err := c.recycleOrDuplicate(context.Background(), l, testBookingId, true, ""); err != nil {
 		t.Fatal(err)
 	}
 	if len(stub.recycled) != 1 || len(stub.duplicated) != 0 || len(stub.parked) != 0 {
@@ -79,7 +79,7 @@ func TestHoldFollowsTheSharedRedisFlag(t *testing.T) {
 	stub := &zincStub{t: t, recycleStatus: http.StatusConflict}
 	c, closeSrv := conflictClient(t, stub)
 	defer closeSrv()
-	c.mainRedis = &otelredis.OtelRedis{Client: rc}
+	c.stateRedis = &otelredis.OtelRedis{Client: rc}
 	ctx := context.Background()
 
 	if c.holdForWallet(ctx) {
@@ -91,7 +91,7 @@ func TestHoldFollowsTheSharedRedisFlag(t *testing.T) {
 	}
 	mr.Del(walletlow.Key)
 	l := zerolog.Nop()
-	if err := c.recycleOrDuplicate(ctx, l, testBookingId, true); err != nil {
+	if err := c.recycleOrDuplicate(ctx, l, testBookingId, true, ""); err != nil {
 		t.Fatal(err)
 	}
 	if len(stub.duplicated) != 1 {
@@ -105,7 +105,7 @@ func TestHoldOnRedisErrorIsCautious(t *testing.T) {
 	rc := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	mr.Close()
 	l := zerolog.Nop()
-	c := &Client{logger: &l, mainRedis: &otelredis.OtelRedis{Client: rc}}
+	c := &Client{logger: &l, stateRedis: &otelredis.OtelRedis{Client: rc}}
 	if !c.holdForWallet(context.Background()) {
 		t.Error("a redis error must read as held")
 	}

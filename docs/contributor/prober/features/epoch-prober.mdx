@@ -328,7 +328,7 @@ loop until deadline or holds == needed:
   shared per-slot redis decrement is possible later if over-hold volume warrants it.
 - **Failed delivery/release safety**: if a hold cannot be enqueued, or a dry-run
   hold cannot be cancelled immediately, persist its encrypted `ReserveDto` in
-  MAIN `{ps}:prober:release`. Every Job retries these cancellations before probing
+  STATE `{ps}:prober:release` (the non-evicting cache; MAIN evicts keys independently). Every Job retries these cancellations before probing
   and removes an entry only after KTMB confirms success. `releaseFailed` is tallied
   and logged loudly; session and booking blobs never appear in plaintext. Cleanup
   fetches and attempts at most 10 entries within 5 seconds per Job so the queue

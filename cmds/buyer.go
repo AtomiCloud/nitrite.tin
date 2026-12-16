@@ -22,7 +22,9 @@ func (state *State) Buyer(c *cli.Context) error {
 	buyerCfg := state.Config.Buyer
 	ctx := c.Context
 
-	mainRedis := state.Redis("main")
+	// every key whose loss would change a seat or money decision lives on the
+	// non-evicting STATE cache, never on the cache-mode MAIN
+	stateRedis := state.Redis("state")
 	streamRedis := state.Redis("stream")
 	k := ktmb.New(ctx, ktmbConfig.ApiUrl, ktmbConfig.AppUrl, ktmbConfig.RequestSignature, state.Logger, nil, ktmb.WarmConfig{PoolSize: ktmbConfig.WarmPoolSize, IntervalMs: ktmbConfig.WarmIntervalMs, DnsRefreshMs: ktmbConfig.DnsRefreshMs})
 	encr := encryptor.NewSymEncryptor[reserver.ReserveDto](state.Config.Encryptor.Key, state.Logger)
@@ -40,8 +42,10 @@ func (state *State) Buyer(c *cli.Context) error {
 	recoverEncr := encryptor.NewSymEncryptor[lib.RecoverDto](state.Config.Encryptor.Key, state.Logger)
 
 	b := buyer.NewBuyer(k, state.Logger, state.Config.Buyer.ContactNumber, state.Config.Buyer.SleepBuffer, state.Config.Buyer.ConflictPatterns, state.Config.Buyer.RevertPatterns, state.Config.Buyer.PayEnabled)
-	client := buyer.New(&b, &mainRedis, &streamRedis, state.OtelConfigurator, state.Logger, state.Config.Stream, state.Config.Buyer,
+	client := buyer.New(&b, &stateRedis, &streamRedis, state.OtelConfigurator, state.Logger, state.Config.Stream, state.Config.Buyer,
 		state.Config.Recoverer, state.Psm, zClient, encr, recoverEncr)
+	client.WithTracker(state.Closers.Track)
+	client.WithPendingReleases(encryptor.NewSymEncryptor[buyer.PendingRelease](state.Config.Encryptor.Key, state.Logger))
 
 	state.MarkReady()
 	err := client.Start(ctx)

@@ -3,6 +3,7 @@ package recoverer
 import (
 	"context"
 	"fmt"
+	"github.com/AtomiCloud/nitrite.tin/lib/safelog"
 	"strings"
 	"time"
 
@@ -269,7 +270,7 @@ func (c *Client) listPage(ctx context.Context, userData string, page int64) (ktm
 		return ktmb.TicketListRes{}, err
 	}
 	if !res.Status {
-		return ktmb.TicketListRes{}, fmt.Errorf("failed to list tickets (page %d): %+v", page, res.Messages)
+		return ktmb.TicketListRes{}, fmt.Errorf("failed to list tickets (page %d): %+v", page, safelog.Messages(res.Messages))
 	}
 	return res.Data, nil
 }
@@ -283,8 +284,8 @@ func pageContainsDatetime(page ktmb.TicketListRes, target time.Time, loc *time.L
 	for _, booking := range page.Bookings {
 		dt, err := departOf(booking, loc)
 		if err != nil {
-			parseErr = fmt.Errorf("unparseable departure %q on booking %s (inconclusive): %w",
-				booking.DepartFromLocalDateTime, booking.BookingNo, err)
+			parseErr = fmt.Errorf("unparseable departure (%s) on booking %s (inconclusive)",
+				safelog.Text(booking.DepartFromLocalDateTime), booking.BookingNo)
 			continue
 		}
 		if dt.Equal(target) {
@@ -323,8 +324,8 @@ func matchPage(page ktmb.TicketListRes, target time.Time, direction, passport st
 	for _, booking := range page.Bookings {
 		dt, err := departOf(booking, loc)
 		if err != nil {
-			inconclusiveErr = fmt.Errorf("unparseable departure %q on booking %s (inconclusive): %w",
-				booking.DepartFromLocalDateTime, booking.BookingNo, err)
+			inconclusiveErr = fmt.Errorf("unparseable departure (%s) on booking %s (inconclusive)",
+				safelog.Text(booking.DepartFromLocalDateTime), booking.BookingNo)
 			continue
 		}
 		if !dt.Equal(target) {
@@ -337,8 +338,8 @@ func matchPage(page ktmb.TicketListRes, target time.Time, direction, passport st
 		dir, confirmed := classifyDirection(booking.FromStationName)
 		if !confirmed || dir != direction {
 			inconclusiveErr = fmt.Errorf(
-				"passport %s present on booking %s at target datetime but station %q could not be positively confirmed as target direction %q (classified=%q confirmed=%t) (inconclusive)",
-				passport, booking.BookingNo, booking.FromStationName, direction, dir, confirmed)
+				"the passenger is present on booking %s at target datetime but station (%s) could not be positively confirmed as target direction %q (classified=%q confirmed=%t) (inconclusive)",
+				booking.BookingNo, safelog.Text(booking.FromStationName), direction, dir, confirmed)
 			continue
 		}
 		return &foundTicket{BookingNo: booking.BookingNo, TicketNo: ticketNo}, nil
