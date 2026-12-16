@@ -17,6 +17,7 @@ def helm_watch(landscape, platform, service, t):
     watch_file('infra/api_chart')
     watch_file('infra/migration_chart')
     watch_file('infra/root_chart')
+    watch_file('infra/dev_chart')
     
 
 
@@ -27,6 +28,14 @@ def helm_watch(landscape, platform, service, t):
             './infra/root_chart/Chart.lock',
             './infra/chart/**/*.*'
         ]
+    )
+
+    # zinc + helium for local runs live in infra/dev_chart (their root-charts are not
+    # published, so they must not be dependencies of the deploy chart)
+    local_resource(
+        'update-build-helm-dev',
+        cmd='helm dependency update ./infra/dev_chart',
+        deps=['./infra/dev_chart/Chart.yaml']
     )
 
     local_resource(
@@ -47,5 +56,15 @@ def helm_watch(landscape, platform, service, t):
             ],
             set = extraVals
 
+        )
+    )
+    k8s_yaml(
+        helm('./infra/dev_chart',
+            name = release + '-dev',
+            namespace = ns,
+            values = [
+                './infra/dev_chart/values.yaml',
+                './infra/dev_chart/values.' + landscape + '.yaml',
+            ],
         )
     )

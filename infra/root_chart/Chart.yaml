@@ -94,13 +94,3 @@ dependencies:
     condition: bromine.enable
     alias: bromine
     repository: oci://ghcr.io/atomicloud/sulfoxide.bromine
-  - name: root-chart
-    version: 1.18.0
-    condition: zinc.enable
-    alias: zinc
-    repository: oci://ghcr.io/atomicloud/nitrite.zinc
-  - name: root-chart
-    version: 1.9.3
-    condition: helium.enable
-    alias: helium
-    repository: oci://ghcr.io/atomicloud/nitrite.helium

@@ -145,69 +145,7 @@ reserver:
 
   configMountPath: /app/config
 
-zinc:
-  enable: true
-  serviceTree:
-    landscape: *landscape
 
-  bromine:
-    enable: true
-  api:
-    enabled: true
-    replicaCount: 1
-    configMountPath: /app/Config
-    fullnameOverride: 'zinc-api'
-    appSettings:
-      Database:
-        MAIN:
-          AutoMigrate: true
-    service:
-      type: ClusterIP
-      port: 80
-      containerPort: 9001
-    serviceTree:
-      landscape: *landscape
-    ingress:
-      enabled: true
-      className: traefik
-      hosts:
-        - host: api.zinc.nitrite.lapras.lvh.me
-          paths:
-            - path: /
-              pathType: ImplementationSpecific
-      tls: []
-
-  migration:
-    enabled: false
-  maincache:
-    enable: true
-    fullnameOverride: 'zinc-maincache'
-    resources:
-      requests:
-        memory: '128Mi'
-        cpu: '100m'
-      limits:
-        memory: '512Mi'
-        cpu: '250m'
-  streamcache:
-    enable: true
-    fullnameOverride: 'zinc-streamcache'
-  maindb:
-    enable: true
-    fullnameOverride: 'zinc-maindb'
-  mainstorage:
-    enable: true
-    fullnameOverride: 'zinc-mainstorage'
-
-helium:
-  enable: true
-  zinc:
-    enable: false
-  appSettings:
-    cache:
-      live:
-        endpoints:
-          0: tin-livecache-master:6379
 
 livecache:
   fullnameOverride: 'tin-livecache'

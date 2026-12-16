@@ -145,3 +145,20 @@ Create the name of the service account to use
 {{- end }}
 {{- end }}
 {{- end }}
+
+{{/*
+Annotations merged with a resource-specific map (serviceAccount / jobRbac).
+Keys are de-duplicated (a later source wins), so a value repeated in both
+.Values.annotations and the extra map can never render a duplicate YAML key,
+which kubeconform -strict and strict YAML parsers reject.
+Usage: include "golang-chart.annotationsWith" (list . .Values.serviceAccount.annotations)
+*/}}
+{{- define "golang-chart.annotationsWith" -}}
+{{- $ctx := index . 0 -}}
+{{- $extra := index . 1 | default dict -}}
+{{- $m := dict "helm.sh/chart" (include "golang-chart.chart" $ctx) "atomi.cloud/chart" (include "golang-chart.chart" $ctx) -}}
+{{- range $k, $v := $ctx.Values.serviceTree }}{{ $_ := set $m (printf "atomi.cloud/%s" $k) (toString $v) }}{{ end -}}
+{{- range $k, $v := $ctx.Values.annotations }}{{ $_ := set $m $k (toString $v) }}{{ end -}}
+{{- range $k, $v := $extra }}{{ $_ := set $m $k (toString $v) }}{{ end -}}
+{{- toYaml $m -}}
+{{- end }}

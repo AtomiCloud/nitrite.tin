@@ -46,6 +46,11 @@ type BufferConfig struct {
 
 // Buyer Config
 type BuyerConfig struct {
+	// PayEnabled is the second, independent buy fence: the buyer worker may be
+	// running (chart buyer.enabled) and the landscape fence satisfied, yet no
+	// money moves unless this is explicitly true. Default false. It is checked
+	// immediately before the KTMB Pay call.
+	PayEnabled    bool
 	BackoffLimit  int
 	ContactNumber string
 
@@ -279,6 +284,11 @@ type PolleeConfig struct {
 	SecretRef string
 	// AuthSecretRef optionally names a different secret for NITRITE_AUTH__* (default SecretRef)
 	AuthSecretRef string
+	// AuthKeyPrefix is prepended to each NITRITE_AUTH__* name to form the SECRET KEY
+	// read from the auth secret (the env var name in the Job stays NITRITE_AUTH__*).
+	// helium's platform secret materialises keys as HELIUM_<KEY>, so the default is
+	// "HELIUM_" (config/app/settings.yaml). Empty means unprefixed keys.
+	AuthKeyPrefix string
 	ConfigRef     string
 }
 

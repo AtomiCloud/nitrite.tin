@@ -14,12 +14,14 @@ type Buyer struct {
 	contactNumber    string
 	logger           *zerolog.Logger
 	sleepBuffer      int
+	payEnabled       bool
 	conflictPatterns []string
 	revertPatterns   []string
 }
 
-func NewBuyer(k ktmb.Ktmb, logger *zerolog.Logger, contactNumber string, sleepBuffer int, conflictPatterns, revertPatterns []string) Buyer {
+func NewBuyer(k ktmb.Ktmb, logger *zerolog.Logger, contactNumber string, sleepBuffer int, conflictPatterns, revertPatterns []string, payEnabled bool) Buyer {
 	return Buyer{
+		payEnabled:       payEnabled,
 		ktmb:             k,
 		logger:           logger,
 		contactNumber:    contactNumber,
@@ -110,6 +112,15 @@ func (c *Buyer) Buy(ctx context.Context, userData, bookingData string, p Passeng
 
 	bd2 := passenger.Data.BookingData
 	ud2 := passenger.Data.UserData
+
+	// Second buy fence, checked immediately before money moves. The reservation is
+	// released and the booking reverted to Pending (RevertError) so nothing is
+	// left held at KTMB.
+	if !c.payEnabled {
+		e := &RevertError{Messages: []string{"buyer.payEnabled is false: refusing to call KTMB Pay"}, UserData: ud2, BookingData: bd2}
+		c.logger.Warn().Str("date", date).Str("time", t).Str("dir", direction).Msg("buyer.payEnabled is false: KTMB Pay refused (reservation will be released)")
+		return PurchaseResult{}, e
+	}
 
 	pay, err := c.ktmb.PayContext(ctx, ud2, bd2, "KtmbEWallet", passenger.Data.PaymentAmount)
 	if err != nil {

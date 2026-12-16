@@ -1,0 +1,39 @@
+zinc:
+  enable: true
+  serviceTree:
+    landscape: tauros
+
+  api:
+    enabled: true
+    serviceTree:
+      landscape: tauros
+    imagePullSecrets: []
+    replicaCount: 1
+    configMountPath: /app/Config
+    service:
+      type: ClusterIP
+      port: 80
+      containerPort: 9030
+    ingress:
+      enabled: true
+      className: traefik
+      hosts:
+        - host: api.zinc.nitrite.tauros.lvh.me
+          paths:
+            - path: /
+              pathType: ImplementationSpecific
+      tls: []
+
+  migration:
+    enabled: true
+    serviceTree:
+      landscape: tauros
+
+  maindb:
+    enable: true
+
+  maincache:
+    enable: true
+
+  mainstorage:
+    enable: true

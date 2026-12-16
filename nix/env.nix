@@ -13,6 +13,7 @@ with packages;
 
   dev = [
     skopeo
+    kubeconform
     pls
     git
     air
@@ -51,6 +52,7 @@ with packages;
     git
     helm
     skopeo
+    kubeconform
   ];
 
   releaser = [

@@ -268,11 +268,7 @@ buyer:
       memory: '256Mi'
       cpu: '250m'
 
-zinc:
-  enable: false
 
-helium:
-  enable: false
 
 livecache:
   fullnameOverride: tin-livecache

@@ -31,6 +31,9 @@ ktmb:
   warmIntervalMs: 30000
   dnsRefreshMs: 60000
 buyer:
+  # Second independent buy fence (separate from the buyer chart flag and the landscape fences):
+  # KTMB Pay is refused unless this is explicitly true. Never enable by default.
+  payEnabled: false
   backoffLimit: 3
   contactNumber: '+6581272251'
   sleepBuffer: 3
@@ -140,7 +143,7 @@ enricher:
   group: enricher
   backoffLimit: 3
 
-  email: kirinnee97@gmail.com
+  email: '' # set via ATOMI_ENRICHER__EMAIL (Secret); never commit an account
   password: ''
 
   userDataKey: ktmb:userData
@@ -187,6 +190,10 @@ poller:
     image: ''
     version: ''
     secretRef: ''
+    # secret holding the M2M keys for helium Jobs (default: secretRef)
+    authSecretRef: ''
+    # helium's chart writes its Logto keys to the Secret as HELIUM_<KEY> (env name stays NITRITE_AUTH__*)
+    authKeyPrefix: 'HELIUM_'
     configRef: ''
 
 # Probe-by-reserving pipeline. Dry-run acquires then immediately releases a hold;

@@ -25,7 +25,6 @@ spec:
       {{- end }}
       labels:
         {{- include "golang-chart.labels" . | nindent 8 }}
-        {{- include "golang-chart.selectorLabels" . | nindent 8 }}
     spec:
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       {{- with .Values.imagePullSecrets }}
