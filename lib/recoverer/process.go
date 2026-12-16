@@ -14,6 +14,7 @@ import (
 	"github.com/AtomiCloud/nitrite.tin/lib"
 	"github.com/AtomiCloud/nitrite.tin/lib/attempt"
 	"github.com/AtomiCloud/nitrite.tin/lib/buyer"
+	"github.com/AtomiCloud/nitrite.tin/lib/payintent"
 	"github.com/AtomiCloud/nitrite.tin/lib/zinc"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
@@ -76,6 +77,15 @@ func (c *Client) ProcessItem(ctx context.Context, dto lib.RecoverDto) error {
 		l.Error().Str("bookingNo", *booking.Principal.BookingNo).
 			Msg("Booking has a captured ticket but non-completed status (legacy corruption), parking for manual intervention")
 		return c.markManualIntervention(ctx, dto.BookingId, dto.AttemptId)
+	}
+
+	// a Pending booking is back in the pipeline (recycled by a previous item, or
+	// reverted by the helium reverter): a duplicated or delayed item for it must
+	// not park it. Only an item carrying a proven ticket, or an uncertain outcome
+	// no recycle has consumed, still needs a human.
+	if bookStatus == "Pending" && dto.BookingNo == "" && (!dto.Uncertain || c.wasRecycled(ctx, dto.BookingId)) {
+		l.Warn().Msg("Booking is back in Pending and the item carries no proven ticket, dropping recover item")
+		return nil
 	}
 
 	// the buyer queues the recover record first and transitions best-effort, so
@@ -335,6 +345,7 @@ func (c *Client) recycleOrDuplicate(ctx context.Context, l zerolog.Logger, booki
 			ev = ev.Int32("recoveryRetries", *b.RecoveryRetries)
 		}
 		ev.Msg("Booking recycled Recovering -> Pending for another purchase attempt")
+		c.markRecycled(ctx, bookingId)
 		return nil
 	case http.StatusConflict:
 		// zinc may report budget exhaustion before it evaluates the attempt: reload
@@ -810,7 +821,44 @@ func (c *Client) withAttempt(ctx context.Context, dto lib.RecoverDto) lib.Recove
 		dto.Uncertain = true
 		dto.UncertainAt = rec.UncertainAt.UTC().Format(time.RFC3339)
 	}
+	// the buyer's pay marker, written before KTMB Pay, covers wallet bookings and a
+	// failed attempt-record write: a rebuilt item still knows when Pay began
+	if !dto.Uncertain {
+		if at, found, perr := payintent.At(ctx, c.mainRedis.Client, dto.BookingId); perr != nil {
+			c.logger.Error().Err(perr).Str("bookingId", dto.BookingId).Msg("Failed to read the pay marker")
+		} else if found {
+			dto.Uncertain = true
+			dto.UncertainAt = at.UTC().Format(time.RFC3339)
+		}
+	}
 	return dto
+}
+
+const recycledTTL = 2 * time.Hour
+
+func recycledKey(bookingId string) string { return "recovery:recycled:" + bookingId }
+
+// markRecycled records that this booking was just recycled to Pending, so a
+// duplicated or delayed item for it is recognised as consumed. Best effort.
+func (c *Client) markRecycled(ctx context.Context, bookingId string) {
+	if c.mainRedis == nil || c.mainRedis.Client == nil {
+		return
+	}
+	if err := c.mainRedis.Client.Set(ctx, recycledKey(bookingId), time.Now().UTC().Format(time.RFC3339), recycledTTL).Err(); err != nil {
+		c.logger.Warn().Err(err).Str("bookingId", bookingId).Msg("Failed to record the recycle")
+	}
+	// the uncertain episode ended with the recycle: the next Pay writes its own marker
+	if err := payintent.Clean(ctx, c.mainRedis.Client, payintent.DefaultQueue, "", bookingId); err != nil {
+		c.logger.Warn().Err(err).Str("bookingId", bookingId).Msg("Failed to clear the pay marker after the recycle")
+	}
+}
+
+func (c *Client) wasRecycled(ctx context.Context, bookingId string) bool {
+	if c.mainRedis == nil || c.mainRedis.Client == nil {
+		return false
+	}
+	n, err := c.mainRedis.Client.Exists(ctx, recycledKey(bookingId)).Result()
+	return err == nil && n > 0
 }
 
 // staleAttempt reports whether the item belongs to an attempt that is no longer
@@ -909,8 +957,23 @@ func (c *Client) withZincAttempt(ctx context.Context, dto lib.RecoverDto) (lib.R
 	if p.PaymentAttemptUncertain != nil && *p.PaymentAttemptUncertain && !dto.Uncertain {
 		dto.Uncertain = true
 		if dto.UncertainAt == "" {
-			dto.UncertainAt = time.Now().UTC().Format(time.RFC3339)
+			dto.UncertainAt = c.firstUncertainAt(ctx, dto.BookingId)
 		}
 	}
 	return dto, false
+}
+
+// firstUncertainAt is when the booking was first seen uncertain with no better
+// timestamp (zinc reports the flag, not when it began). It is stored on first
+// sight so the grace window runs from then, instead of restarting at every sweep.
+func (c *Client) firstUncertainAt(ctx context.Context, bookingId string) string {
+	now := time.Now().UTC()
+	if c.mainRedis != nil && c.mainRedis.Client != nil {
+		at, err := payintent.SetIfAbsent(ctx, c.mainRedis.Client, bookingId, now)
+		if err == nil {
+			return at.UTC().Format(time.RFC3339)
+		}
+		c.logger.Error().Err(err).Str("bookingId", bookingId).Msg("Failed to persist the first uncertain sighting, the grace restarts at this pass")
+	}
+	return now.Format(time.RFC3339)
 }
