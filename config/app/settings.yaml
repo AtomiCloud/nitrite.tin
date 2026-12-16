@@ -35,7 +35,7 @@ buyer:
   # KTMB Pay is refused unless this is explicitly true. Never enable by default.
   payEnabled: false
   backoffLimit: 3
-  contactNumber: '+6581272251'
+  contactNumber: '' # set via ATOMI_BUYER__CONTACTNUMBER (Secret); never commit a real number
   sleepBuffer: 3
   scheme: http
   host: localhost

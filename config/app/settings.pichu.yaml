@@ -17,8 +17,6 @@ auth:
     scopes: 'tin'
     timeoutSeconds: 10
 
-enricher:
-  email: xxluna001@gmail.com
 
 buyer:
   scheme: http

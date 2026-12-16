@@ -145,3 +145,13 @@ func (c RootConfig) ValidateEnricherLogin() error {
 	}
 	return nil
 }
+
+// ValidateBuyerContact requires the contact number the buyer submits to KTMB.
+// There is no committed default (it would be a real person's number in a
+// public repo); it must come from the environment/secret. Key name only.
+func (c RootConfig) ValidateBuyerContact() error {
+	if strings.TrimSpace(c.Buyer.ContactNumber) == "" {
+		return errors.New("buyer.contactNumber is required (set ATOMI_BUYER__CONTACTNUMBER); no default number is committed")
+	}
+	return nil
+}

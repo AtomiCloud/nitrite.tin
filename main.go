@@ -106,6 +106,11 @@ func main() {
 			if err := fence.Check(landscape, command, cfg, cmds.RequiredCaches[command], os.Getenv); err != nil {
 				return err
 			}
+			if command == "buyer" {
+				if err := cfg.ValidateBuyerContact(); err != nil {
+					return err
+				}
+			}
 			if cmds.EnricherLoginCommands[command] {
 				if err := cfg.ValidateEnricherLogin(); err != nil {
 					return err

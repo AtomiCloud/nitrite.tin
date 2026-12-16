@@ -2,6 +2,8 @@ package config
 
 import (
 	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -198,5 +200,72 @@ func TestCommittedSettingsCarryNoEnricherEmail(t *testing.T) {
 				t.Errorf("%s commits an email default: %s", f, "email: <value>")
 			}
 		}
+	}
+}
+
+func TestValidateBuyerContactRequired(t *testing.T) {
+	for name, c := range map[string]struct {
+		v       string
+		wantErr bool
+	}{"empty": {"", true}, "blank": {"  ", true}, "set": {"+10000000000", false}} {
+		t.Run(name, func(t *testing.T) {
+			// Arrange
+			var cfg RootConfig
+			cfg.Buyer.ContactNumber = c.v
+
+			// Act
+			err := cfg.ValidateBuyerContact()
+
+			// Assert
+			if c.wantErr != (err != nil) {
+				t.Fatalf("wantErr=%v got %v", c.wantErr, err)
+			}
+			if err != nil && !strings.Contains(err.Error(), "buyer.contactNumber") {
+				t.Fatalf("error must name the key: %v", err)
+			}
+		})
+	}
+}
+
+// No committed settings or test file may carry a phone number or a personal
+// (non-example) email: those come from Secrets.
+func TestRepoCarriesNoPersonalContactData(t *testing.T) {
+	phone := regexp.MustCompile(`\+[1-9][0-9]{9,14}\b`)
+	email := regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`)
+	allowedEmail := regexp.MustCompile(`@(example\.(com|org|test)|[a-z0-9.-]*\.local|users\.noreply\.github\.com)$|^[^@]*@(types|v[0-9])`)
+	allowedPhone := map[string]bool{"+10000000000": true}
+	var offenders []string
+	_ = filepath.Walk("../..", func(p string, info os.FileInfo, err error) error {
+		if err != nil {
+			return nil
+		}
+		if info.IsDir() {
+			if n := info.Name(); n == ".git" || n == "node_modules" || n == "reports" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		ext := filepath.Ext(p)
+		if ext != ".yaml" && ext != ".yml" && ext != ".go" && ext != ".json" && ext != ".md" && ext != ".mdx" {
+			return nil
+		}
+		if strings.HasSuffix(p, "go.sum") || strings.HasSuffix(p, "validate_test.go") {
+			return nil
+		}
+		b, _ := os.ReadFile(p)
+		for _, m := range phone.FindAllString(string(b), -1) {
+			if !allowedPhone[m] {
+				offenders = append(offenders, p+": phone number")
+			}
+		}
+		for _, m := range email.FindAllString(string(b), -1) {
+			if !allowedEmail.MatchString(m) {
+				offenders = append(offenders, p+": email")
+			}
+		}
+		return nil
+	})
+	if len(offenders) > 0 {
+		t.Fatalf("personal contact data committed (values not shown): %v", offenders)
 	}
 }
