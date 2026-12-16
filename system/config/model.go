@@ -105,6 +105,11 @@ type BuyerConfig struct {
 type TerminatorConfig struct {
 	BackoffLimit int
 	QueueName    string
+	// ActiveStatuses / CancelledStatuses are KTMB's ticket status keys or labels that
+	// mean "active" and "cancelled/refunded" (exact, case-insensitive). A ticket in any
+	// other status is ambiguous: alerted and retried, never cancelled or confirmed.
+	ActiveStatuses    []string
+	CancelledStatuses []string
 }
 
 // Recoverer Config

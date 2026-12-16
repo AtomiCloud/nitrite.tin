@@ -45,7 +45,7 @@ func (state *State) Redis(name string) otelredis.OtelRedis {
 var RequiredCaches = map[string][]string{
 	"poller": {"main", "stream", "live"}, "reserver": {"main", "stream", "live"},
 	"enricher": {"main", "stream"}, "cdc": {"main", "stream"}, "prober": {"main", "state", "stream"},
-	"terminator": {"main", "stream"}, "recoverer": {"main", "state", "stream"}, "recover": {"main", "state", "stream"},
+	"terminator": {"main", "state", "stream"}, "recoverer": {"main", "state", "stream"}, "recover": {"main", "state", "stream"},
 	"buyer": {"state", "stream"}, "loginer": {"main"}, "spawner": {"main"},
 	"ktmb-cost-backfill": {"main"}, "print-ticket": {"main"}, "resend": {"main"},
 }

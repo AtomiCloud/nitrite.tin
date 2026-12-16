@@ -51,6 +51,7 @@ A Chart to deploy Golang Microservice
 | serviceTree.platform | string | `"nitrite"` |  |
 | serviceTree.service | string | `"tin"` |  |
 | stateful | bool | `false` |  |
+| strategy | object | `{"rollingUpdate":{"maxSurge":1,"maxUnavailable":0},"type":"RollingUpdate"}` | Deployment strategy. RollingUpdate 0/1 is the default; a module that must never overlap with its own previous pod (the terminator) sets `type: Recreate`. |
 | terminationGracePeriodSeconds | int | `18` | Drain budget (cache-and-drain §2): preStop sleep + 5 s drain + close must fit the grace. |
 | tolerations | list | `[]` |  |
 | topologySpreadConstraints | object | `{}` |  |

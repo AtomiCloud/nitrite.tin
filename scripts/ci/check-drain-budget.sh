@@ -60,10 +60,16 @@ for landscape in lapras tauros pichu pikachu raichu; do
 
     if [[ ${kind} == "Deployment" ]]; then
       bad="$(yq eval-all "${mine}
-        | select(.spec.strategy.rollingUpdate.maxUnavailable != 0 or .spec.strategy.rollingUpdate.maxSurge != 1)
+        | select((.spec.strategy.type != \"Recreate\" and (.spec.strategy.rollingUpdate.maxUnavailable != 0 or .spec.strategy.rollingUpdate.maxSurge != 1))
+              or (.spec.strategy.type == \"Recreate\" and (.metadata.name | test(\"terminator\") | not)))
         | .metadata.name" - <<<"${rendered}")"
       [[ -z ${bad} ]] || {
-        echo "❌ ${landscape}: Deployment strategy not 0/1: ${bad}"
+        echo "❌ ${landscape}: Deployment strategy must be RollingUpdate 0/1 (only the terminator may be Recreate): ${bad}"
+        status=1
+      }
+      term="$(yq eval-all "${mine} | select(.metadata.name | test(\"terminator\")) | select(.spec.strategy.type != \"Recreate\") | .metadata.name" - <<<"${rendered}")"
+      [[ -z ${term} ]] || {
+        echo "❌ ${landscape}: the terminator Deployment must use the Recreate strategy: ${term}"
         status=1
       }
     fi

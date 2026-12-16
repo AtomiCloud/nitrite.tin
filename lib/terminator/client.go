@@ -37,8 +37,38 @@ func New(terminator *Terminator, redis *otelredis.OtelRedis, otelConfigurator *t
 	}
 }
 
+// confirmRetryEvery is how often unacknowledged cancellation reports are retried
+var confirmRetryEvery = 30 * time.Second
+
+// drainConfirmations retries recorded cancellation reports until ctx ends. It only
+// reports; it never touches KTMB.
+func (c *Client) drainConfirmations(ctx context.Context) {
+	c.terminator.DrainConfirmations(ctx)
+	tick := time.NewTicker(confirmRetryEvery)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			c.terminator.DrainConfirmations(ctx)
+		}
+	}
+}
+
+// processingQueue is the reliable-queue list a claimed job sits in until it is handled
+func (c *Client) processingQueue() string { return c.config.QueueName + ":processing" }
+
 func (c *Client) Start(ctx context.Context) error {
 	maxCounter := c.config.BackoffLimit
+	// jobs a previous process claimed and died on go back to the queue: handling one is
+	// idempotent (the durable record dedupes it and reconciles from KTMB)
+	if n, err := c.redis.QueueRecover(ctx, c.config.QueueName, c.processingQueue()); err != nil {
+		c.logger.Error().Err(err).Msg("Failed to recover claimed terminator jobs")
+	} else if n > 0 {
+		c.logger.Warn().Int("jobs", n).Msg("Re-queued terminator jobs left claimed by a previous process")
+	}
+	go c.drainConfirmations(ctx)
 
 	errorCounter := 0
 
@@ -80,13 +110,14 @@ func (c *Client) loop(ctx context.Context) (bool, error) {
 	tracer := otel.Tracer(c.psm)
 
 	c.logger.Info().Ctx(ctx).Str("queue", c.config.QueueName).Msg("Terminator waiting for zinc message...")
-	err = c.redis.QueuePop(ctx, tracer, c.config.QueueName, func(ctx context.Context, message json.RawMessage) error {
+	err = c.redis.QueueClaim(ctx, tracer, c.config.QueueName, c.processingQueue(), func(ctx context.Context, message json.RawMessage) error {
 		c.logger.Info().Ctx(ctx).Msg("Terminator received zinc emitted termination")
 		var termMessage BookingTermination
 		e := json.Unmarshal(message, &termMessage)
 		if e != nil {
-			c.logger.Error().Err(e).Msg("Failed to unmarshal zinc emitted termination")
-			return e
+			// a message that can never be read must not be retried forever
+			c.logger.Error().Err(e).Msg("Dropping an unreadable zinc emitted termination")
+			return nil
 		}
 
 		c.logger.Info().Any("termination", termMessage).Ctx(ctx).Msg("Termination message")

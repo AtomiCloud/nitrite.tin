@@ -353,6 +353,7 @@ Root Chart to a single Service
 | terminator.serviceTree.<<.service | string | `"tin"` |  |
 | terminator.serviceTree.module | string | `"terminator"` |  |
 | terminator.stateful | bool | `false` |  |
+| terminator.strategy.type | string | `"Recreate"` |  |
 | terminator.tolerations | list | `[]` |  |
 | terminator.topologySpreadConstraints | object | `{}` |  |
 | withdrawer.affinity | object | `{}` |  |

@@ -18,6 +18,8 @@ Everything whose loss would change a seat or money decision is on the **STATE** 
 - `paying:<bookingId>:<attemptId|->`: the Pay-began markers
 - `attempt:<bookingId>` (hash): attempt records (current pointer, KTMB booking number, uncertain, NoPay)
 - `{ps}:prober:release` (list): the prober's failed-dry-run hold-release records
+- `nitrite.tin:terminator:cancel-confirmed` (hash): one durable record per termination, written BEFORE KTMB is touched: phase `started` -> `cancelling` (written before the cancel is sent) -> `confirmed` (KTMB confirmed; report to zinc outstanding). The sweep resumes unfinished records by reconciling against KTMB state (ticket already cancelled: confirm it; still active: cancel; vanished after a cancel was sent: ALERT, neither re-cancel nor confirm). Unacknowledged confirmations are reported until zinc acks (retryable: 409, 5xx, network, a 404 without `booking_not_found`); an acknowledged record is KEPT as proof so a duplicate job never re-cancels; a permanent refusal (400, or 404 `booking_not_found`) is kept as `rejected`, stops retrying, logs an ALERT and needs manual handling
+- `<terminator queue>:processing` (list, STREAM cache): the reliable-queue list a claimed terminate job sits in until handled; recovered into the queue at start
 - `recover` (list, `recoverer.queueName`): the recover queue; it holds proven ticket numbers
 - `recovery:recycled:<bookingId>:<attemptId|->`: recycle history
 - `nitrite.tin:ktmb-wallet-low`: the wallet-low flag that turns a Duplicate refund into a hold
@@ -51,3 +53,10 @@ Every manual-intervention POST carries `expectedStatus` (the status the decision
 ## Logs
 
 Upstream payloads and passenger fields never reach a log line or an error string. KTMB and zinc bodies and KTMB `messages` are printed only as a length and a short SHA-256 prefix (`lib/safelog`); the decrypted reserve DTO is never logged (only the hashed hold id, date, time, direction); the passport number is not interpolated anywhere. `lib/safelog/guard_test.go` scans every non-test Go file and fails on a log field or error that formats `string(body)`, `.Messages`, `.Body`, a passport/name field or a token without going through `safelog`.
+
+## Terminator: one worker per booking
+
+- `nitrite.tin:terminator:lease:<bookingId>` (STATE): a cross-pod lease (`SET NX PX` with an owner token, renewed while working, released by Lua compare-and-delete). Only the holder may talk to KTMB about that booking, and every write to the termination record is conditional on still holding it, so two overlapping pods can never both submit a cancel. A lost lease cancels the in-flight work; the next worker reconciles from KTMB's state first.
+- A cancel that was sent recently is not repeated for `cancelSettle` (3 min) even if KTMB still lists the ticket active: it may still be in flight.
+- KTMB ticket status is read against explicit vocabularies (`terminator.activeStatuses`, `terminator.cancelledStatuses`, exact, case-insensitive). Anything else (pending, unfamiliar, empty) is ambiguous: ALERT and retry, never cancelled and never confirmed.
+- The terminator Deployment uses the `Recreate` strategy (belt and braces; the lease is the real guard). The drain-budget CI gate allows `Recreate` for the terminator only.

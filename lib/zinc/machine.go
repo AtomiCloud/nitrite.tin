@@ -163,3 +163,20 @@ func (c *Client) GetApiVVersionBookingMachineBookingId(ctx context.Context, vers
 	}
 	return c.doMachine(ctx, req, err, reqEditors)
 }
+
+// CodeBookingNotFound is the problem code zinc answers (404) when the booking truly
+// does not exist, as opposed to a 404 for a route that is not deployed yet
+const CodeBookingNotFound = "booking_not_found"
+
+// IsBookingNotFound reports whether a zinc answer is the 404 booking_not_found problem
+func IsBookingNotFound(status int, body []byte) bool {
+	if status != http.StatusNotFound {
+		return false
+	}
+	var p struct {
+		Data struct {
+			Code string `json:"code"`
+		} `json:"data"`
+	}
+	return json.Unmarshal(body, &p) == nil && p.Data.Code == CodeBookingNotFound
+}

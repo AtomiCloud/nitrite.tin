@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -606,4 +607,15 @@ func equalStrings(left, right []string) bool {
 		}
 	}
 	return true
+}
+
+// the backfill can only post a refund-policy QUOTE: its zinc surface has no way to
+// signal that a cancellation was confirmed
+func TestBackfillZincSurfaceCannotSignalCancellation(t *testing.T) {
+	typ := reflect.TypeOf((*zincClient)(nil)).Elem()
+	for i := 0; i < typ.NumMethod(); i++ {
+		if strings.Contains(strings.ToLower(typ.Method(i).Name), "cancel") {
+			t.Fatalf("the backfill's zinc client must not expose %s", typ.Method(i).Name)
+		}
+	}
 }
