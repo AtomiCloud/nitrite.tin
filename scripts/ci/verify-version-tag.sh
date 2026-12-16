@@ -6,12 +6,12 @@ set -euo pipefail
 #   - an annotated or lightweight tag whose commit is reachable from origin/main
 
 tag="${1:-}"
-if [[ -z "${tag}" ]]; then
+if [[ -z ${tag} ]]; then
   echo "❌ usage: verify-version-tag.sh <tag>"
   exit 1
 fi
 
-if [[ ! "${tag}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]]; then
+if [[ ! ${tag} =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]]; then
   echo "❌ '${tag}' is not a version tag (vMAJOR.MINOR.PATCH)"
   exit 1
 fi

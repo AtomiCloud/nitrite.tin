@@ -20,7 +20,7 @@ for landscape in lapras tauros; do
       status=1
     fi
   done
-  [[ "${clean}" = 1 ]] && echo "✅ ${landscape}: no ticket-effect workers rendered"
+  [[ ${clean} == 1 ]] && echo "✅ ${landscape}: no ticket-effect workers rendered"
 done
 
 exit "${status}"

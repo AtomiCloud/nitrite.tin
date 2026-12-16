@@ -39,14 +39,14 @@ endpoints (e.g. withdrawal list guard) still require `admin` - tin is deliberate
 File keys `auth.logto.{tokenEndpoint,clientId,clientSecret,resource,scopes,timeoutSeconds}`
 (also `ATOMI_AUTH__LOGTO__*`). The shared env overlay wins (identical in helium):
 
-| env | meaning |
-|---|---|
-| `NITRITE_AUTH__TOKEN_ENDPOINT` | token URL |
-| `NITRITE_AUTH__CLIENT_ID` | M2M app id |
-| `NITRITE_AUTH__CLIENT_SECRET` | M2M app secret (secret store only) |
-| `NITRITE_AUTH__RESOURCE` | **Required.** Zinc API audience (absolute http(s) URI, no fragment or credentials); startup fails if empty or malformed |
-| `NITRITE_AUTH__SCOPES` | space-separated scopes, default `tin` |
-| `NITRITE_AUTH__TIMEOUT_SECONDS` | HTTP timeout |
+| env                             | meaning                                                                                                                 |
+| ------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `NITRITE_AUTH__TOKEN_ENDPOINT`  | token URL                                                                                                               |
+| `NITRITE_AUTH__CLIENT_ID`       | M2M app id                                                                                                              |
+| `NITRITE_AUTH__CLIENT_SECRET`   | M2M app secret (secret store only)                                                                                      |
+| `NITRITE_AUTH__RESOURCE`        | **Required.** Zinc API audience (absolute http(s) URI, no fragment or credentials); startup fails if empty or malformed |
+| `NITRITE_AUTH__SCOPES`          | space-separated scopes, default `tin`                                                                                   |
+| `NITRITE_AUTH__TIMEOUT_SECONDS` | HTTP timeout                                                                                                            |
 
 Local run: map the zinc seed `.env` values `LOGTO_TIN_CLIENT_ID` / `LOGTO_TIN_CLIENT_SECRET` to
 `NITRITE_AUTH__CLIENT_ID` / `NITRITE_AUTH__CLIENT_SECRET`. Never commit them.

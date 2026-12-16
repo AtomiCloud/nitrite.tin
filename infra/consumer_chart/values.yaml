@@ -55,7 +55,7 @@ readyFile: /var/run/nitrite/ready
 # -- Always rendered: ready when the app has marked itself ready.
 readinessProbe:
   exec:
-    command: ["/bin/sh", "-c", "test -f /var/run/nitrite/ready"]
+    command: ['/bin/sh', '-c', 'test -f /var/run/nitrite/ready']
   periodSeconds: 5
   failureThreshold: 3
 

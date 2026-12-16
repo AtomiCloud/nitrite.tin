@@ -145,8 +145,6 @@ reserver:
 
   configMountPath: /app/config
 
-
-
 livecache:
   fullnameOverride: 'tin-livecache'
   commonAnnotations:

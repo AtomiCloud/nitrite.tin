@@ -3,7 +3,6 @@ set -euo pipefail
 
 dev_config="${1:-}"
 
-
 [ "$dev_config" = '' ] && dev_config="./config/dev.yaml"
 
 # check if dev config exists

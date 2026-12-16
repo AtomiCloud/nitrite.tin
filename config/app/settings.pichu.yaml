@@ -17,7 +17,6 @@ auth:
     scopes: 'tin'
     timeoutSeconds: 10
 
-
 buyer:
   scheme: http
   host: zinc-api

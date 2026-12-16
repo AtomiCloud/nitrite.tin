@@ -8,7 +8,7 @@ set -euo pipefail
 # never from a shared secret store write path.
 
 token="${ATOMI_WEBPROXY__API__TOKEN:-}"
-if [[ -z "${token}" ]]; then
+if [[ -z ${token} ]]; then
   echo "❌ ATOMI_WEBPROXY__API__TOKEN is not set (export it from a read-only seed or fixture)"
   exit 1
 fi

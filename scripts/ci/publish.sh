@@ -12,7 +12,6 @@ set -euo pipefail
 
 HELM_VERSION="${1:-}"
 
-
 SHA="$(echo "${GITHUB_SHA}" | head -c 6)"
 # shellcheck disable=SC2001
 BRANCH="$(echo "${GITHUB_BRANCH}" | sed 's/[._-]*$//')"

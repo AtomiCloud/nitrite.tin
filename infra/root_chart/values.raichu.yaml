@@ -293,8 +293,6 @@ ktmbcostbackfill:
       memory: '512Mi'
       cpu: '500m'
 
-
-
 livecache:
   fullnameOverride: tin-livecache
   commonAnnotations:

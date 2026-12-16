@@ -631,8 +631,6 @@ ktmbcostbackfill:
 
   affinity: {}
 
-
-
 livecache:
   nameOverride: tin-livecache
   image:

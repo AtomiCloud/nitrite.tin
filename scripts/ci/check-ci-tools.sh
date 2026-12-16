@@ -12,5 +12,5 @@ for tool in go pls helm yq jq git shellcheck golangci-lint kubeconform actionlin
   fi
 done
 
-[[ "${missing}" -eq 0 ]] && echo "✅ CI tools present"
+[[ ${missing} -eq 0 ]] && echo "✅ CI tools present"
 exit "${missing}"

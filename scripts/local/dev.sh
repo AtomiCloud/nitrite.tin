@@ -6,7 +6,6 @@ file="${1:-}"
 # shellcheck disable=SC2124
 dev=${@:2}
 
-
 [ "$file" = '' ] && file="./config/dev.yaml"
 
 landscape="$(yq -r '.landscape' "$file")"

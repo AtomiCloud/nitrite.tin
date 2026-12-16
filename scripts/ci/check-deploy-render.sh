@@ -32,7 +32,11 @@ for landscape in lapras tauros pichu pikachu raichu; do
     --values "${chart}/values.yaml" \
     --values "${chart}/values.${landscape}.yaml" \
     --set tags.active=true --set ktmbcostbackfill.enabled=true --set spawner.enabled=true 2>&1)" ||
-    { echo "❌ ${landscape}: helm template failed: ${rendered}"; status=1; continue; }
+    {
+      echo "❌ ${landscape}: helm template failed: ${rendered}"
+      status=1
+      continue
+    }
 
   if ! out="$(kubeconform -strict -ignore-missing-schemas -summary <<<"${rendered}" 2>&1)"; then
     echo "❌ ${landscape}: kubeconform -strict rejected the render"
@@ -43,5 +47,5 @@ for landscape in lapras tauros pichu pikachu raichu; do
   echo "ℹ️  ${landscape}: $(tail -1 <<<"${out}")"
 done
 
-[[ "${status}" -eq 0 ]] && echo "✅ deploy chart renders strictly in every landscape"
+[[ ${status} -eq 0 ]] && echo "✅ deploy chart renders strictly in every landscape"
 exit "${status}"

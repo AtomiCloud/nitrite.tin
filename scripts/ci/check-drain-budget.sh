@@ -17,7 +17,11 @@ for landscape in lapras tauros pichu pikachu raichu; do
     --values "${chart}/values.yaml" \
     --values "${chart}/values.${landscape}.yaml" \
     --set ktmbcostbackfill.enabled=true --set spawner.enabled=true 2>/dev/null)" ||
-    { echo "❌ ${landscape}: helm template failed"; status=1; continue; }
+    {
+      echo "❌ ${landscape}: helm template failed"
+      status=1
+      continue
+    }
 
   for entry in "${kinds[@]}"; do
     kind="${entry%%:*}"
@@ -25,16 +29,22 @@ for landscape in lapras tauros pichu pikachu raichu; do
     mine="select(.kind == \"${kind}\" and .metadata.labels.\"atomi.cloud/service\" == \"tin\" and (.metadata.name | test(\"livecache\") | not))"
 
     count="$(yq eval-all "${mine} | .metadata.name" - <<<"${rendered}" | grep -c . || true)"
-    if [[ "${count}" -eq 0 ]]; then
+    if [[ ${count} -eq 0 ]]; then
       # StatefulSets are optional; Deployments and CronJobs must exist in every profile
-      [[ "${kind}" = "StatefulSet" ]] || { echo "❌ ${landscape}: no ${kind} rendered (selection would pass vacuously)"; status=1; }
+      [[ ${kind} == "StatefulSet" ]] || {
+        echo "❌ ${landscape}: no ${kind} rendered (selection would pass vacuously)"
+        status=1
+      }
       continue
     fi
 
     bad="$(yq eval-all "${mine}
       | select(${pod}.spec.terminationGracePeriodSeconds != 18 or ${pod}.spec.containers[0].lifecycle.preStop == null)
       | .metadata.name" - <<<"${rendered}")"
-    [[ -z "${bad}" ]] || { echo "❌ ${landscape}: ${kind} missing grace 18 / preStop: ${bad}"; status=1; }
+    [[ -z ${bad} ]] || {
+      echo "❌ ${landscape}: ${kind} missing grace 18 / preStop: ${bad}"
+      status=1
+    }
 
     # readiness: probe present, NITRITE_READY_FILE set, and the file's directory is a writable emptyDir
     bad="$(yq eval-all "${mine}
@@ -43,13 +53,19 @@ for landscape in lapras tauros pichu pikachu raichu; do
             or ([${pod}.spec.volumes[] | select(.name == \"nitrite-run\" and .emptyDir != null)] | length) != 1
             or ([${pod}.spec.containers[0].volumeMounts[] | select(.name == \"nitrite-run\")] | length) != 1)
       | .metadata.name" - <<<"${rendered}")"
-    [[ -z "${bad}" ]] || { echo "❌ ${landscape}: ${kind} readiness wiring (probe/file/emptyDir) missing: ${bad}"; status=1; }
+    [[ -z ${bad} ]] || {
+      echo "❌ ${landscape}: ${kind} readiness wiring (probe/file/emptyDir) missing: ${bad}"
+      status=1
+    }
 
-    if [[ "${kind}" = "Deployment" ]]; then
+    if [[ ${kind} == "Deployment" ]]; then
       bad="$(yq eval-all "${mine}
         | select(.spec.strategy.rollingUpdate.maxUnavailable != 0 or .spec.strategy.rollingUpdate.maxSurge != 1)
         | .metadata.name" - <<<"${rendered}")"
-      [[ -z "${bad}" ]] || { echo "❌ ${landscape}: Deployment strategy not 0/1: ${bad}"; status=1; }
+      [[ -z ${bad} ]] || {
+        echo "❌ ${landscape}: Deployment strategy not 0/1: ${bad}"
+        status=1
+      }
     fi
     echo "ℹ️ ${landscape}: ${kind} x${count} checked"
   done

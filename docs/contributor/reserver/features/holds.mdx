@@ -14,11 +14,11 @@ surfaces:
 
 The reserver runs as a **StatefulSet** (the pod name is injected as `ATOMI_RESERVER__GROUP`). It runs three goroutines:
 
-| Goroutine | Role |
-| --- | --- |
+| Goroutine   | Role                                                                     |
+| ----------- | ------------------------------------------------------------------------ |
 | CountSyncer | keeps the set of reservable dates current from the cached booking counts |
-| Differ | listens on the LIVE pub/sub and computes the demand delta |
-| LoginSyncer | keeps the KTMB session fresh |
+| Differ      | listens on the LIVE pub/sub and computes the demand delta                |
+| LoginSyncer | keeps the KTMB session fresh                                             |
 
 For each unmet demand it reserves concurrently and pushes an encrypted `ReserveDto` onto the **`Reserver`** queue, which the
 [buyer](../../buyer/overview.mdx) consumes. Concurrency and attempt limits have separate normal and maintenance tuning.
