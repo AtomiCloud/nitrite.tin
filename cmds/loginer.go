@@ -2,7 +2,7 @@ package cmds
 
 import (
 	"encoding/json"
-	"errors"
+	"strings"
 
 	"github.com/AtomiCloud/nitrite.tin/lib/encryptor"
 	"github.com/AtomiCloud/nitrite.tin/lib/ktmb"
@@ -11,28 +11,38 @@ import (
 	"github.com/urfave/cli/v2"
 )
 
-// Loginer is a one-shot command that reconciles the multi-account KTMB userData
-// pool (for helium pollee jobs) against the configured accounts. It is separate
-// from the reserver/enricher single-session loginer and exits when done.
+// parsePoolLogins decodes pool.logins (JSON array of {email,password}). An empty,
+// blank or "[]" value is valid and yields no accounts (a drain).
+func parsePoolLogins(logins string) ([]config.Credential, error) {
+	if strings.TrimSpace(logins) == "" {
+		return nil, nil
+	}
+	var creds []config.Credential
+	if err := json.Unmarshal([]byte(logins), &creds); err != nil {
+		return nil, err
+	}
+	return creds, nil
+}
+
+// Loginer reconciles the multi-account KTMB userData pool (for helium pollee
+// jobs) against the configured accounts once on startup, then idles. It is
+// separate from the reserver/enricher single-session loginer. An empty config is
+// not an error: it logs out and removes every pooled account.
 func (state *State) Loginer(c *cli.Context) error {
 	state.Logger.Info().Msg("Starting Loginer (userData pool reconcile)")
 
 	ctx := c.Context
 	ktmbConfig := state.Config.Ktmb
 
-	var creds []config.Credential
-	logins := state.Config.Pool.Logins
-	if logins == "" {
-		state.Logger.Error().Msg("pool.logins (ATOMI_POOL__LOGINS) is empty")
-		return errors.New("no pool logins configured")
-	}
-	if err := json.Unmarshal([]byte(logins), &creds); err != nil {
+	creds, err := parsePoolLogins(state.Config.Pool.Logins)
+	if err != nil {
 		state.Logger.Error().Err(err).Msg("Failed to parse pool.logins as JSON array of {email,password}")
 		return err
 	}
 	if len(creds) == 0 {
-		state.Logger.Error().Msg("pool.logins parsed to zero accounts")
-		return errors.New("no pool logins configured")
+		// Intentional: an empty pool config drains (logs out + removes) every pooled
+		// account, releasing KTMB's single session, then idles like a normal run.
+		state.Logger.Info().Msg("No pool logins configured; draining the pool")
 	}
 
 	k := ktmb.New(ctx, ktmbConfig.ApiUrl, ktmbConfig.AppUrl, ktmbConfig.RequestSignature, state.Logger, nil, ktmb.WarmConfig{PoolSize: ktmbConfig.WarmPoolSize, IntervalMs: ktmbConfig.WarmIntervalMs, DnsRefreshMs: ktmbConfig.DnsRefreshMs})

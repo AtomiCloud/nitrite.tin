@@ -10,8 +10,29 @@ import (
 	"github.com/AtomiCloud/nitrite.tin/lib/ktmb"
 	"github.com/AtomiCloud/nitrite.tin/lib/otelredis"
 	"github.com/AtomiCloud/nitrite.tin/system/config"
+	"github.com/redis/go-redis/v9"
 	"github.com/rs/zerolog"
 )
+
+// Reasons attached (as the safe "reason" log field) to a rejected KTMB login.
+const (
+	// ReasonSessionInUse: KTMB allows one active session per account and refused
+	// a second login ("Not allow multiple login").
+	ReasonSessionInUse = "session_in_use"
+	// ReasonRejected: any other rejection.
+	ReasonRejected = "rejected"
+)
+
+// RejectionReason classifies a rejected login from its (raw) messages. The raw
+// text is only inspected, never returned or logged.
+func RejectionReason(msgs []string) string {
+	for _, m := range msgs {
+		if strings.Contains(strings.ToLower(m), "multiple login") {
+			return ReasonSessionInUse
+		}
+	}
+	return ReasonRejected
+}
 
 // Pool maintains a multi-account KTMB userData pool in Redis, keyed by account
 // email. It is deliberately separate from lib/session (the reserver/enricher
@@ -43,11 +64,14 @@ func New(k *ktmb.Ktmb, main *otelredis.OtelRedis, logger *zerolog.Logger, key st
 // idempotent: re-running with the same config performs no logins and no writes.
 //
 //   - add    (configured, not in pool) -> Login + HSET email -> encrypted userData
-//   - remove (in pool, not configured) -> HDEL email
+//   - remove (in pool, not configured) -> KTMB Logout (best effort) + HDEL email
 //   - keep   (in both)                 -> left untouched (no re-login)
 //
 // Partial-failure tolerant: a failed login on an add is logged and skipped; the
-// remove set is config-driven and independent of login outcomes.
+// remove set is config-driven and independent of login outcomes. KTMB allows one
+// session per account, so a removed account is logged out before it is dropped
+// (otherwise its session stays locked and no other login is accepted); a failed
+// logout never blocks the removal. An empty desired set drains the whole pool.
 func (p *Pool) Sync(ctx context.Context) error {
 	l := p.logger.With().Ctx(ctx).Str("poolKey", p.key).Logger()
 
@@ -79,15 +103,21 @@ func (p *Pool) Sync(ctx context.Context) error {
 		Msg("Reconciling userData pool")
 
 	// net-remove: in pool but no longer configured
+	removed := 0
 	for email := range current {
 		if _, ok := desired[email]; ok {
 			continue
 		}
+		p.logout(ctx, &l, email)
 		if er := p.main.HDel(ctx, p.key, email).Err(); er != nil {
 			l.Error().Err(er).Str("email", email).Msg("Failed to remove account from pool")
 			return er
 		}
+		removed++
 		l.Info().Str("email", email).Msg("Removed account from pool")
+	}
+	if len(desired) == 0 {
+		l.Info().Int("removed", removed).Msg("pool drained")
 	}
 
 	// net-add: configured but not in pool. Keep (already present) is skipped.
@@ -105,7 +135,7 @@ func (p *Pool) Sync(ctx context.Context) error {
 			continue
 		}
 		if !login.Status {
-			l.Error().Strs("errors", safelog.Messages(login.Messages)).Str("email", email).Msg("Login rejected, skipping account")
+			l.Error().Strs("errors", safelog.Messages(login.Messages)).Str("reason", RejectionReason(login.Messages)).Str("email", email).Msg("Login rejected, skipping account")
 			continue
 		}
 
@@ -125,6 +155,37 @@ func (p *Pool) Sync(ctx context.Context) error {
 
 	l.Info().Int("added", added).Msg("Pool reconcile complete")
 	return nil
+}
+
+// logout releases the KTMB session behind a pooled account before it is dropped.
+// Best effort: every failure (read, decrypt, transport, KTMB refusal) is logged
+// and swallowed so the caller still removes the account. The decrypted userData
+// is a live session token and is never logged.
+func (p *Pool) logout(ctx context.Context, l *zerolog.Logger, email string) {
+	enc, err := p.main.HGet(ctx, p.key, email).Result()
+	if err != nil {
+		if errors.Is(err, redis.Nil) {
+			l.Debug().Str("email", email).Msg("Account vanished before logout, nothing to release")
+			return
+		}
+		l.Warn().Err(err).Str("email", email).Msg("Failed to read stored session, removing without logout")
+		return
+	}
+	userData, err := p.encryptor.Decrypt(enc)
+	if err != nil {
+		l.Warn().Err(err).Str("email", email).Msg("Failed to decrypt stored session, removing without logout")
+		return
+	}
+	res, err := p.ktmb.LogoutContext(ctx, userData)
+	if err != nil {
+		l.Warn().Err(err).Str("email", email).Msg("KTMB logout failed, removing account anyway")
+		return
+	}
+	if !res.Status {
+		l.Warn().Strs("errors", safelog.Messages(res.Messages)).Str("email", email).Msg("KTMB logout rejected, removing account anyway")
+		return
+	}
+	l.Info().Str("email", email).Msg("Logged out of KTMB session")
 }
 
 // Pick returns one decrypted userData chosen at random from the pool (via
