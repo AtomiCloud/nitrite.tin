@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/AtomiCloud/nitrite.tin/lib/ktmb"
 	"github.com/AtomiCloud/nitrite.tin/lib/zinc"
@@ -33,16 +34,24 @@ type Terminator struct {
 	ktmb         refundClient
 	session      sessionProvider
 	zinc         refundReporter
+	confirm      confirmReporter
+	store        *ConfirmStore
 	logger       *zerolog.Logger
 	enrichConfig config.EnricherConfig
 }
 
-func NewTerminator(ktmb refundClient, s sessionProvider, zinc refundReporter, logger *zerolog.Logger, enrichConfig config.EnricherConfig) Terminator {
+// NewTerminator wires the terminator. zinc is the refund-amount reporter (best effort);
+// confirm reports the KTMB cancellation (the only signal that makes a refund payable)
+// and store is the durable STATE-cache record that lets that report be retried without
+// ever re-running the cancel.
+func NewTerminator(ktmb refundClient, s sessionProvider, zinc refundReporter, confirm confirmReporter, store *ConfirmStore, logger *zerolog.Logger, enrichConfig config.EnricherConfig) Terminator {
 	return Terminator{
 		ktmb:         ktmb,
 		logger:       logger,
 		session:      s,
 		zinc:         zinc,
+		confirm:      confirm,
+		store:        store,
 		enrichConfig: enrichConfig,
 	}
 }
@@ -81,7 +90,28 @@ func (t *Terminator) find(ctx context.Context, userData, bookingNo, ticketNo str
 
 }
 
+// Terminate cancels the ticket at KTMB and reports the confirmed cancellation to zinc.
+//
+// The cancellation report is what makes a card refund payable, so:
+//   - it is sent ONLY after KTMB confirmed the cancel;
+//   - it is persisted (STATE cache) BEFORE the job is considered done, and retried
+//     until zinc acknowledges it (in-process now, then by DrainConfirmations);
+//   - a retry reports the stored confirmation and NEVER cancels again;
+//   - the refund AMOUNT is a separate, best-effort report that can never stand in for it.
 func (t *Terminator) Terminate(ctx context.Context, termination BookingTermination) error {
+	if t.store == nil {
+		return fmt.Errorf("the cancellation store is not configured: refusing to cancel without a durable record")
+	}
+	// the cancel already ran for this booking: only the report is outstanding
+	if c, ok, err := t.store.Get(ctx, termination.Id); err != nil {
+		return fmt.Errorf("read the recorded cancellation: %w", err)
+	} else if ok {
+		t.logger.Info().Str("bookingId", termination.Id.String()).Msg("KTMB cancellation already confirmed for this booking; reporting it without cancelling again")
+		if !c.Rejected {
+			t.settle(ctx, termination.Id, c)
+		}
+		return nil
+	}
 
 	t.logger.Info().Msg("Logging in")
 	cred, err := t.session.Login(ctx, t.enrichConfig.Email, t.enrichConfig.Password)
@@ -128,24 +158,58 @@ func (t *Terminator) Terminate(ctx context.Context, termination BookingTerminati
 		return e
 	}
 
+	// KTMB confirmed the cancel: persist that fact BEFORE anything else can fail
+	conf, err := t.recordConfirmation(ctx, termination.Id)
+	if err != nil {
+		t.logger.Error().Err(err).Str("alert", "ktmb_cancellation_unrecorded").Str("bookingId", termination.Id.String()).
+			Str("bookingNo", termination.BookingNo).Str("ticketNo", termination.TicketNo).
+			Msg("ALERT: KTMB confirmed the cancel but it could not be recorded durably; the refund must be handled manually and the cancel must not be re-run")
+		return fmt.Errorf("record the KTMB cancellation: %w", err)
+	}
+	// report it now; on any failure the record stays and DrainConfirmations retries
+	t.settle(ctx, termination.Id, conf)
+
+	// the refund amount is a separate best-effort fact; it can never signal cancellation
 	amount, currency, ok := refundAmount(refundPolicy.Data, termination.TicketNo)
 	if !ok {
-		t.logger.Error().
+		t.logger.Warn().
 			Str("bookingId", termination.Id.String()).
 			Str("bookingNo", termination.BookingNo).
 			Str("ticketNo", termination.TicketNo).
-			Msg("KTMB refund succeeded but refund policy had no usable amount; leaving zinc refund missing for backfill")
+			Msg("KTMB refund succeeded but refund policy had no usable amount; the amount is left to the backfill (the cancellation itself is reported)")
 		return nil
 	}
 	if err := t.reportRefund(ctx, termination.Id, amount, currency); err != nil {
-		t.logger.Error().Err(err).
+		t.logger.Warn().Err(err).
 			Str("bookingId", termination.Id.String()).
 			Str("bookingNo", termination.BookingNo).
 			Str("ticketNo", termination.TicketNo).
-			Msg("KTMB refund succeeded but reporting the refund to zinc failed; continuing")
+			Msg("Reporting the refund amount to zinc failed; the backfill will supply it (the cancellation itself is reported)")
 	}
 	return nil
 }
+
+// recordConfirmation persists the confirmation, retrying a transient STATE failure
+func (t *Terminator) recordConfirmation(ctx context.Context, id openapi_types.UUID) (Confirmation, error) {
+	var lastErr error
+	for attempt := 0; attempt < recordAttempts; attempt++ {
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordTimeout)
+		c, err := t.store.Record(rctx, id, newRunID(), time.Now())
+		cancel()
+		if err == nil {
+			return c, nil
+		}
+		lastErr = err
+		time.Sleep(time.Duration(attempt+1) * recordBackoff)
+	}
+	return Confirmation{}, lastErr
+}
+
+var (
+	recordAttempts = 4
+	recordTimeout  = 5 * time.Second
+	recordBackoff  = 200 * time.Millisecond
+)
 
 func refundAmount(policy ktmb.RefundPolicyRes, ticketNo string) (float32, string, bool) {
 	var matched *ktmb.RefundPolicyTripTicketRes

@@ -24,6 +24,7 @@ func (state *State) Terminator(c *cli.Context) error {
 	ctx := c.Context
 
 	mainRedis := state.Redis("main")
+	stateRedis := state.Redis("state") // recorded cancellations (non-evicting)
 	streamRedis := state.Redis("stream")
 
 	encr := encryptor.NewSymEncryptor[ktmb.LoginRes](state.Config.Encryptor.Key, state.Logger)
@@ -40,7 +41,7 @@ func (state *State) Terminator(c *cli.Context) error {
 		return fmt.Errorf("create zinc client: %w", err)
 	}
 
-	term := terminator.NewTerminator(&k, &s, zClient, state.Logger, enricherConfig)
+	term := terminator.NewTerminator(&k, &s, zClient, zClient, terminator.NewConfirmStore(stateRedis.Client), state.Logger, enricherConfig)
 	client := terminator.New(&term, &streamRedis, state.OtelConfigurator, termConfig, state.Logger, state.Psm)
 
 	state.MarkReady()

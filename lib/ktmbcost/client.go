@@ -27,6 +27,10 @@ const (
 	StatusTerminated = 5
 )
 
+// zincClient is everything the backfill may ask of zinc. It deliberately has NO
+// cancellation method: the refund-policy quote posted through
+// PostApiVVersionBookingIdKtmbRefund is only a cost/amount fact and never refunds
+// anything. Only the terminator, after KTMB confirmed a cancel, may report that.
 type zincClient interface {
 	GetApiVVersionBookingKtmbCostMissing(ctx context.Context, version string, params *zinc.GetApiVVersionBookingKtmbCostMissingParams, reqEditors ...zinc.RequestEditorFn) (*http.Response, error)
 	PostApiVVersionBookingIdKtmbCost(ctx context.Context, version string, id openapi_types.UUID, body zinc.PostApiVVersionBookingIdKtmbCostJSONBody, reqEditors ...zinc.RequestEditorFn) (*http.Response, error)

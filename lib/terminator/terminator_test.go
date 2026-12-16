@@ -10,9 +10,7 @@ import (
 
 	"github.com/AtomiCloud/nitrite.tin/lib/ktmb"
 	"github.com/AtomiCloud/nitrite.tin/lib/zinc"
-	"github.com/AtomiCloud/nitrite.tin/system/config"
 	openapi_types "github.com/deepmap/oapi-codegen/pkg/types"
-	"github.com/rs/zerolog"
 )
 
 type fakeRefundClient struct {
@@ -21,6 +19,11 @@ type fakeRefundClient struct {
 	refundCalls int
 	list        *ktmb.GenericRes[ktmb.TicketListRes]
 	refunded    string
+	onRefund    func()
+}
+
+func ktmbFalse() ktmb.GenericRes[*interface{}] {
+	return ktmb.GenericRes[*interface{}]{Status: false, Messages: []string{"nope"}}
 }
 
 func (f *fakeRefundClient) ListTicketContext(context.Context, string, int64) (ktmb.GenericRes[ktmb.TicketListRes], error) {
@@ -46,6 +49,9 @@ func (f *fakeRefundClient) GetRefundPolicyContext(context.Context, string, strin
 func (f *fakeRefundClient) RefundTicketContext(_ context.Context, _, _, _, ticketData string) (ktmb.GenericRes[*interface{}], error) {
 	f.refundCalls++
 	f.refunded = ticketData
+	if f.onRefund != nil {
+		f.onRefund()
+	}
 	return f.refund, nil
 }
 
@@ -102,8 +108,7 @@ func successfulKTMB() *fakeRefundClient {
 func TestTerminateReportsPerTicketRefundAfterKTMBSuccess(t *testing.T) {
 	ktmbClient := successfulKTMB()
 	reporter := &fakeReporter{}
-	logger := zerolog.Nop()
-	term := NewTerminator(ktmbClient, &fakeTermSession{}, reporter, &logger, config.EnricherConfig{Email: "e", Password: "p"})
+	term, _ := newTerm(t, ktmbClient, reporter)
 	id := terminationID(t)
 
 	if err := term.Terminate(context.Background(), BookingTermination{Id: id, BookingNo: "B-1", TicketNo: "T-1"}); err != nil {
@@ -120,8 +125,7 @@ func TestTerminateReportsPerTicketRefundAfterKTMBSuccess(t *testing.T) {
 func TestTerminateDoesNotFailWhenZincRefundReportFails(t *testing.T) {
 	ktmbClient := successfulKTMB()
 	reporter := &fakeReporter{err: errors.New("zinc unavailable")}
-	logger := zerolog.Nop()
-	term := NewTerminator(ktmbClient, &fakeTermSession{}, reporter, &logger, config.EnricherConfig{Email: "e", Password: "p"})
+	term, _ := newTerm(t, ktmbClient, reporter)
 
 	if err := term.Terminate(context.Background(), BookingTermination{Id: terminationID(t), BookingNo: "B-1", TicketNo: "T-1"}); err != nil {
 		t.Fatalf("zinc report failure must not fail termination: %v", err)
@@ -156,8 +160,7 @@ func TestTerminateRefundsTheRequestedTicketFromAMultiTicketPolicy(t *testing.T) 
 		refund: ktmb.GenericRes[*interface{}]{Status: true},
 	}
 	reporter := &fakeReporter{}
-	logger := zerolog.Nop()
-	term := NewTerminator(ktmbClient, &fakeTermSession{}, reporter, &logger, config.EnricherConfig{Email: "e", Password: "p"})
+	term, _ := newTerm(t, ktmbClient, reporter)
 
 	if err := term.Terminate(context.Background(), BookingTermination{Id: terminationID(t), BookingNo: "B-1", TicketNo: "T-2"}); err != nil {
 		t.Fatalf("Terminate returned error: %v", err)

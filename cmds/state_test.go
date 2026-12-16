@@ -41,3 +41,10 @@ func TestSettingsDeclareTheStateCacheWithItsDefaultEndpoint(t *testing.T) {
 		}
 	}
 }
+
+// the terminator records confirmed cancellations on the non-evicting STATE cache
+func TestTerminatorRequiresTheStateCache(t *testing.T) {
+	if !has(RequiredCaches["terminator"], "state") {
+		t.Errorf("terminator must require the STATE cache: %v", RequiredCaches["terminator"])
+	}
+}

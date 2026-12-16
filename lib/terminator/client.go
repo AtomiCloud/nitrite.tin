@@ -37,8 +37,28 @@ func New(terminator *Terminator, redis *otelredis.OtelRedis, otelConfigurator *t
 	}
 }
 
+// confirmRetryEvery is how often unacknowledged cancellation reports are retried
+var confirmRetryEvery = 30 * time.Second
+
+// drainConfirmations retries recorded cancellation reports until ctx ends. It only
+// reports; it never touches KTMB.
+func (c *Client) drainConfirmations(ctx context.Context) {
+	c.terminator.DrainConfirmations(ctx)
+	tick := time.NewTicker(confirmRetryEvery)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			c.terminator.DrainConfirmations(ctx)
+		}
+	}
+}
+
 func (c *Client) Start(ctx context.Context) error {
 	maxCounter := c.config.BackoffLimit
+	go c.drainConfirmations(ctx)
 
 	errorCounter := 0
 

@@ -18,6 +18,7 @@ Everything whose loss would change a seat or money decision is on the **STATE** 
 - `paying:<bookingId>:<attemptId|->`: the Pay-began markers
 - `attempt:<bookingId>` (hash): attempt records (current pointer, KTMB booking number, uncertain, NoPay)
 - `{ps}:prober:release` (list): the prober's failed-dry-run hold-release records
+- `nitrite.tin:terminator:cancel-confirmed` (hash): KTMB-confirmed cancellations zinc has not acknowledged yet; the terminator reports them until acked and never re-cancels
 - `recover` (list, `recoverer.queueName`): the recover queue; it holds proven ticket numbers
 - `recovery:recycled:<bookingId>:<attemptId|->`: recycle history
 - `nitrite.tin:ktmb-wallet-low`: the wallet-low flag that turns a Duplicate refund into a hold
