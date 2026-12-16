@@ -53,7 +53,7 @@ jobs:
         with:
           image: mirror.gcr.io/tonistiigi/binfmt:latest
       # GITHUB_*_SLUG variables (as the shared action did)
-      - uses: rlespinasse/github-slug-action@v5.x
+      - uses: rlespinasse/github-slug-action@4937104d9a0e5cec8fe01afdc1f0627edff07c2f # v5.x
         with:
           short-length: 7
 
