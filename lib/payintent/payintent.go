@@ -30,14 +30,21 @@ const (
 	DefaultQueue = "buyer-paying"
 )
 
-func key(bookingId string) string { return keyPrefix + bookingId }
+// key is per booking AND attempt (a wallet booking has none: "-"): a later
+// attempt's marker is a different episode and is never touched by an older one
+func key(bookingId, attemptId string) string {
+	if attemptId == "" {
+		attemptId = "-"
+	}
+	return keyPrefix + bookingId + ":" + attemptId
+}
 
 // Begin records the intent: the outbox member (due at at+lease) and the marker
 // of when this Pay began (overwritten per Pay: only one is ever live per booking)
-func Begin(ctx context.Context, r redis.Cmdable, queue, member, bookingId string, at time.Time, lease time.Duration) error {
+func Begin(ctx context.Context, r redis.Cmdable, queue, member, bookingId, attemptId string, at time.Time, lease time.Duration) error {
 	pipe := r.TxPipeline()
 	pipe.ZAdd(ctx, queue, redis.Z{Score: float64(at.Add(lease).Unix()), Member: member})
-	pipe.Set(ctx, key(bookingId), at.UTC().Format(time.RFC3339), keyTTL)
+	pipe.Set(ctx, key(bookingId, attemptId), at.UTC().Format(time.RFC3339), keyTTL)
 	_, err := pipe.Exec(ctx)
 	return err
 }
@@ -52,21 +59,23 @@ func Done(ctx context.Context, r redis.Cmdable, queue, member string) error {
 	return r.ZRem(ctx, queue, member).Err()
 }
 
-// Clean removes the member and the marker: Pay provably moved no money
-// (KTMB refused it with a known, revertable answer)
-func Clean(ctx context.Context, r redis.Cmdable, queue, member, bookingId string) error {
-	pipe := r.TxPipeline()
-	if member != "" {
-		pipe.ZRem(ctx, queue, member)
-	}
-	pipe.Del(ctx, key(bookingId))
-	_, err := pipe.Exec(ctx)
-	return err
+// cleanScript removes the outbox member, and the marker ONLY when it is still the
+// one this Pay wrote (same begin time): a late cleanup never deletes a marker a
+// newer Pay of the same attempt (or a wallet booking) has since written.
+var cleanScript = redis.NewScript(`
+if ARGV[1] ~= '' then redis.call('ZREM', KEYS[1], ARGV[1]) end
+if redis.call('GET', KEYS[2]) == ARGV[2] then redis.call('DEL', KEYS[2]) end
+return 1`)
+
+// Clean withdraws a Pay that provably moved no money: the member, and the marker
+// if it is still this Pay's own
+func Clean(ctx context.Context, r redis.Cmdable, queue, member, bookingId, attemptId string, at time.Time) error {
+	return cleanScript.Run(ctx, r, []string{queue, key(bookingId, attemptId)}, member, at.UTC().Format(time.RFC3339)).Err()
 }
 
-// At returns when the booking's last Pay began, if a marker exists
-func At(ctx context.Context, r redis.Cmdable, bookingId string) (time.Time, bool, error) {
-	raw, err := r.Get(ctx, key(bookingId)).Result()
+// At returns when the attempt's last Pay began, if a marker exists
+func At(ctx context.Context, r redis.Cmdable, bookingId, attemptId string) (time.Time, bool, error) {
+	raw, err := r.Get(ctx, key(bookingId, attemptId)).Result()
 	if errors.Is(err, redis.Nil) {
 		return time.Time{}, false, nil
 	}
@@ -80,14 +89,14 @@ func At(ctx context.Context, r redis.Cmdable, bookingId string) (time.Time, bool
 	return t, true, nil
 }
 
-// SetIfAbsent records the first moment the booking was seen uncertain when no
+// SetIfAbsent records the first moment the attempt was seen uncertain when no
 // marker exists (a zinc-reported uncertainty), and returns the stored moment, so
 // the grace window runs from the first sighting instead of restarting at every pass
-func SetIfAbsent(ctx context.Context, r redis.Cmdable, bookingId string, at time.Time) (time.Time, error) {
-	if err := r.SetNX(ctx, key(bookingId), at.UTC().Format(time.RFC3339), keyTTL).Err(); err != nil {
+func SetIfAbsent(ctx context.Context, r redis.Cmdable, bookingId, attemptId string, at time.Time) (time.Time, error) {
+	if err := r.SetNX(ctx, key(bookingId, attemptId), at.UTC().Format(time.RFC3339), keyTTL).Err(); err != nil {
 		return time.Time{}, err
 	}
-	t, ok, err := At(ctx, r, bookingId)
+	t, ok, err := At(ctx, r, bookingId, attemptId)
 	if err != nil {
 		return time.Time{}, err
 	}

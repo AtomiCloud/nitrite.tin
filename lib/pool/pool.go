@@ -3,7 +3,7 @@ package pool
 import (
 	"context"
 	"errors"
-	"github.com/AtomiCloud/nitrite.tin/lib"
+	"github.com/AtomiCloud/nitrite.tin/lib/safelog"
 	"strings"
 
 	"github.com/AtomiCloud/nitrite.tin/lib/encryptor"
@@ -105,7 +105,7 @@ func (p *Pool) Sync(ctx context.Context) error {
 			continue
 		}
 		if !login.Status {
-			l.Error().Strs("errors", lib.RedactMessages(login.Messages)).Str("email", email).Msg("Login rejected, skipping account")
+			l.Error().Strs("errors", safelog.Messages(login.Messages)).Str("email", email).Msg("Login rejected, skipping account")
 			continue
 		}
 

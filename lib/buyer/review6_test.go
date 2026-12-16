@@ -7,21 +7,26 @@ import (
 	"testing"
 	"time"
 
-	"github.com/AtomiCloud/nitrite.tin/lib"
 	"github.com/AtomiCloud/nitrite.tin/lib/reserver"
+	"github.com/AtomiCloud/nitrite.tin/lib/safelog"
 	"github.com/AtomiCloud/nitrite.tin/lib/walletlow"
 	"github.com/AtomiCloud/nitrite.tin/system/config"
 )
 
 // ---- 1. no tokens or passport numbers in logs ----
 
-func TestRedactMessagesKeepsWordsAndMasksIdentifiers(t *testing.T) {
-	got := lib.RedactMessages([]string{"Duplicated passport number for onward trip : E1234567X.", "Booking K12345 failed, retry in 5 s", "plain words"})
-	want := []string{"Duplicated passport number for onward trip : [redacted].", "Booking [redacted] failed, retry in 5 s", "plain words"}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Errorf("[%d] = %q, want %q", i, got[i], want[i])
+func TestSafelogNeverEchoesThePayload(t *testing.T) {
+	msg := "Duplicated passport number for onward trip : E1234567X. Name: TAN AH KOW"
+	for _, got := range append(safelog.Messages([]string{msg}), safelog.Text(msg), safelog.Body([]byte(msg))) {
+		if strings.Contains(got, "E1234567X") || strings.Contains(got, "TAN") || strings.Contains(got, "passport") {
+			t.Errorf("fingerprint leaks the payload: %q", got)
 		}
+		if !strings.Contains(got, "len=") || !strings.Contains(got, "sha256=") {
+			t.Errorf("fingerprint must carry length and hash: %q", got)
+		}
+	}
+	if safelog.Text("a") == safelog.Text("b") {
+		t.Error("different payloads must fingerprint differently")
 	}
 }
 
@@ -40,7 +45,7 @@ func TestDuplicatePassportMessageNeverReachesLogsOrErrors(t *testing.T) {
 	w := newWorld(t)
 	w.queue = []string{id("01")}
 	w.passengerOK = false
-	w.passengerMsg = "Duplicated passport number for onward trip : E1234567X."
+	w.passengerMsg = "Duplicated passport number for onward trip : E1234567X. TAN AH KOW"
 	var buf bytes.Buffer
 	w.logBuf = &buf
 	c := w.client(config.BuyerConfig{ParkRetries: 1})
@@ -48,14 +53,14 @@ func TestDuplicatePassportMessageNeverReachesLogsOrErrors(t *testing.T) {
 	if err := w.buy(c, context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if out := buf.String(); strings.Contains(out, "E1234567X") {
+	if out := buf.String(); strings.Contains(out, "E1234567X") || strings.Contains(out, "TAN AH KOW") {
 		t.Fatalf("the passport number leaked into the logs: %s", out)
 	}
 	if w.count("recovering:01") != 1 {
 		t.Errorf("the conflict must still park the booking: %s", w.log())
 	}
 	for _, e := range []error{&ConflictError{Messages: []string{w.passengerMsg}}, &RevertError{Messages: []string{w.passengerMsg}}} {
-		if strings.Contains(e.Error(), "E1234567X") {
+		if strings.Contains(e.Error(), "E1234567X") || strings.Contains(e.Error(), "TAN AH KOW") {
 			t.Errorf("%T leaks the passport in Error(): %s", e, e)
 		}
 	}
@@ -147,5 +152,76 @@ func TestRealPayRefusalStillRaisesWalletLow(t *testing.T) {
 	}
 	if !w.mr.Exists(walletlow.Key) {
 		t.Fatal("a revertable KTMB Pay refusal must raise the wallet-low flag")
+	}
+}
+
+// ---- review round 2, #6: ownership is an explicit claim, never a clock comparison ----
+
+// a drainer whose clock runs ahead claims a guard "early": the claim must stay
+// visible as a claim. The buyer must neither refresh it nor drop it for Pay, however
+// the scores compare with its own clock.
+func TestSkewedDrainerClockCannotMakeAClaimedGuardLookLive(t *testing.T) {
+	for _, skew := range []time.Duration{time.Hour, 3 * holdGuardLease, 61 * time.Second} {
+		w := newWorld(t)
+		buyer := w.client(config.BuyerConfig{})
+		drainer := w.client(config.BuyerConfig{})
+		drainer.nowFn = func() time.Time { return w.now().Add(skew) }
+		inCancel, unblock := make(chan struct{}), make(chan struct{})
+		drainer.releaseFn = func(context.Context, string, string) error {
+			close(inCancel)
+			<-unblock // the Cancel is in flight
+			return nil
+		}
+		ctx, stop := buyer.guardSeat(context.Background(), ktmbTokens{"ud", "bd"})
+		member := ctx.Value(guardKey{}).(*seatGuard).member
+
+		done := make(chan struct{})
+		go func() { drainer.drainPendingReleases(context.Background()); close(done) }()
+		if skew >= holdGuardLease { // due by the drainer's clock: it claims
+			<-inCancel
+			if ok, _ := buyer.refreshGuard(context.Background(), member); ok {
+				t.Errorf("skew %s: a claimed guard must not be refreshed", skew)
+			}
+			if err := buyer.dropGuard(ctx, true); err == nil {
+				t.Errorf("skew %s: a claimed guard must not be dropped for Pay", skew)
+			}
+		}
+		close(unblock)
+		<-done
+		stop()
+		if skew < holdGuardLease {
+			// not due even by the drainer's clock: nothing was claimed, the buyer still owns it
+			if err := buyer.dropGuard(ctx, true); err != nil {
+				t.Errorf("skew %s: an unclaimed guard is the buyer's own: %v", skew, err)
+			}
+		}
+	}
+}
+
+// the old comparison would have called a claim live when the drainer's clock was far
+// enough ahead of the buyer's; the claims hash makes that impossible
+func TestClaimIsRecordedByTheDrainerNotInferredFromTheScore(t *testing.T) {
+	w := newWorld(t)
+	c := w.client(config.BuyerConfig{})
+	c.releaseFn = func(context.Context, string, string) error { return nil }
+	ctx, _ := c.guardSeat(context.Background(), ktmbTokens{"ud", "bd"})
+	member := ctx.Value(guardKey{}).(*seatGuard).member
+	if n, _ := w.rc.HExists(context.Background(), c.claimsKey(), member).Result(); n {
+		t.Fatal("a fresh guard has no claim")
+	}
+	w.advance(holdGuardLease + time.Second)
+	started := make(chan struct{})
+	block := make(chan struct{})
+	c.releaseFn = func(context.Context, string, string) error { close(started); <-block; return nil }
+	done := make(chan struct{})
+	go func() { c.drainPendingReleases(context.Background()); close(done) }()
+	<-started
+	if n, _ := w.rc.HExists(context.Background(), c.claimsKey(), member).Result(); !n {
+		t.Fatal("the drain's claim must be recorded")
+	}
+	close(block)
+	<-done
+	if n, _ := w.rc.HExists(context.Background(), c.claimsKey(), member).Result(); n {
+		t.Fatal("a finished record leaves no claim behind")
 	}
 }

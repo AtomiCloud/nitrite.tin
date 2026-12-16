@@ -100,7 +100,7 @@ func TestPayIntentWrittenAndGuardDroppedBeforePay(t *testing.T) {
 	if intentsAtPay != 1 || pendingAtPay != 0 {
 		t.Fatalf("at Pay: want 1 intent and no guard, got intents=%d pending=%d", intentsAtPay, pendingAtPay)
 	}
-	if _, ok, _ := payintent.At(context.Background(), w.rc, id("01")); !ok {
+	if _, ok, _ := payintent.At(context.Background(), w.rc, id("01"), attempt01); !ok {
 		t.Error("the Pay-began marker must be kept for a reconstructed recovery item")
 	}
 }
@@ -125,7 +125,7 @@ func TestPayIntentLifecycleByOutcome(t *testing.T) {
 		if w.intents() != 0 {
 			t.Errorf("%s: a parked outcome must clear the outbox entry, got %d", tc.mode, w.intents())
 		}
-		_, ok, _ := payintent.At(context.Background(), w.rc, id("01"))
+		_, ok, _ := payintent.At(context.Background(), w.rc, id("01"), "")
 		if ok != tc.wantMarker {
 			t.Errorf("%s: marker present=%v want %v", tc.mode, ok, tc.wantMarker)
 		}
@@ -144,7 +144,7 @@ func TestPayIntentWithdrawnWhenKtmbRefusesPayWithARevertablePattern(t *testing.T
 	if w.intents() != 0 {
 		t.Errorf("want the outbox entry withdrawn, got %d", w.intents())
 	}
-	if _, ok, _ := payintent.At(context.Background(), w.rc, id("01")); ok {
+	if _, ok, _ := payintent.At(context.Background(), w.rc, id("01"), ""); ok {
 		t.Error("a Pay that moved no money must not leave an uncertain marker")
 	}
 	if w.cancels() != 1 || w.count("revert:01") != 1 {

@@ -22,7 +22,9 @@ const (
 
 // payIntent is the durable "KTMB Pay is about to run" record of one booking
 type payIntent struct {
-	member string
+	member    string
+	attemptID string
+	at        time.Time
 }
 
 func (c *Client) payIntentsEnabled() bool {
@@ -75,12 +77,12 @@ func (c *Client) beginPayIntent(ctx context.Context, id openapi_types.UUID, dire
 	}
 	wctx, cancel := detached(ctx, cleanupWriteTimeout*2)
 	defer cancel()
-	if err := payintent.Begin(wctx, c.mainRedis.Client, c.payIntentQueue(), enc, id.String(), at, payIntentLease); err != nil {
+	if err := payintent.Begin(wctx, c.mainRedis.Client, c.payIntentQueue(), enc, id.String(), attemptID, at, payIntentLease); err != nil {
 		return nil, err
 	}
-	in := &payIntent{member: enc}
+	in := &payIntent{member: enc, attemptID: attemptID, at: at}
 	if err := c.dropGuard(ctx, true); err != nil {
-		_ = payintent.Clean(wctx, c.mainRedis.Client, c.payIntentQueue(), enc, id.String())
+		_ = payintent.Clean(wctx, c.mainRedis.Client, c.payIntentQueue(), enc, id.String(), attemptID, at)
 		return nil, err
 	}
 	return in, nil
@@ -93,7 +95,7 @@ func (c *Client) cleanPayIntent(ctx context.Context, in *payIntent, id openapi_t
 	}
 	dctx, cancel := detached(ctx, cleanupWriteTimeout*2)
 	defer cancel()
-	if err := payintent.Clean(dctx, c.mainRedis.Client, c.payIntentQueue(), in.member, id.String()); err != nil {
+	if err := payintent.Clean(dctx, c.mainRedis.Client, c.payIntentQueue(), in.member, id.String(), in.attemptID, in.at); err != nil {
 		c.logger.Warn().Err(err).Str("bookingId", id.String()).Msg("Failed to withdraw the pay intent (a drain promotes it to an uncertain recover record)")
 	}
 }

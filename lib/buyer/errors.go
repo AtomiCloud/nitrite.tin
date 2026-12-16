@@ -2,9 +2,8 @@ package buyer
 
 import (
 	"fmt"
+	"github.com/AtomiCloud/nitrite.tin/lib/safelog"
 	"strings"
-
-	"github.com/AtomiCloud/nitrite.tin/lib"
 )
 
 // ConflictError marks a KTMB rejection that means this passenger already holds
@@ -16,7 +15,7 @@ type ConflictError struct {
 }
 
 func (e *ConflictError) Error() string {
-	return fmt.Sprintf("ktmb conflict (duplicate passenger): %+v", lib.RedactMessages(e.Messages))
+	return fmt.Sprintf("ktmb conflict (duplicate passenger): %+v", safelog.Messages(e.Messages))
 }
 
 // RevertError marks a KTMB buy that failed for a transient reason that captured
@@ -35,7 +34,7 @@ type RevertError struct {
 }
 
 func (e *RevertError) Error() string {
-	return fmt.Sprintf("ktmb transient failure (revert to pending): %+v", lib.RedactMessages(e.Messages))
+	return fmt.Sprintf("ktmb transient failure (revert to pending): %+v", safelog.Messages(e.Messages))
 }
 
 // PurchasedError marks a purchase that SUCCEEDED on KTMB (payment captured,

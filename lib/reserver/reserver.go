@@ -3,11 +3,11 @@ package reserver
 import (
 	"context"
 	"fmt"
-	"github.com/AtomiCloud/nitrite.tin/lib"
 	"github.com/AtomiCloud/nitrite.tin/lib/encryptor"
 	"github.com/AtomiCloud/nitrite.tin/lib/enricher"
 	"github.com/AtomiCloud/nitrite.tin/lib/ktmb"
 	"github.com/AtomiCloud/nitrite.tin/lib/otelredis"
+	"github.com/AtomiCloud/nitrite.tin/lib/safelog"
 	"github.com/AtomiCloud/nitrite.tin/system/config"
 	"github.com/AtomiCloud/nitrite.tin/system/telemetry"
 	"github.com/rs/zerolog"
@@ -290,7 +290,7 @@ func (c *Client) reserve(ctx context.Context, direction, date, t, userData, sear
 	}
 	if !reserve.Status {
 		e := fmt.Errorf("failed to reserve")
-		c.logger.Error().Err(e).Strs("errors", lib.RedactMessages(reserve.Messages)).Str("date", date).Str("time", t).Str("dir", direction).Msg("Failed to reserve")
+		c.logger.Error().Err(e).Strs("errors", safelog.Messages(reserve.Messages)).Str("date", date).Str("time", t).Str("dir", direction).Msg("Failed to reserve")
 		return e
 	}
 

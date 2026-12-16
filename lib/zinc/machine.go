@@ -117,6 +117,23 @@ func WithExpectedStatus(status string) RequestEditorFn {
 	}
 }
 
+// CodeStaleStatus is the problem code zinc answers (409) when expectedStatus no
+// longer matches the booking's status: the transition changed nothing.
+const CodeStaleStatus = "stale_status"
+
+// IsStaleStatus reports whether a zinc answer is the 409 stale_status problem
+func IsStaleStatus(status int, body []byte) bool {
+	if status != http.StatusConflict {
+		return false
+	}
+	var p struct {
+		Data struct {
+			Code string `json:"code"`
+		} `json:"data"`
+	}
+	return json.Unmarshal(body, &p) == nil && p.Data.Code == CodeStaleStatus
+}
+
 // IsStaleAttempt reports whether a zinc answer is the 409 stale_attempt card problem
 func IsStaleAttempt(status int, body []byte) bool {
 	if status != http.StatusConflict {

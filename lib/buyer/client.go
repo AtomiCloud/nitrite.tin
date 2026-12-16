@@ -11,6 +11,7 @@ import (
 	"github.com/AtomiCloud/nitrite.tin/lib/encryptor"
 	"github.com/AtomiCloud/nitrite.tin/lib/otelredis"
 	"github.com/AtomiCloud/nitrite.tin/lib/reserver"
+	"github.com/AtomiCloud/nitrite.tin/lib/safelog"
 	"github.com/AtomiCloud/nitrite.tin/lib/walletlow"
 	"github.com/AtomiCloud/nitrite.tin/lib/zinc"
 	"github.com/AtomiCloud/nitrite.tin/system/config"
@@ -443,7 +444,7 @@ func (c *Client) completeOnce(ctx context.Context, id openapi_types.UUID, bookin
 			c.logger.Warn().Ctx(ctx).Str("bookingId", id.String()).Msg("Complete refused: stale payment attempt, not retrying")
 			return nil
 		}
-		return fmt.Errorf("failed to mark booking as complete: status %d: %s", completed.StatusCode, string(body))
+		return fmt.Errorf("failed to mark booking as complete: status %d: %s", completed.StatusCode, safelog.Body(body))
 	}
 	return nil
 }
@@ -515,7 +516,7 @@ func (c *Client) forceRevertOnce(ctx context.Context, id openapi_types.UUID, att
 		return nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("failed to revert booking: status %d: %s", resp.StatusCode, string(body))
+		return fmt.Errorf("failed to revert booking: status %d: %s", resp.StatusCode, safelog.Body(body))
 	}
 	return nil
 }
@@ -617,7 +618,7 @@ func (c *Client) transitionRecovering(ctx context.Context, id openapi_types.UUID
 			c.logger.Warn().Ctx(ctx).Str("bookingId", id.String()).Msg("Recovering transition refused: stale payment attempt, dropping")
 			return nil
 		}
-		return fmt.Errorf("transition to recovering: status %d: %s", resp.StatusCode, string(body))
+		return fmt.Errorf("transition to recovering: status %d: %s", resp.StatusCode, safelog.Body(body))
 	})
 }
 
@@ -645,7 +646,7 @@ func (c *Client) release(ctx context.Context, userData, bookingData string) erro
 	// KTMB answers a refused cancel with HTTP 2xx + Status=false (same rule as
 	// the prober); that reservation is still alive, so it is not "released"
 	if !res.Status {
-		return fmt.Errorf("KTMB refused to cancel the reservation: %v", lib.RedactMessages(res.Messages))
+		return fmt.Errorf("KTMB refused to cancel the reservation: %v", safelog.Messages(res.Messages))
 	}
 	return nil
 }

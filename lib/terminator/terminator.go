@@ -3,7 +3,7 @@ package terminator
 import (
 	"context"
 	"fmt"
-	"github.com/AtomiCloud/nitrite.tin/lib"
+	"github.com/AtomiCloud/nitrite.tin/lib/safelog"
 	"io"
 	"net/http"
 	"strings"
@@ -55,8 +55,8 @@ func (t *Terminator) find(ctx context.Context, userData, bookingNo, ticketNo str
 		return "", "", err
 	}
 	if !first.Status {
-		e := fmt.Errorf("failed to list tickets: %+v", lib.RedactMessages(first.Messages))
-		t.logger.Error().Err(e).Strs("errors", lib.RedactMessages(first.Messages)).Msg("Failed to list tickets")
+		e := fmt.Errorf("failed to list tickets: %+v", safelog.Messages(first.Messages))
+		t.logger.Error().Err(e).Strs("errors", safelog.Messages(first.Messages)).Msg("Failed to list tickets")
 		return "", "", e
 	}
 
@@ -105,8 +105,8 @@ func (t *Terminator) Terminate(ctx context.Context, termination BookingTerminati
 		return err
 	}
 	if !refundPolicy.Status {
-		e := fmt.Errorf("failed to get refund policy: %+v", lib.RedactMessages(refundPolicy.Messages))
-		t.logger.Error().Err(e).Strs("errors", lib.RedactMessages(refundPolicy.Messages)).Msg("Failed to get refund policy")
+		e := fmt.Errorf("failed to get refund policy: %+v", safelog.Messages(refundPolicy.Messages))
+		t.logger.Error().Err(e).Strs("errors", safelog.Messages(refundPolicy.Messages)).Msg("Failed to get refund policy")
 		return e
 	}
 	t.logger.Info().Msg("Refunding Tickets")
@@ -123,8 +123,8 @@ func (t *Terminator) Terminate(ctx context.Context, termination BookingTerminati
 	}
 
 	if !r.Status {
-		e := fmt.Errorf("failed to refund ticket: %+v", lib.RedactMessages(r.Messages))
-		t.logger.Error().Err(e).Strs("errors", lib.RedactMessages(r.Messages)).Msg("Failed to refund ticket")
+		e := fmt.Errorf("failed to refund ticket: %+v", safelog.Messages(r.Messages))
+		t.logger.Error().Err(e).Strs("errors", safelog.Messages(r.Messages)).Msg("Failed to refund ticket")
 		return e
 	}
 
@@ -220,7 +220,7 @@ func (t *Terminator) reportRefund(ctx context.Context, id openapi_types.UUID, am
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return fmt.Errorf("status %d: %s", resp.StatusCode, string(body))
+		return fmt.Errorf("status %d: %s", resp.StatusCode, safelog.Body(body))
 	}
 	return nil
 }

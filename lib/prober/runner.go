@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/AtomiCloud/nitrite.tin/lib"
+	"github.com/AtomiCloud/nitrite.tin/lib/safelog"
 	"sync"
 	"time"
 
@@ -200,7 +200,7 @@ func (r *Runner) probeSlot(ctx context.Context, cancelEpoch context.CancelFunc, 
 					continue
 				default:
 					r.logger.Warn().Str("slot", target.Key()).Int("status", statusErr.StatusCode).
-						Str("body", statusErr.Body).Msg("Unclassified KTMB HTTP response")
+						Str("body", safelog.Text(statusErr.Body)).Msg("Unclassified KTMB HTTP response")
 				}
 			}
 			tally.Errors++
@@ -263,7 +263,7 @@ func (r *Runner) probeSlot(ctx context.Context, cancelEpoch context.CancelFunc, 
 			}
 		default:
 			tally.Errors++
-			r.logger.Warn().Str("slot", target.Key()).Strs("messages", lib.RedactMessages(response.Messages)).
+			r.logger.Warn().Str("slot", target.Key()).Strs("messages", safelog.Messages(response.Messages)).
 				Msg("Unclassified KTMB Reserve response")
 			errorsSeen++
 			if errorsSeen >= errorLimit || !sleepContext(ctx, exponential(baseBackoff, errorsSeen)) {
@@ -279,7 +279,7 @@ func (r *Runner) markSessionDead(ctx context.Context, cancelEpoch context.Cancel
 	signalCtx, signalCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer signalCancel()
 	if err := r.signalSessionDead(signalCtx, SessionFingerprint(userData)); err != nil {
-		r.logger.Error().Err(err).Str("slot", target.Key()).Strs("messages", lib.RedactMessages(messages)).
+		r.logger.Error().Err(err).Str("slot", target.Key()).Strs("messages", safelog.Messages(messages)).
 			Msg("Failed to persist dead KTMB session signal")
 	}
 }
@@ -324,7 +324,7 @@ func (r *Runner) compensateHold(ctx context.Context, dto reserver.ReserveDto, ca
 		return false, cause
 	}
 	if cancelErr == nil {
-		cancelErr = fmt.Errorf("KTMB cancel rejected: %v", lib.RedactMessages(response.Messages))
+		cancelErr = fmt.Errorf("KTMB cancel rejected: %v", safelog.Messages(response.Messages))
 	}
 	encrypted, encryptErr := r.encryptor.EncryptAny(dto)
 	if encryptErr != nil {
@@ -387,7 +387,7 @@ func (r *Runner) drainReleases(ctx context.Context, currentUserData string) erro
 				if signalErr := r.signalSessionDead(cleanupCtx, SessionFingerprint(cancelUserData)); signalErr != nil {
 					r.logger.Error().Err(signalErr).Msg("Failed to signal session rejected during durable hold release")
 				}
-				r.logger.Error().Err(cancelErr).Strs("messages", lib.RedactMessages(messages)).
+				r.logger.Error().Err(cancelErr).Strs("messages", safelog.Messages(messages)).
 					Msg("Session-rejected durable prober hold release remains pending")
 				return nil
 			}
@@ -395,10 +395,10 @@ func (r *Runner) drainReleases(ctx context.Context, currentUserData string) erro
 				if removeErr := r.removeRelease(cleanupCtx, encrypted); removeErr != nil {
 					return removeErr
 				}
-				r.logger.Warn().Strs("messages", lib.RedactMessages(response.Messages)).Msg("Removed terminal durable prober release")
+				r.logger.Warn().Strs("messages", safelog.Messages(response.Messages)).Msg("Removed terminal durable prober release")
 				continue
 			}
-			r.logger.Error().Err(cancelErr).Strs("messages", lib.RedactMessages(response.Messages)).
+			r.logger.Error().Err(cancelErr).Strs("messages", safelog.Messages(response.Messages)).
 				Msg("Durable prober hold release remains pending")
 			continue
 		}

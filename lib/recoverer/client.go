@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/AtomiCloud/nitrite.tin/lib/safelog"
 	"io"
 	"net/http"
 	"time"
@@ -288,7 +289,7 @@ func (c *Client) ExpireRecovery(ctx context.Context) error {
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("failed to expire recycled bookings: status %d: %s", resp.StatusCode, string(body))
+		return fmt.Errorf("failed to expire recycled bookings: status %d: %s", resp.StatusCode, safelog.Body(body))
 	}
 	var expired []zinc.BookingPrincipalRes
 	if err := json.Unmarshal(body, &expired); err != nil {
@@ -346,6 +347,33 @@ func (c *Client) requeueAfter(ctx context.Context, dto lib.RecoverDto, err error
 // cap the booking is parked as RequireManualIntervention instead
 func (c *Client) requeue(ctx context.Context, dto lib.RecoverDto) { c.requeueItem(ctx, dto, true) }
 
+// parkExhausted parks an item that ran out of attempts, in the status the booking
+// has NOW (zinc re-checks it in the transition's transaction). Only a booking the
+// robot still holds (Recovering/Buying) needs a human: a Pending one was recycled
+// meanwhile and belongs to the pipeline again, a terminal one is done. It reports
+// whether the item is finished; false keeps it on the queue.
+func (c *Client) parkExhausted(ctx context.Context, dto lib.RecoverDto) bool {
+	b, status, err := c.getBooking(ctx, dto.BookingId)
+	if err != nil {
+		c.logger.Error().Ctx(ctx).Err(err).Str("bookingId", dto.BookingId).Msg("Failed to read the booking of an exhausted item, re-queueing anyway")
+		return false
+	}
+	if status == http.StatusNotFound || b == nil {
+		return true
+	}
+	st := lib.Deref(b.Principal.Status)
+	if st != "Recovering" && st != "Buying" {
+		c.logger.Warn().Ctx(ctx).Str("bookingId", dto.BookingId).Str("status", st).Msg("Exhausted item's booking is no longer held by the robot, dropping it")
+		return true
+	}
+	if err := c.markManualIntervention(ctx, dto.BookingId, dto.AttemptId, st); err != nil {
+		// keep it on the queue rather than lose it
+		c.logger.Error().Ctx(ctx).Err(err).Str("bookingId", dto.BookingId).Msg("Failed to park exhausted item, re-queueing anyway")
+		return false
+	}
+	return true
+}
+
 func (c *Client) requeueItem(ctx context.Context, dto lib.RecoverDto, countAttempt bool) {
 	if countAttempt {
 		dto.Attempts++
@@ -353,10 +381,7 @@ func (c *Client) requeueItem(ctx context.Context, dto lib.RecoverDto, countAttem
 	if countAttempt && dto.Attempts >= c.config.MaxAttempts {
 		c.logger.Error().Ctx(ctx).Str("bookingId", dto.BookingId).Int("attempts", dto.Attempts).
 			Msg("Recover item exceeded max attempts, parking for manual intervention")
-		if err := c.markManualIntervention(ctx, dto.BookingId, dto.AttemptId, ""); err != nil {
-			// keep it on the queue rather than lose it
-			c.logger.Error().Ctx(ctx).Err(err).Str("bookingId", dto.BookingId).Msg("Failed to park exhausted item, re-queueing anyway")
-		} else {
+		if c.parkExhausted(ctx, dto) {
 			return
 		}
 	}

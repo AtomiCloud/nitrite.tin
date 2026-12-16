@@ -86,7 +86,7 @@ func TestRecycleRecordsItselfPerAttemptAndKeepsThePayMarker(t *testing.T) {
 	defer closeSrv()
 	rc := withRedis(t, c)
 	ctx := context.Background()
-	if err := payintent.Begin(ctx, rc, payintent.DefaultQueue, "m", testBookingId, time.Now(), time.Minute); err != nil {
+	if err := payintent.Begin(ctx, rc, payintent.DefaultQueue, "m", testBookingId, "", time.Now(), time.Minute); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.recycleOrDuplicate(ctx, zerolog.Nop(), testBookingId, true, attemptA); err != nil {
@@ -99,7 +99,7 @@ func TestRecycleRecordsItselfPerAttemptAndKeepsThePayMarker(t *testing.T) {
 	if len(stub.recycled) != 1 || !c.wasRecycled(ctx, a1) || c.wasRecycled(ctx, a2) {
 		t.Fatalf("only attempt A is consumed: recycled=%v A=%v B=%v", stub.recycled, c.wasRecycled(ctx, a1), c.wasRecycled(ctx, a2))
 	}
-	if _, ok, _ := payintent.At(ctx, rc, testBookingId); !ok {
+	if _, ok, _ := payintent.At(ctx, rc, testBookingId, ""); !ok {
 		t.Error("a recycle must not delete a pay marker that may belong to a newer attempt")
 	}
 }
@@ -113,7 +113,7 @@ func TestReconstructedItemKeepsUncertaintyFromThePayMarker(t *testing.T) {
 	rc := withRedis(t, c)
 	ctx := context.Background()
 	began := time.Now().Add(-10 * time.Minute)
-	if err := payintent.Begin(ctx, rc, payintent.DefaultQueue, "m", testBookingId, began, time.Minute); err != nil {
+	if err := payintent.Begin(ctx, rc, payintent.DefaultQueue, "m", testBookingId, "", began, time.Minute); err != nil {
 		t.Fatal(err)
 	}
 	got := c.withAttempt(ctx, recoverDto())
@@ -125,7 +125,7 @@ func TestReconstructedItemKeepsUncertaintyFromThePayMarker(t *testing.T) {
 		t.Errorf("UncertainAt must be when Pay began (%s), got %s", began, got.UncertainAt)
 	}
 	// past the grace the hold lifts
-	if err := payintent.Begin(ctx, rc, payintent.DefaultQueue, "m", testBookingId, time.Now().Add(-2*time.Hour), time.Minute); err != nil {
+	if err := payintent.Begin(ctx, rc, payintent.DefaultQueue, "m", testBookingId, "", time.Now().Add(-2*time.Hour), time.Minute); err != nil {
 		t.Fatal(err)
 	}
 	if c.uncertainHold(c.withAttempt(ctx, recoverDto())) {
@@ -145,7 +145,7 @@ func TestZincOnlyUncertaintyGraceDoesNotRestartEveryPass(t *testing.T) {
 	first, _ := c.withZincAttempt(ctx, recoverDto())
 	// the sighting is old by the next pass
 	old := time.Now().Add(-3 * time.Hour).UTC()
-	if err := rc.Set(ctx, "paying:"+testBookingId, old.Format(time.RFC3339), time.Hour).Err(); err != nil {
+	if err := rc.Set(ctx, "paying:"+testBookingId+":"+attemptA, old.Format(time.RFC3339), time.Hour).Err(); err != nil {
 		t.Fatal(err)
 	}
 	second, _ := c.withZincAttempt(ctx, recoverDto())

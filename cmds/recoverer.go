@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/AtomiCloud/nitrite.tin/lib/safelog"
 	"io"
 	"net/http"
 	"os"
@@ -105,7 +106,7 @@ func (state *State) Recover(c *cli.Context) error {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("failed to search bookings: status %d: %s", resp.StatusCode, string(body))
+		return fmt.Errorf("failed to search bookings: status %d: %s", resp.StatusCode, safelog.Body(body))
 	}
 	content, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -174,7 +175,7 @@ func postTransition(c *cli.Context, id uuid.UUID, name string,
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("failed to mark booking as %s: status %d: %s", name, resp.StatusCode, string(body))
+		return fmt.Errorf("failed to mark booking as %s: status %d: %s", name, resp.StatusCode, safelog.Body(body))
 	}
 	return nil
 }

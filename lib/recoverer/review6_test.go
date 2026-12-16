@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/AtomiCloud/nitrite.tin/lib"
 	"github.com/AtomiCloud/nitrite.tin/lib/attempt"
+	"github.com/AtomiCloud/nitrite.tin/lib/ktmb"
 	"github.com/AtomiCloud/nitrite.tin/lib/otelredis"
 	"github.com/AtomiCloud/nitrite.tin/lib/payintent"
 	"github.com/AtomiCloud/nitrite.tin/lib/zinc"
@@ -120,7 +122,7 @@ func TestReconstructedItemWithNoRedisEvidenceHoldsFromFirstSighting(t *testing.T
 	}
 	// the grace runs from the FIRST sighting, not from every pass
 	old := time.Now().Add(-3 * time.Hour).UTC()
-	if err := rc.Set(ctx, "paying:"+testBookingId, old.Format(time.RFC3339), time.Hour).Err(); err != nil {
+	if err := rc.Set(ctx, "paying:"+testBookingId+":"+attemptA, old.Format(time.RFC3339), time.Hour).Err(); err != nil {
 		t.Fatal(err)
 	}
 	if again := c.assumeUncertainIfReconstructed(ctx, dto); c.uncertainHold(c.withAttempt(ctx, again)) {
@@ -141,14 +143,13 @@ func TestReconstructedCardItemWithAnIntactAttemptRecordIsCertain(t *testing.T) {
 		t.Fatal("the attempt record exists and no Pay marker was left: the buyer never reached Pay")
 	}
 	// a Pay marker means it did
-	_ = payintent.Begin(ctx, rc, payintent.DefaultQueue, "m", testBookingId, time.Now(), time.Minute)
+	_ = payintent.Begin(ctx, rc, payintent.DefaultQueue, "m", testBookingId, attemptA, time.Now(), time.Minute)
 	if got := c.assumeUncertainIfReconstructed(ctx, dto); !got.Uncertain {
 		t.Fatal("a pay marker means Pay may have run")
 	}
 	// a wallet item can never prove it
 	w := recoverDto()
 	w.Reconstructed = true
-	_ = payintent.Clean(ctx, rc, payintent.DefaultQueue, "", testBookingId)
 	if got := c.assumeUncertainIfReconstructed(ctx, w); !got.Uncertain {
 		t.Fatal("a wallet item has no attempt record to prove anything")
 	}
@@ -173,7 +174,7 @@ func TestZincUncertainAtIsUsedAndTheEarlierTimeWins(t *testing.T) {
 // ---- 6. waiting out the grace is not a failure ----
 
 func TestUncertainWaitDoesNotSpendTheAttemptBudget(t *testing.T) {
-	stub := &zincStub{t: t}
+	stub := &zincStub{t: t, bookingBody: recoveringBooking()}
 	c, closeSrv := conflictClient(t, stub)
 	defer closeSrv()
 	rc := withRedis(t, c)
@@ -224,20 +225,62 @@ func TestManualInterventionSendsExpectedStatusAndDropsOnMismatch(t *testing.T) {
 	if len(stub.expectedStatus) != 1 || stub.expectedStatus[0] != "Recovering" {
 		t.Fatalf("expectedStatus must ride on the POST: %v", stub.expectedStatus)
 	}
-	// zinc refuses: the booking moved on (a concurrent recycle). Dropped, not retried, not an error.
-	for _, status := range []int{http.StatusBadRequest, http.StatusConflict} {
-		stub.manualStatus, stub.parked = status, nil
-		if err := c.markManualIntervention(ctx, testBookingId, attemptA, "Recovering"); err != nil {
-			t.Fatalf("%d: a status mismatch drops the item: %v", status, err)
-		}
-		if len(stub.parked) != 0 {
-			t.Fatalf("%d: nothing may be parked", status)
+	// zinc's explicit 409 stale_status: the booking moved on (a concurrent recycle). Dropped, not an error.
+	stub.manualStatus, stub.manualBody, stub.parked = http.StatusConflict, `{"data":{"code":"stale_status"}}`, nil
+	if err := c.markManualIntervention(ctx, testBookingId, attemptA, "Recovering"); err != nil {
+		t.Fatalf("stale_status drops the item: %v", err)
+	}
+	if len(stub.parked) != 0 {
+		t.Fatal("nothing may be parked")
+	}
+	// ANY other refusal is a real failure: it must surface (retry, escalate), never silently consume the item
+	for _, c409 := range []struct {
+		status int
+		body   string
+	}{
+		{http.StatusConflict, `{"data":{"code":"attempt_required"}}`},
+		{http.StatusConflict, `{}`},
+		{http.StatusBadRequest, `{"data":{"code":"stale_status"}}`}, // only 409 is the stale_status answer
+		{http.StatusBadRequest, ``},
+		{http.StatusInternalServerError, ``},
+	} {
+		stub.manualStatus, stub.manualBody = c409.status, c409.body
+		if err := c.markManualIntervention(ctx, testBookingId, attemptA, "Recovering"); err == nil {
+			t.Fatalf("%d %s must be an error, not a silent drop", c409.status, c409.body)
 		}
 	}
-	// an unrelated failure is still an error (retried)
-	stub.manualStatus = http.StatusInternalServerError
-	if err := c.markManualIntervention(ctx, testBookingId, attemptA, "Recovering"); err == nil {
-		t.Fatal("a 500 must be retried")
+}
+
+// review round 2 #5: the max-attempt park carries the status it read; a recycled
+// (Pending) booking is not parked again by a stale exhausted item
+func TestExhaustedItemParksOnlyABookingTheRobotStillHolds(t *testing.T) {
+	stub := &zincStub{t: t, bookingBody: recoveringBooking()}
+	c, closeSrv := conflictClient(t, stub)
+	defer closeSrv()
+	withRedis(t, c)
+	c.encr = jsonEnc{}
+	c.config.QueueName = "recover"
+	c.config.MaxAttempts = 1
+	ctx := context.Background()
+	dto := recoverDto()
+	dto.AttemptId = attemptA
+
+	c.requeue(ctx, dto)
+	if len(stub.parked) != 1 || stub.expectedStatus[0] != "Recovering" {
+		t.Fatalf("an exhausted Recovering item parks WITH expectedStatus: parked=%v expected=%v", stub.parked, stub.expectedStatus)
+	}
+	// the booking was recycled meanwhile: same attempt, now Pending
+	stub.parked, stub.expectedStatus, stub.bookingBody = nil, nil, pendingBooking()
+	c.requeue(ctx, dto)
+	if len(stub.parked)+len(stub.expectedStatus) != 0 {
+		t.Fatalf("a Pending booking belongs to the pipeline: parked=%v", stub.parked)
+	}
+	// zinc refuses the park as stale_status (it moved between our read and the POST): dropped
+	stub.bookingBody = recoveringBooking()
+	stub.manualStatus, stub.manualBody = http.StatusConflict, `{"data":{"code":"stale_status"}}`
+	c.requeue(ctx, dto)
+	if len(stub.parked) != 0 {
+		t.Fatal("nothing parked")
 	}
 }
 
@@ -251,5 +294,59 @@ func TestProcessItemParksWithTheStatusItRead(t *testing.T) {
 	}
 	if len(stub.expectedStatus) != 1 || stub.expectedStatus[0] != "Recovering" {
 		t.Fatalf("want expectedStatus=Recovering: %v", stub.expectedStatus)
+	}
+}
+
+// ---- review round 2, #1: no passenger fields in errors ----
+
+func TestInconclusiveScanErrorCarriesNoPassport(t *testing.T) {
+	loc := sgLoc(t)
+	target := time.Date(2026, 7, 3, 13, 45, 0, 0, loc)
+	page := ktmb.TicketListRes{Bookings: []ktmb.TicketListBookingRes{
+		ticket("2026-07-03T13:45:00", "WDL", "KST0001", "TST0001", "E1234567X"),
+	}}
+	_, err := matchPage(page, target, "WToJ", "E1234567X", loc)
+	if err == nil || strings.Contains(err.Error(), "E1234567X") {
+		t.Fatalf("want an inconclusive error without the passport: %v", err)
+	}
+}
+
+func TestKtmbHttpStatusErrorPrintsOnlyAFingerprint(t *testing.T) {
+	e := &ktmb.HttpStatusError{StatusCode: 400, Body: `{"message":"Duplicated passport number : E1234567X","name":"TAN AH KOW"}`}
+	if s := e.Error(); strings.Contains(s, "E1234567X") || strings.Contains(s, "TAN") || !strings.Contains(s, "sha256=") {
+		t.Fatalf("Error() must not echo the body: %s", s)
+	}
+	if !strings.Contains(e.Body, "E1234567X") {
+		t.Fatal("the Body field itself stays available for classification")
+	}
+}
+
+// ---- review round 2, #7: pay uncertainty is per attempt ----
+
+// A1 paid (marker), was recycled; A2 is the current attempt. A1's marker must not
+// make A2 look as if it paid, and the absence of A2's own marker is positive
+// evidence A2 never reached Pay
+func TestAnotherAttemptsMarkerIsNotThisAttemptsEvidence(t *testing.T) {
+	stub := &zincStub{t: t}
+	c, closeSrv := conflictClient(t, stub)
+	defer closeSrv()
+	rc := withRedis(t, c)
+	ctx := context.Background()
+	a1, a2 := attemptA, "99999999-2222-4333-8444-555555555555"
+	_ = attempt.Save(ctx, rc, testBookingId, a1, "h1", time.Now())
+	_ = attempt.Save(ctx, rc, testBookingId, a2, "h2", time.Now())
+	_ = payintent.Begin(ctx, rc, payintent.DefaultQueue, "m1", testBookingId, a1, time.Now().Add(-3*time.Hour), time.Minute)
+
+	d2 := recoverDto()
+	d2.AttemptId, d2.Reconstructed = a2, true
+	if got := c.assumeUncertainIfReconstructed(ctx, d2); got.Uncertain {
+		t.Fatal("A2 has its attempt record and no marker of its own: it never reached Pay")
+	}
+	// A2 paid: its own marker makes it uncertain, whatever happened to A1's
+	_ = payintent.Begin(ctx, rc, payintent.DefaultQueue, "m2", testBookingId, a2, time.Now(), time.Minute)
+	_ = payintent.Clean(ctx, rc, payintent.DefaultQueue, "m1", testBookingId, a1, time.Now().Add(-3*time.Hour)) // late cleanup of A1
+	got := c.withAttempt(ctx, d2)
+	if !got.Uncertain || !c.uncertainHold(got) {
+		t.Fatalf("A2's marker must hold its recycle: %+v", got)
 	}
 }

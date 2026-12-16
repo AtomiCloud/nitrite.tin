@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/AtomiCloud/nitrite.tin/lib/safelog"
 	"io"
 	"net/http"
 	"time"
@@ -325,7 +326,7 @@ func (c *Client) offerSeat(ctx context.Context, popTime time.Time, reservedAt, d
 		if !handoff {
 			c.recordOffersPerSeat(ctx, offer+1)
 			rErr := fmt.Errorf("failed to mark booking as buying: status %d", status)
-			c.logger.Error().Err(rErr).Str("body", truncate(body, 300)).Msg("failed to get mark booking as buying, releasing the seat")
+			c.logger.Error().Err(rErr).Str("body", safelog.Text(body)).Msg("failed to get mark booking as buying, releasing the seat")
 			// the item is already popped: without a release the seat idles until KTMB expires it
 			release("buying refused")
 			return data, false, nil

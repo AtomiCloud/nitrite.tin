@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/AtomiCloud/nitrite.tin/lib/encryptor"
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -71,22 +72,29 @@ type seatGuard struct {
 	member string
 }
 
-// guardHeartbeat is how often a live buyer pushes its guard's due time out. Its
-// lease (holdGuardLease) minus the drain's claim lease (pendingLease) must exceed
-// it, so a live guard always scores above now+pendingLease while a guard the drain
-// has claimed scores at or below it: that gap is how the buyer tells them apart.
+// guardHeartbeat is how often a live buyer pushes its guard's due time out, so a
+// guard only falls due when its buyer died or was cut off.
 var guardHeartbeat = 30 * time.Second
 
-// guardLiveScript runs ARGV[3] ("refresh" or "drop") on a guard member only
-// while it is still the buyer's own: not yet claimed by a drain (a claim moves
-// the score to at most now+pendingLease). Returns 1 when it acted.
+// claimsKey is the hash of explicit ownership: member -> id of the drain that
+// claimed it. Ownership is a fact written by the drain's claim, never inferred
+// from clocks or scores, so a drainer whose clock disagrees with the buyer's can
+// at worst claim a guard early (the buyer then safely refuses to pay); it can
+// never leave a claimed guard looking like the buyer's own.
+func (c *Client) claimsKey() string { return c.pendingQueue() + ":claims" }
+
+// guardLiveScript runs ARGV[2] ("refresh" or "drop") on a guard member only while
+// no drain has claimed it (no entry in the claims hash). Returns 1 when it acted.
 var guardLiveScript = redis.NewScript(`
-local s = redis.call('ZSCORE', KEYS[1], ARGV[1])
-if not s or tonumber(s) <= tonumber(ARGV[2]) then
+if redis.call('HEXISTS', KEYS[2], ARGV[1]) == 1 then
   return 0
 end
-if ARGV[3] == 'refresh' then
-  redis.call('ZADD', KEYS[1], ARGV[4], ARGV[1])
+local s = redis.call('ZSCORE', KEYS[1], ARGV[1])
+if not s then
+  return 0
+end
+if ARGV[2] == 'refresh' then
+  redis.call('ZADD', KEYS[1], ARGV[3], ARGV[1])
 else
   redis.call('ZREM', KEYS[1], ARGV[1])
 end
@@ -125,15 +133,20 @@ func (c *Client) heartbeatGuard(ctx context.Context, member string) {
 			return
 		case <-tick.C:
 		}
-		now := c.now()
-		rctx, cancel := detached(ctx, cleanupWriteTimeout)
-		got, err := guardLiveScript.Run(rctx, c.mainRedis.Client, []string{c.pendingQueue()}, member,
-			now.Add(pendingLease).Unix(), "refresh", now.Add(holdGuardLease).Unix()).Int()
-		cancel()
-		if err == nil && got == 0 {
+		owned, err := c.refreshGuard(ctx, member)
+		if err == nil && !owned {
 			return // the drain claimed it: the buy no longer owns the seat
 		}
 	}
+}
+
+// refreshGuard pushes the guard's due time out, only while no drain has claimed it
+func (c *Client) refreshGuard(ctx context.Context, member string) (bool, error) {
+	rctx, cancel := detached(ctx, cleanupWriteTimeout)
+	defer cancel()
+	got, err := guardLiveScript.Run(rctx, c.mainRedis.Client, []string{c.pendingQueue(), c.claimsKey()}, member,
+		"refresh", c.now().Add(holdGuardLease).Unix()).Int()
+	return got == 1, err
 }
 
 // dropGuard removes the hold's guard record. With forPay it removes it ONLY if
@@ -153,9 +166,7 @@ func (c *Client) dropGuard(ctx context.Context, forPay bool) error {
 	dctx, cancel := detached(ctx, cleanupWriteTimeout)
 	defer cancel()
 	if forPay {
-		now := c.now()
-		got, err := guardLiveScript.Run(dctx, c.mainRedis.Client, []string{c.pendingQueue()}, g.member,
-			now.Add(pendingLease).Unix(), "drop", 0).Int()
+		got, err := guardLiveScript.Run(dctx, c.mainRedis.Client, []string{c.pendingQueue(), c.claimsKey()}, g.member, "drop", 0).Int()
 		if err != nil {
 			return err
 		}
@@ -282,7 +293,16 @@ func (c *Client) removePending(ctx context.Context, member string) error {
 	if member == "" {
 		return nil
 	}
-	return c.mainRedis.Client.ZRem(ctx, c.pendingQueue(), member).Err()
+	return c.finishRecord(ctx, member)
+}
+
+// finishRecord removes a record and its claim entry together
+func (c *Client) finishRecord(ctx context.Context, member string) error {
+	pipe := c.mainRedis.Client.TxPipeline()
+	pipe.ZRem(ctx, c.pendingQueue(), member)
+	pipe.HDel(ctx, c.claimsKey(), member)
+	_, err := pipe.Exec(ctx)
+	return err
 }
 
 // cleanupSeat is the ONE pre-purchase seat cleanup used on every error,
@@ -349,15 +369,21 @@ func (c *Client) recordCleanup(ctx context.Context, result string) {
 	c.recordCounter(ctx, "buyer_seat_cleanup_total", result)
 }
 
-// claimScript takes a due record by moving its score out by the lease, only if
-// nobody else did first (atomic, so concurrent workers never both retry it)
+// claimScript takes a due record: it moves its score out by the lease and
+// records WHO claimed it, only if nobody else did first (atomic, so concurrent
+// workers never both retry it, and a buyer can tell its own guard from a claimed one)
 var claimScript = redis.NewScript(`
 local s = redis.call('ZSCORE', KEYS[1], ARGV[1])
 if s and tonumber(s) <= tonumber(ARGV[2]) then
   redis.call('ZADD', KEYS[1], ARGV[3], ARGV[1])
+  redis.call('HSET', KEYS[2], ARGV[1], ARGV[4])
+  redis.call('EXPIRE', KEYS[2], 86400)
   return 1
 end
 return 0`)
+
+// drainerID identifies this process's drain in the claims hash
+var drainerID = uuid.NewString()
 
 // drainPendingReleases retries every due pending release. A record is removed
 // only after KTMB confirms; a crash mid-retry leaves it to be retried after
@@ -374,21 +400,21 @@ func (c *Client) drainPendingReleases(ctx context.Context) {
 		return
 	}
 	for _, member := range due {
-		got, e := claimScript.Run(ctx, rdb, []string{c.pendingQueue()}, member, now.Unix(), now.Add(pendingLease).Unix()).Int()
+		got, e := claimScript.Run(ctx, rdb, []string{c.pendingQueue(), c.claimsKey()}, member, now.Unix(), now.Add(pendingLease).Unix(), drainerID).Int()
 		if e != nil || got != 1 {
 			continue
 		}
 		p, e := c.pendEncr.DecryptAny(member)
 		if e != nil {
 			c.logger.Error().Err(e).Msg("Dropping an unreadable pending release")
-			_ = rdb.ZRem(ctx, c.pendingQueue(), member).Err()
+			_ = c.finishRecord(ctx, member)
 			continue
 		}
 		rctx, cancel := context.WithTimeout(ctx, cleanupReleaseTimeout)
 		e = c.tryRelease(rctx, ktmbTokens{p.UserData, p.BookingData}, ktmbTokens{p.AltUserData, p.AltBookingData})
 		cancel()
 		if e == nil {
-			_ = rdb.ZRem(ctx, c.pendingQueue(), member).Err()
+			_ = c.finishRecord(ctx, member)
 			c.logger.Info().Int("attempts", p.Attempts+1).Msg("Pending seat release confirmed")
 			c.recordCleanup(ctx, "drained")
 			continue
@@ -397,7 +423,7 @@ func (c *Client) drainPendingReleases(ctx context.Context) {
 		if p.Attempts >= maxPendingReleaseAttempts {
 			c.logger.Error().Err(e).Int("attempts", p.Attempts).Msg("Giving up on a pending seat release (it expires on its own at KTMB)")
 			c.recordCleanup(ctx, "abandoned")
-			_ = rdb.ZRem(ctx, c.pendingQueue(), member).Err()
+			_ = c.finishRecord(ctx, member)
 			continue
 		}
 		// re-queue with the bumped attempt BEFORE removing the old record
@@ -405,6 +431,6 @@ func (c *Client) drainPendingReleases(ctx context.Context) {
 		if _, e2 := c.addPending(ctx, p, backoff); e2 != nil {
 			continue // the old record stays and is retried after its lease
 		}
-		_ = rdb.ZRem(ctx, c.pendingQueue(), member).Err()
+		_ = c.finishRecord(ctx, member)
 	}
 }

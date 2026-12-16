@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/AtomiCloud/nitrite.tin/lib/safelog"
 	"io"
 	"net/http"
 	"strings"
@@ -339,7 +340,7 @@ func (c *Client) listByStatus(ctx context.Context, status string) ([]zinc.Withdr
 		content, readErr := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("failed to list %s withdrawals: status %d: %s", status, resp.StatusCode, string(content))
+			return nil, fmt.Errorf("failed to list %s withdrawals: status %d: %s", status, resp.StatusCode, safelog.Body(content))
 		}
 		if readErr != nil {
 			return nil, readErr
@@ -486,7 +487,7 @@ func (c *Client) fetchSweepSettings(ctx context.Context) settingsResult {
 		return settingsResult{notFound: true}
 	}
 	if resp.StatusCode != http.StatusOK {
-		return settingsResult{err: fmt.Errorf("failed to fetch withdrawal settings: status %d: %s", resp.StatusCode, string(body))}
+		return settingsResult{err: fmt.Errorf("failed to fetch withdrawal settings: status %d: %s", resp.StatusCode, safelog.Body(body))}
 	}
 	if readErr != nil {
 		return settingsResult{err: readErr}
@@ -530,9 +531,9 @@ func (c *Client) postWithdrawalAction(ctx context.Context, id, action string, be
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(resp.Body)
 		if isInvalidWithdrawalOperation(resp.StatusCode, body) {
-			return fmt.Errorf("withdrawal %s: %w: status %d: %s", id, benign, resp.StatusCode, string(body))
+			return fmt.Errorf("withdrawal %s: %w: status %d: %s", id, benign, resp.StatusCode, safelog.Body(body))
 		}
-		return fmt.Errorf("failed to %s withdrawal %s: status %d: %s", action, id, resp.StatusCode, string(body))
+		return fmt.Errorf("failed to %s withdrawal %s: status %d: %s", action, id, resp.StatusCode, safelog.Body(body))
 	}
 	return nil
 }

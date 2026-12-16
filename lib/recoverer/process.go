@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/AtomiCloud/nitrite.tin/lib/safelog"
 	"io"
 	"net/http"
 	"strings"
@@ -316,7 +317,7 @@ func (c *Client) ticketState(ctx context.Context, m foundTicket) (ticketLiveness
 	if isKtmbCancelled(body) {
 		return ticketCancelled, nil, nil
 	}
-	return 0, nil, fmt.Errorf("KTMB answered an unrecognised non-PDF for ticket %s (%d bytes: %q), will retry", m.BookingNo, len(body), preview(body))
+	return 0, nil, fmt.Errorf("KTMB answered an unrecognised non-PDF for ticket %s (%s), will retry", m.BookingNo, safelog.Body(body))
 }
 
 // recycleOrDuplicate asks zinc to recycle a Recovering booking back to Pending
@@ -396,11 +397,11 @@ func (c *Client) recycleOrDuplicate(ctx context.Context, l zerolog.Logger, booki
 	case http.StatusBadRequest:
 		// state changed under us (no longer Recovering) — drop the item; the
 		// sweep re-derives from zinc if the booking still needs attention
-		l.Warn().Str("body", string(body)).
+		l.Warn().Str("body", safelog.Body(body)).
 			Msg("Recycle rejected: booking state changed under us, dropping recover item")
 		return nil
 	default:
-		return fmt.Errorf("failed to recycle booking: status %d: %s", resp.StatusCode, string(body))
+		return fmt.Errorf("failed to recycle booking: status %d: %s", resp.StatusCode, safelog.Body(body))
 	}
 }
 
@@ -467,7 +468,7 @@ func (c *Client) forceComplete(ctx context.Context, bookingId, bookingNo, ticket
 		// KTMB answered 2xx with something that is not a ticket (an error body,
 		// e.g. for a cancelled ticket). Uploading it only earns an opaque zinc
 		// 500 ("Unknown file format"); fail here with what KTMB actually said.
-		err := fmt.Errorf("KTMB did not return a ticket PDF for booking %s ticket %s (%d bytes: %q)", bookingNo, ticketNo, len(pdf), preview(pdf))
+		err := fmt.Errorf("KTMB did not return a ticket PDF for booking %s ticket %s (%s)", bookingNo, ticketNo, safelog.Body(pdf))
 		c.logger.Error().Ctx(ctx).Err(err).Str("bookingNo", bookingNo).Msg("Printed ticket is not a PDF, not completing")
 		return err
 	}
@@ -479,15 +480,6 @@ func (c *Client) forceComplete(ctx context.Context, bookingId, bookingNo, ticket
 func isPDF(b []byte) bool {
 	b = bytes.TrimLeft(bytes.TrimPrefix(b, []byte("\xef\xbb\xbf")), " \t\r\n")
 	return bytes.HasPrefix(b, []byte("%PDF-"))
-}
-
-// preview returns a short, printable prefix of a non-PDF body for logs
-func preview(b []byte) string {
-	const max = 160
-	if len(b) > max {
-		b = b[:max]
-	}
-	return strings.ToValidUTF8(string(b), "?")
 }
 
 func (c *Client) completeBooking(ctx context.Context, bookingId, bookingNo, ticketNo, attemptId string, pdf []byte) error {
@@ -520,7 +512,7 @@ func (c *Client) completeBooking(ctx context.Context, bookingId, bookingNo, tick
 			c.logger.Warn().Ctx(ctx).Str("bookingId", bookingId).Str("attemptId", attemptId).Msg("Complete refused: stale payment attempt, dropping recover item")
 			return nil
 		}
-		return fmt.Errorf("failed to complete booking: status %d: %s", resp.StatusCode, string(body))
+		return fmt.Errorf("failed to complete booking: status %d: %s", resp.StatusCode, safelog.Body(body))
 	}
 	c.logger.Info().Ctx(ctx).Str("bookingId", bookingId).Str("bookingNo", bookingNo).Msg("Booking completed in zinc")
 	return nil
@@ -612,7 +604,7 @@ func (c *Client) slotBookings(ctx context.Context, dto lib.RecoverDto) ([]zinc.B
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("failed to search bookings for ticket holder: status %d: %s", resp.StatusCode, string(body))
+		return nil, fmt.Errorf("failed to search bookings for ticket holder: status %d: %s", resp.StatusCode, safelog.Body(body))
 	}
 	content, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -646,7 +638,7 @@ func (c *Client) listStuckBuying(ctx context.Context, minutes int32) ([]zinc.Boo
 		content, readErr := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("failed to list stuck buying bookings: status %d: %s", resp.StatusCode, string(content))
+			return nil, fmt.Errorf("failed to list stuck buying bookings: status %d: %s", resp.StatusCode, safelog.Body(content))
 		}
 		if readErr != nil {
 			return nil, readErr
@@ -685,7 +677,7 @@ func (c *Client) listRecovering(ctx context.Context) ([]zinc.BookingPrincipalRes
 		content, readErr := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("failed to list recovering bookings: status %d: %s", resp.StatusCode, string(content))
+			return nil, fmt.Errorf("failed to list recovering bookings: status %d: %s", resp.StatusCode, safelog.Body(content))
 		}
 		if readErr != nil {
 			return nil, readErr
@@ -753,7 +745,7 @@ func (c *Client) getBooking(ctx context.Context, bookingId string) (*zinc.Bookin
 	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return nil, resp.StatusCode, fmt.Errorf("failed to get booking: status %d: %s", resp.StatusCode, string(body))
+		return nil, resp.StatusCode, fmt.Errorf("failed to get booking: status %d: %s", resp.StatusCode, safelog.Body(body))
 	}
 	content, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -828,10 +820,13 @@ func (c *Client) postStatus(ctx context.Context, bookingId, name string,
 		if zinc.IsStaleAttempt(resp.StatusCode, body) {
 			return errStaleAttempt
 		}
-		if name == "manual-intervention" && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusConflict) {
+		// ONLY zinc's explicit 409 stale_status means "the booking moved on": any other
+		// refusal (attempt_required, a validation 400, ...) is a real failure that must
+		// be retried and escalate, never silently consume the item
+		if name == "manual-intervention" && zinc.IsStaleStatus(resp.StatusCode, body) {
 			return errStateChanged
 		}
-		return fmt.Errorf("failed to mark booking as %s: status %d: %s", name, resp.StatusCode, string(body))
+		return fmt.Errorf("failed to mark booking as %s: status %d: %s", name, resp.StatusCode, safelog.Body(body))
 	}
 	c.logger.Info().Ctx(ctx).Str("bookingId", bookingId).Str("transition", name).Msg("Booking transitioned in zinc")
 	return nil
@@ -859,7 +854,7 @@ func (c *Client) withAttempt(ctx context.Context, dto lib.RecoverDto) lib.Recove
 	// the buyer's pay marker, written before KTMB Pay, covers wallet bookings and a
 	// failed attempt-record write: a rebuilt item still knows when Pay began
 	if !dto.Uncertain {
-		if at, found, perr := payintent.At(ctx, c.mainRedis.Client, dto.BookingId); perr != nil {
+		if at, found, perr := payintent.At(ctx, c.mainRedis.Client, dto.BookingId, dto.AttemptId); perr != nil {
 			c.logger.Error().Err(perr).Str("bookingId", dto.BookingId).Msg("Failed to read the pay marker")
 		} else if found {
 			dto.Uncertain = true
@@ -999,7 +994,7 @@ func (c *Client) withZincAttempt(ctx context.Context, dto lib.RecoverDto) (lib.R
 				dto.UncertainAt = zt.Format(time.RFC3339)
 			}
 		} else if dto.UncertainAt == "" {
-			dto.UncertainAt = c.firstUncertainAt(ctx, dto.BookingId)
+			dto.UncertainAt = c.firstUncertainAt(ctx, dto.BookingId, dto.AttemptId)
 		}
 	}
 	return dto, false
@@ -1008,10 +1003,10 @@ func (c *Client) withZincAttempt(ctx context.Context, dto lib.RecoverDto) (lib.R
 // firstUncertainAt is when the booking was first seen uncertain with no better
 // timestamp (zinc reports the flag, not when it began). It is stored on first
 // sight so the grace window runs from then, instead of restarting at every sweep.
-func (c *Client) firstUncertainAt(ctx context.Context, bookingId string) string {
+func (c *Client) firstUncertainAt(ctx context.Context, bookingId, attemptId string) string {
 	now := time.Now().UTC()
 	if c.mainRedis != nil && c.mainRedis.Client != nil {
-		at, err := payintent.SetIfAbsent(ctx, c.mainRedis.Client, bookingId, now)
+		at, err := payintent.SetIfAbsent(ctx, c.mainRedis.Client, bookingId, attemptId, now)
 		if err == nil {
 			return at.UTC().Format(time.RFC3339)
 		}
@@ -1028,7 +1023,7 @@ func (c *Client) neverReachedPay(ctx context.Context, dto lib.RecoverDto) bool {
 	if dto.AttemptId == "" || c.mainRedis == nil || c.mainRedis.Client == nil {
 		return false
 	}
-	if _, found, err := payintent.At(ctx, c.mainRedis.Client, dto.BookingId); err != nil || found {
+	if _, found, err := payintent.At(ctx, c.mainRedis.Client, dto.BookingId, dto.AttemptId); err != nil || found {
 		return false
 	}
 	_, ok, err := attempt.Get(ctx, c.mainRedis.Client, dto.BookingId, dto.AttemptId)
@@ -1053,7 +1048,7 @@ func (c *Client) staleAttempt(ctx context.Context, dto lib.RecoverDto) bool {
 func (c *Client) assumeUncertainIfReconstructed(ctx context.Context, dto lib.RecoverDto) lib.RecoverDto {
 	if dto.Reconstructed && !dto.Uncertain && !c.neverReachedPay(ctx, dto) {
 		dto.Uncertain = true
-		dto.UncertainAt = c.firstUncertainAt(ctx, dto.BookingId)
+		dto.UncertainAt = c.firstUncertainAt(ctx, dto.BookingId, dto.AttemptId)
 	}
 	return dto
 }

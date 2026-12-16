@@ -58,6 +58,8 @@ type zincStub struct {
 	staleRecoveringOnly bool
 	// manualStatus makes manual-intervention answer this status (0 → 200)
 	manualStatus int
+	// manualBody is the body of that refusal
+	manualBody string
 }
 
 func (s *zincStub) server() *httptest.Server {
@@ -113,6 +115,7 @@ func (s *zincStub) server() *httptest.Server {
 			s.expectedStatus = append(s.expectedStatus, r.URL.Query().Get("expectedStatus"))
 			if s.manualStatus != 0 && s.manualStatus != http.StatusOK {
 				w.WriteHeader(s.manualStatus)
+				_, _ = w.Write([]byte(s.manualBody))
 				return
 			}
 			s.parked = append(s.parked, strings.TrimPrefix(r.URL.Path, "/api/v1.0/Booking/manual-intervention/"))

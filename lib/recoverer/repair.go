@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/AtomiCloud/nitrite.tin/lib/safelog"
 	"io"
 	"net/http"
 	"strings"
@@ -156,7 +157,7 @@ func (c *Client) listMissingTickets(ctx context.Context) ([]zinc.BookingPrincipa
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("failed to list missing-ticket bookings: status %d: %s", resp.StatusCode, string(content))
+		return nil, fmt.Errorf("failed to list missing-ticket bookings: status %d: %s", resp.StatusCode, safelog.Body(content))
 	}
 	var bookings []zinc.BookingPrincipalRes
 	if err := json.Unmarshal(content, &bookings); err != nil {
@@ -188,7 +189,7 @@ func (c *Client) uploadTicket(ctx context.Context, bookingId, bookingNo, ticketN
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("failed to attach ticket to booking: status %d: %s", resp.StatusCode, string(body))
+		return fmt.Errorf("failed to attach ticket to booking: status %d: %s", resp.StatusCode, safelog.Body(body))
 	}
 	return nil
 }
