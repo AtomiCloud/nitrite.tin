@@ -1,3 +1,10 @@
+## [1.63.0](https://github.com/AtomiCloud/nitrite.tin/compare/v1.62.0...v1.63.0) (2026-12-16)
+
+
+### ✨ Features ✨
+
+* **terminator:** durable, idempotent KTMB cancellation-confirmed report ([#27](https://github.com/AtomiCloud/nitrite.tin/issues/27)) ([1e45085](https://github.com/AtomiCloud/nitrite.tin/commit/1e45085d528eb913ff9c74a4a80403013145cc1f))
+
 ## [1.62.0](https://github.com/AtomiCloud/nitrite.tin/compare/v1.61.0...v1.62.0) (2026-12-16)
 
 
