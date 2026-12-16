@@ -1,0 +1,48 @@
+name: ⚡ Reusable Test
+
+on:
+  workflow_call:
+    inputs:
+      atomi_platform:
+        required: true
+        type: string
+      atomi_service:
+        required: true
+        type: string
+      tier:
+        description: unit or integration
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    env:
+      TEST_TIER: ${{ inputs.tier }}
+    steps:
+      # Setup
+      - uses: AtomiCloud/actions.setup-nix@v4
+        with:
+          namespacelabs: 'false'
+      - uses: AtomiCloud/actions.cache-go@v2
+        with:
+          namespacelabs: 'false'
+
+      # Action: deterministic tiers only (mocks, fixtures, in-process Redis); never -tags live
+      - name: Verify CI tools come from the shell
+        run: nix develop .#ci -c ./scripts/ci/check-ci-tools.sh
+      - name: Run tests
+        run: nix develop .#ci -c ./scripts/ci/test.sh "${TEST_TIER}"
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: report-${{ inputs.tier }}
+          path: reports/${{ inputs.tier }}
+          if-no-files-found: error

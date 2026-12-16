@@ -1,0 +1,28 @@
+name: ⚡ Reusable Workflow Guard
+
+on:
+  workflow_call:
+    inputs:
+      atomi_platform:
+        required: true
+        type: string
+      atomi_service:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  guard:
+    name: Workflow Guard
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - uses: AtomiCloud/actions.setup-nix@v4
+        with:
+          namespacelabs: 'false'
+          fetch-depth: '1'
+      - name: actionlint and policy guard
+        run: nix develop .#ci -c ./scripts/ci/workflow-guard.sh

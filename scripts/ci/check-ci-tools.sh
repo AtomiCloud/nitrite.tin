@@ -5,7 +5,7 @@ set -euo pipefail
 # the shell it runs in (nix develop .#ci), not from the workstation.
 
 missing=0
-for tool in go pls helm yq jq git shellcheck golangci-lint kubeconform; do
+for tool in go pls helm yq jq git shellcheck golangci-lint kubeconform actionlint; do
   if ! command -v "${tool}" >/dev/null 2>&1; then
     echo "❌ ${tool} is not on PATH in this shell"
     missing=1

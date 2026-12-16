@@ -1,0 +1,55 @@
+name: ⚡ Reusable Release
+
+on:
+  workflow_call:
+    inputs:
+      atomi_platform:
+        required: true
+        type: string
+      atomi_service:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Semantic Release
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+      actions: write
+    steps:
+      # Setup (full history for semantic-release)
+      - uses: AtomiCloud/actions.setup-nix@v4
+        with:
+          namespacelabs: 'false'
+      - uses: AtomiCloud/actions.cache-npm@v2
+        with:
+          namespacelabs: 'false'
+
+      - name: Note the latest release tag
+        id: before
+        run: echo "tag=$(./scripts/ci/latest-tag.sh)" >> "${GITHUB_OUTPUT}"
+
+      - name: Release
+        run: nix develop .#releaser -c scripts/ci/release.sh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # A tag pushed with GITHUB_TOKEN does not trigger the tag-push workflow: dispatch CD for it.
+      - name: Dispatch CD for a new tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BEFORE_TAG: ${{ steps.before.outputs.tag }}
+        run: |
+          after="$(./scripts/ci/latest-tag.sh)"
+          if [ -n "${after}" ] && [ "${after}" != "${BEFORE_TAG}" ]; then
+            echo "New release ${after}: dispatching CD"
+            gh workflow run cd.yaml --ref "${after}"
+          else
+            echo "No new release tag"
+          fi
