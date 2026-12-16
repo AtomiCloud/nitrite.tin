@@ -18,7 +18,7 @@ cache:
   # guards and ownership, pay intents and markers, attempt records, the recover
   # queue, recycle history, the wallet-low flag). It MUST be a non-evicting,
   # persistent instance: never the cache-mode MAIN. Password: ATOMI_CACHE__STATE__PASSWORD
-  # (secret nitrite-cache-passwords, key STATECACHE).
+  # (secret nitrite-statecache-password, key STATECACHE).
   STATE:
     password: ''
     ssl: false

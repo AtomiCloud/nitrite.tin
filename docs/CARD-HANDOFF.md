@@ -9,7 +9,7 @@ How the buyer treats a held KTMB seat when card bookings are involved (WP8).
 
 ## Where the durable state lives
 
-Everything whose loss would change a seat or money decision is on the **STATE** cache (`cache.STATE`, default `tin-statecache:6379`, password `ATOMI_CACHE__STATE__PASSWORD` from secret `nitrite-cache-passwords` key `STATECACHE`), which MUST be a persistent, non-evicting instance. The cache-mode MAIN evicts keys independently, so a half-lost pair of keys would read as a decision. Keys on STATE:
+Everything whose loss would change a seat or money decision is on the **STATE** cache (`cache.STATE`, default `tin-statecache:6379`, password `ATOMI_CACHE__STATE__PASSWORD` from secret `nitrite-statecache-password` key `STATECACHE` (not `nitrite-cache-passwords`)), which MUST be a persistent, non-evicting instance. The cache-mode MAIN evicts keys independently, so a half-lost pair of keys would read as a decision. Keys on STATE:
 
 - `buyer:hold:<holdId>`: hold claim and done markers (a duplicated queue message must never reach Buy twice)
 - `buyer-pending-release` (sorted set): seat release records and hold guards
