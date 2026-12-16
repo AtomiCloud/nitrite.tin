@@ -42,10 +42,20 @@ jobs:
       contents: read
       packages: write
     steps:
-      # Setup: buildx + QEMU for multi-arch; also injects the GITHUB_*_SLUG variables
-      - uses: AtomiCloud/actions.setup-docker@v2
+      # Setup, inlined from AtomiCloud/actions.setup-docker@v2 (native mode), with the
+      # buildkit + binfmt images from mirror.gcr.io: Docker Hub throttles anonymous
+      # pulls from GitHub-hosted runners (429 / 401), which failed CI.
+      - uses: actions/checkout@v6
+      - uses: docker/setup-buildx-action@v4
         with:
-          namespacelabs: 'false'
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+      - uses: docker/setup-qemu-action@v4
+        with:
+          image: mirror.gcr.io/tonistiigi/binfmt:latest
+      # GITHUB_*_SLUG variables (as the shared action did)
+      - uses: rlespinasse/github-slug-action@v5.x
+        with:
+          short-length: 7
 
       # Expose the Actions cache endpoint to the build script (the GitHub Actions cache replaces the R2 cache)
       - name: Expose Actions cache runtime

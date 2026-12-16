@@ -1,4 +1,4 @@
-﻿FROM golang:1.21.6
+﻿FROM mirror.gcr.io/library/golang:1.21.6
 
 WORKDIR /app
 

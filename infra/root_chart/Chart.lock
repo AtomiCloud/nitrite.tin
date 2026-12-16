@@ -33,10 +33,10 @@ dependencies:
   repository: file://../consumer_chart
   version: 0.1.0
 - name: redis
-  repository: oci://registry-1.docker.io/bitnamicharts
+  repository: file://../vendor/bitnami/redis-18.6.1
   version: 18.6.1
 - name: sulfoxide-bromine
   repository: oci://ghcr.io/atomicloud/sulfoxide.bromine
   version: 1.8.0
-digest: sha256:15d1d7063a1905739089943cc51880186df1e6aa2915f8d9438818c2fe7e015e
-generated: "2026-12-15T20:28:41.09555846Z"
+digest: sha256:b02fe69c74828769ff66f18312b505d657a9b6ee0834402bcf53f3a035c49252
+generated: "2026-12-16T21:13:55.895835876Z"

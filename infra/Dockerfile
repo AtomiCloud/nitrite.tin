@@ -1,4 +1,4 @@
-﻿FROM golang:1.21.6-alpine3.18 as builder
+﻿FROM mirror.gcr.io/library/golang:1.21.6-alpine3.18 as builder
 
 WORKDIR /app
 
@@ -10,7 +10,7 @@ COPY . .
 
 RUN CGO_ENABLED=0 GOOS=linux go build -o /app/nitrite-tin
 
-FROM alpine:3.18
+FROM mirror.gcr.io/library/alpine:3.18
 
 # hadolint ignore=DL3018
 RUN apk add --no-cache tzdata ca-certificates && update-ca-certificates
