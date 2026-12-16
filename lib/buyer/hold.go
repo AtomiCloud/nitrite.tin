@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/AtomiCloud/nitrite.tin/lib/encryptor"
@@ -53,6 +54,66 @@ func detached(ctx context.Context, d time.Duration) (context.Context, context.Ca
 	return context.WithTimeout(context.WithoutCancel(ctx), d)
 }
 
+// holdGuardLease is how long the write-ahead guard record of a hold in
+// progress stays hidden from the drain. It outlasts every pre-payment step (the
+// offer budget, BookStart, SetPassenger), and the guard is removed before Pay
+// starts, so a live purchase is never cancelled from under it; a buyer that dies
+// or is cut off by a hard drain leaves it behind and the drain releases the seat.
+const holdGuardLease = 2 * time.Minute
+
+type guardKey struct{}
+
+// seatGuard is the durable write-ahead record of one hold the buyer is working
+// on: written the moment the hold is claimed, BEFORE any zinc or KTMB call, so
+// a drain that closes Redis while a zinc call is still stuck cannot lose the seat
+type seatGuard struct {
+	mu     sync.Mutex
+	member string
+}
+
+// guardSeat writes the guard record for the claimed hold and returns a context
+// carrying it. Best effort: without a durable store (or on a write failure) the
+// buy proceeds unguarded, as before.
+func (c *Client) guardSeat(ctx context.Context, tokens ktmbTokens) context.Context {
+	if !c.pendingEnabled() {
+		return ctx
+	}
+	wctx, cancel := detached(ctx, cleanupWriteTimeout)
+	defer cancel()
+	member, err := c.addPending(wctx, PendingRelease{
+		UserData: tokens.UserData, BookingData: tokens.BookingData,
+		AltUserData: tokens.UserData, AltBookingData: tokens.BookingData, Guard: true,
+	}, holdGuardLease)
+	if err != nil {
+		c.logger.Error().Err(err).Msg("Could not write the hold guard record: a hard drain before the cleanup lands would leave the seat to expire on its own")
+		return ctx
+	}
+	return context.WithValue(ctx, guardKey{}, &seatGuard{member: member})
+}
+
+// dropGuard removes the hold's guard record: the seat is now either released
+// (its own durable record took over) or about to be paid for. An error means the
+// guard is still there; it must then NOT be paid for, or the drain could cancel
+// the paid booking after the lease.
+func (c *Client) dropGuard(ctx context.Context) error {
+	g, _ := ctx.Value(guardKey{}).(*seatGuard)
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.member == "" {
+		return nil
+	}
+	dctx, cancel := detached(ctx, cleanupWriteTimeout)
+	defer cancel()
+	if err := c.removePending(dctx, g.member); err != nil {
+		return err
+	}
+	g.member = ""
+	return nil
+}
+
 // claimHold atomically claims the hold for this worker (SET NX). It returns
 // false when another delivery already claimed it (or finished with it), so a
 // duplicated queue message can never reach KTMB Buy twice, across workers too.
@@ -99,6 +160,9 @@ type PendingRelease struct {
 	AltUserData    string `json:"altUserData"`
 	AltBookingData string `json:"altBookingData"`
 	Attempts       int    `json:"attempts"`
+	// Guard marks the write-ahead record of a hold in progress; it keeps the
+	// member distinct from the cleanup's own record for the same tokens
+	Guard bool `json:"guard,omitempty"`
 }
 
 // WithTracker wires the shutdown tracker: each hold being processed is tracked
@@ -202,11 +266,14 @@ func (c *Client) cleanupSeat(ctx context.Context, why string, latest, original k
 			}
 			dcancel()
 		}
+		c.dropGuardLogged(ctx)
 		c.logger.Info().Str("why", why).Msg("Held seat released (KTMB confirmed)")
 		c.recordCleanup(ctx, "released")
 		return true
 	}
 	if member != "" {
+		// the cleanup's own record carries the retry now; the guard is superseded
+		c.dropGuardLogged(ctx)
 		c.logger.Error().Err(err).Str("why", why).Msg("Could not confirm the seat release, the durable pending release stays queued")
 		c.recordCleanup(ctx, "pending")
 		return false
@@ -214,6 +281,13 @@ func (c *Client) cleanupSeat(ctx context.Context, why string, latest, original k
 	c.logger.Error().Err(err).Str("why", why).Msg("Could not confirm the seat release and no durable record exists; the seat expires on its own at KTMB")
 	c.recordCleanup(ctx, "lost")
 	return false
+}
+
+func (c *Client) dropGuardLogged(ctx context.Context) {
+	if err := c.dropGuard(ctx); err != nil {
+		// harmless: the drain re-cancels an already released hold after the lease
+		c.logger.Warn().Err(err).Msg("Failed to clear the hold guard record")
+	}
 }
 
 func (c *Client) recordCleanup(ctx context.Context, result string) {

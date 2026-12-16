@@ -39,7 +39,15 @@ type PurchaseResult struct {
 	KtmbCurrency string
 }
 
-func (c *Buyer) Buy(ctx context.Context, userData, bookingData string, p Passenger, direction, date, t string) (PurchaseResult, error) {
+// BuyHooks are optional callbacks into the buy flow
+type BuyHooks struct {
+	// BeforePay runs after the pay fence and immediately before KTMB Pay. An error
+	// aborts the purchase as a pre-payment failure (the seat is released): it is
+	// where the caller makes its durable "Pay is about to run" records.
+	BeforePay func(ctx context.Context) error
+}
+
+func (c *Buyer) Buy(ctx context.Context, userData, bookingData string, p Passenger, direction, date, t string, hooks ...BuyHooks) (PurchaseResult, error) {
 
 	sd := time.Duration(c.sleepBuffer) * time.Second
 	c.logger.Info().Msg("Initialize booking...")
@@ -130,6 +138,16 @@ func (c *Buyer) Buy(ctx context.Context, userData, bookingData string, p Passeng
 		e := &RevertError{Messages: []string{"buyer.payEnabled is false: refusing to call KTMB Pay"}, UserData: ud2, BookingData: bd2}
 		c.logger.Warn().Str("date", date).Str("time", t).Str("dir", direction).Msg("buyer.payEnabled is false: KTMB Pay refused (reservation will be released)")
 		return PurchaseResult{}, e
+	}
+
+	for _, h := range hooks {
+		if h.BeforePay == nil {
+			continue
+		}
+		if e := h.BeforePay(ctx); e != nil {
+			c.logger.Error().Err(e).Msg("Pre-pay durable records could not be written, not paying")
+			return PurchaseResult{}, &PrePayError{Cause: e, Tokens: latest}
+		}
 	}
 
 	pay, err := c.ktmb.PayContext(ctx, ud2, bd2, "KtmbEWallet", passenger.Data.PaymentAmount)

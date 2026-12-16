@@ -72,6 +72,34 @@ func retryBackoff(retries int, op func(attempt int) error) error {
 	return lastErr
 }
 
+// retryBackoffCtx is retryBackoff that stops sleeping and retrying once ctx ends
+// (the drain budget is spent): the caller then parks the booking at once instead
+// of sleeping past the process exit
+func retryBackoffCtx(ctx context.Context, retries int, op func(attempt int) error) error {
+	if retries < 1 {
+		retries = 1
+	}
+	var lastErr error
+	for attempt := 0; attempt < retries; attempt++ {
+		if attempt > 0 {
+			t := time.NewTimer(time.Duration(math.Pow(2, float64(attempt-1))) * baseDelay)
+			select {
+			case <-t.C:
+			case <-ctx.Done():
+				t.Stop()
+				return errors.Join(lastErr, ctx.Err())
+			}
+		}
+		if lastErr = op(attempt); lastErr == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return lastErr
+		}
+	}
+	return lastErr
+}
+
 func CreateForm(values map[string]io.Reader, fields ...map[string]string) (s string, reader io.Reader, err error) {
 	var b bytes.Buffer
 	w := multipart.NewWriter(&b)
@@ -127,6 +155,7 @@ func (c *Client) Start(ctx context.Context) error {
 		defer tick.Stop()
 		for {
 			c.drainPendingReleases(ctx)
+			c.drainPayIntents(ctx)
 			select {
 			case <-ctx.Done():
 				return
@@ -224,6 +253,9 @@ func (c *Client) handleHold(ctx context.Context, reserveDto reserver.ReserveDto)
 		return nil
 	}
 	defer c.finishHold(ctx, hid)
+	// write-ahead: the seat is durably recorded before any zinc or KTMB call, so a
+	// hard drain that closes Redis while a zinc call is stuck cannot lose it
+	ctx = c.guardSeat(ctx, ktmbTokens{reserveDto.UserData, reserveDto.BookingData})
 	er := c.buy(ctx, reserveDto.Direction, reserveDto.Date, reserveDto.Time, reserveDto.UserData, reserveDto.BookingData, reserveDto.ReservedAt)
 	if er != nil {
 		c.logger.Error().Err(er).Str("date", reserveDto.Date).Str("time", reserveDto.Time).Str("dir", reserveDto.Direction).Msg("Failed to buy")
@@ -270,7 +302,14 @@ func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingD
 
 	// don't log the passenger object (full name + passport number are PII)
 	c.logger.Info().Str("date", date).Str("time", t).Str("dir", direction).Msg("Buying for reserved booking")
-	purchase, err := c.buyer.Buy(ctx, userData, bookingData, p, direction, date, t)
+	var intent *payIntent
+	purchase, err := c.buyer.Buy(ctx, userData, bookingData, p, direction, date, t, BuyHooks{
+		BeforePay: func(hctx context.Context) error {
+			in, e := c.beginPayIntent(hctx, data.Id, direction, date, t, p, attemptID)
+			intent = in
+			return e
+		},
+	})
 	if err != nil {
 		var conflictErr *ConflictError
 		var purchasedErr *PurchasedError
@@ -283,6 +322,7 @@ func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingD
 			// release the KTMB reservation, raise the wallet-low hold and put the
 			// booking back to Pending. Safe: no ticket exists. Never errors.
 			c.logger.Warn().Ctx(ctx).Err(err).Str("date", date).Str("time", t).Str("dir", direction).Msg("Transient buy failure, reverting booking to Pending")
+			c.cleanPayIntent(ctx, intent, data.Id) // KTMB refused the Pay with a known answer: no money moved
 			return c.revert(ctx, data.Id, ktmbTokens{revertErr.UserData, revertErr.BookingData}, ktmbTokens{userData, bookingData}, attemptID)
 		case errors.As(err, &conflictErr):
 			// this passenger already holds a ticket for this slot — park the
@@ -298,7 +338,11 @@ func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingD
 			pctx, pcancel := detached(ctx, parkTimeout)
 			defer pcancel()
 			c.markBooked(pctx, data.Id.String(), attemptID, purchasedErr.BookingNo)
-			return c.park(pctx, data.Id, direction, date, t, p, purchasedErr.BookingNo, purchasedErr.TicketNo, userData, bookingData, false, attemptID, false)
+			perr := c.park(pctx, data.Id, direction, date, t, p, purchasedErr.BookingNo, purchasedErr.TicketNo, userData, bookingData, false, attemptID, false)
+			if perr == nil {
+				c.finishPayIntent(pctx, intent, data.Id)
+			}
+			return perr
 		case errors.As(err, &prePayErr):
 			// nothing was paid: release the seat (freshest tokens) on a context that
 			// survives SIGTERM, then recycle the booking Buying -> Pending
@@ -317,7 +361,11 @@ func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingD
 			pctx, pcancel := detached(ctx, parkTimeout)
 			defer pcancel()
 			c.markUncertain(pctx, data.Id.String(), attemptID)
-			return c.park(pctx, data.Id, direction, date, t, p, "", "", userData, bookingData, false, attemptID, true)
+			perr := c.park(pctx, data.Id, direction, date, t, p, "", "", userData, bookingData, false, attemptID, true)
+			if perr == nil {
+				c.finishPayIntent(pctx, intent, data.Id)
+			}
+			return perr
 		default:
 			c.logger.Error().Ctx(ctx).Err(err).Str("date", date).Str("time", t).Str("dir", direction).Msg("failed to buy")
 			return err
@@ -333,16 +381,21 @@ func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingD
 		c.logger.Error().Ctx(ctx).Err(err).Str("bookingNo", purchase.BookingNo).Str("ticketNo", purchase.TicketNo).Msg("Failed to report completed ticket to zinc, parking booking for recovery")
 		pctx, pcancel := detached(ctx, parkTimeout)
 		defer pcancel()
-		return c.park(pctx, data.Id, direction, date, t, p, purchase.BookingNo, purchase.TicketNo, userData, bookingData, false, attemptID, false)
+		perr := c.park(pctx, data.Id, direction, date, t, p, purchase.BookingNo, purchase.TicketNo, userData, bookingData, false, attemptID, false)
+		if perr == nil {
+			c.finishPayIntent(pctx, intent, data.Id)
+		}
+		return perr
 	}
 
+	c.finishPayIntent(ctx, intent, data.Id)
 	return nil
 }
 
 // completeWithZinc reports a captured ticket to zinc, retrying with backoff:
 // the KTMB money is already spent, so this must not give up on a blip
 func (c *Client) completeWithZinc(ctx context.Context, id openapi_types.UUID, bookingNo, ticketNo string, ktmbAmount float32, ktmbCurrency string, pdf []byte, attemptID string) error {
-	return retryBackoff(c.buyerCfg.CompleteRetries, func(attempt int) error {
+	return retryBackoffCtx(ctx, c.buyerCfg.CompleteRetries, func(attempt int) error {
 		err := c.completeOnce(ctx, id, bookingNo, ticketNo, ktmbAmount, ktmbCurrency, pdf, attemptID)
 		if err != nil {
 			c.logger.Error().Ctx(ctx).Err(err).Int("attempt", attempt).Msg("Failed to mark booking as complete")
@@ -413,7 +466,7 @@ func (c *Client) completeOnce(ctx context.Context, id openapi_types.UUID, bookin
 // step); the reservation is cancelled with those first and with the original
 // queue tokens only if KTMB refuses that.
 func (c *Client) revert(ctx context.Context, id openapi_types.UUID, latest, original ktmbTokens, attemptID string) error {
-	c.releaseLatest(ctx, latest, original)
+	c.cleanupSeat(ctx, "ticket-less pay failure", latest, original)
 	c.markWalletLow(ctx)
 
 	// exactly ONE force-revert, never retried: force skips zinc's age guard,
@@ -461,26 +514,6 @@ type ktmbTokens struct {
 // revertAttemptTimeout bounds each zinc revert attempt
 var revertAttemptTimeout = 30 * time.Second
 
-// releaseLatest cancels the KTMB reservation with the newest tokens, falling
-// back to the original queue tokens when KTMB refuses them; best effort
-func (c *Client) releaseLatest(ctx context.Context, latest, original ktmbTokens) {
-	first := latest
-	if first.BookingData == "" {
-		first = original
-	}
-	err := c.release(ctx, first.UserData, first.BookingData)
-	if err == nil {
-		return
-	}
-	if first != original {
-		c.logger.Warn().Ctx(ctx).Err(err).Msg("KTMB refused to release with the latest tokens, retrying with the original ones")
-		if err = c.release(ctx, original.UserData, original.BookingData); err == nil {
-			return
-		}
-	}
-	c.logger.Error().Ctx(ctx).Err(err).Msg("Failed to release KTMB reservation after a ticket-less pay failure (it expires on its own)")
-}
-
 // forceRevert adds force=true to zinc's revert call (the generated SDK
 // predates the query parameter)
 func forceRevert(_ context.Context, req *http.Request) error {
@@ -520,24 +553,7 @@ func (c *Client) park(ctx context.Context, id openapi_types.UUID, direction, dat
 		c.durableHook()
 	}
 
-	dto := lib.RecoverDto{
-		BookingId:      id.String(),
-		Direction:      direction,
-		Date:           date,
-		Time:           t,
-		FullName:       p.FullName,
-		Gender:         p.Gender,
-		PassportExpiry: p.PassportExpiry,
-		PassportNumber: p.PassportNumber,
-		BookingNo:      bookingNo,
-		TicketNo:       ticketNo,
-		Attempts:       0,
-		AttemptId:      attemptID,
-		Uncertain:      uncertain,
-	}
-	if uncertain {
-		dto.UncertainAt = c.now().UTC().Format(time.RFC3339)
-	}
+	dto := c.recoverRecord(id, direction, date, t, p, bookingNo, ticketNo, attemptID, uncertain, c.now())
 	enc, err := c.recoverEncr.EncryptAny(dto)
 	if err != nil {
 		c.logger.Error().Ctx(ctx).Err(err).Msg("Failed to encrypt recover dto")
