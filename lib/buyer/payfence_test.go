@@ -39,7 +39,7 @@ func buyWith(t *testing.T, payEnabled bool) (error, *atomic.Int32) {
 	srv := fakeKtmb(t, &pay)
 	logger := zerolog.Nop()
 	k := ktmb.New(context.Background(), srv.URL, srv.URL, "sig", &logger, nil, ktmb.WarmConfig{})
-	b := NewBuyer(k, &logger, "+6500000000", 0, nil, nil, payEnabled)
+	b := NewBuyer(k, &logger, "+10000000000", 0, nil, nil, payEnabled)
 	_, err := b.Buy(context.Background(), "u0", "b0", Passenger{FullName: "A"}, "JToW", "2026-12-20", "08:30")
 	return err, &pay
 }
