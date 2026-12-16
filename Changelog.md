@@ -1,3 +1,10 @@
+## [1.63.2](https://github.com/AtomiCloud/nitrite.tin/compare/v1.63.1...v1.63.2) (2026-12-16)
+
+
+### 🐛 Bug Fixes 🐛
+
+* **pool:** log out of KTMB before dropping an account; empty pool drains instead of exiting ([#29](https://github.com/AtomiCloud/nitrite.tin/issues/29)) ([6fc46c9](https://github.com/AtomiCloud/nitrite.tin/commit/6fc46c95f5e86908b796a2f454d3afa23e6a7c33))
+
 ## [1.63.1](https://github.com/AtomiCloud/nitrite.tin/compare/v1.63.0...v1.63.1) (2026-12-16)
 
 
