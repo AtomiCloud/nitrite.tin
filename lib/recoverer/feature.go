@@ -138,9 +138,12 @@ func (c *Client) postEvidence(ctx context.Context, bookingId, attemptId, payToke
 	return nil
 }
 
-// trainOf is the attempt's train: zinc's attempt time wins over the item's
+// trainOf is the attempt's train: for the current attempt zinc's attempt time wins over the item's
 func trainOf(dto lib.RecoverDto, mb *zinc.BookingPrincipalRes) string {
-	if mb != nil && mb.Time != nil && *mb.Time != "" {
+	// only the CURRENT attempt's train may come from zinc's row (its Time moves with every new
+	// attempt): stale or late evidence keeps the item's own train, that attempt's train
+	current := mb != nil && mb.PaymentAttemptId != nil && mb.PaymentAttemptId.String() == dto.AttemptId
+	if current && mb.Time != nil && *mb.Time != "" {
 		return *mb.Time
 	}
 	return dto.Time

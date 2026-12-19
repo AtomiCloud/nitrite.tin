@@ -769,3 +769,18 @@ func TestFencedItemWithNumbersAndTokenWritesTheMissingEvidence(t *testing.T) {
 	}
 	e.neverCycle(t)
 }
+
+// stale evidence keeps the item's own train: zinc's Time moved to the newer attempt
+func TestStaleEvidenceKeepsTheItemsOwnTrain(t *testing.T) {
+	s := &fstub{status: "Recovering", attemptID: "99999999-2222-4333-8444-555555555555", feature: true, payStarted: true}
+	e := newFenv(t, s) // the machine read says attempt B at 08:30:00 (stub)
+	dto := featDto()   // attempt A, its train is 07:15
+	dto.Time = "07:15:00"
+	dto.BookingNo, dto.TicketNo = "KB1", "KT1"
+	if _, err := e.c.processItem(context.Background(), dto); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.evPosts) != 1 || s.evPosts[0].Time != "07:15:00" || !strings.Contains(s.evQuery[0], "attemptId="+featAttempt) {
+		t.Fatalf("evidence must carry attempt A and its own train: %+v %v", s.evPosts, s.evQuery)
+	}
+}
