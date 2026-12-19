@@ -38,6 +38,10 @@ type Record struct {
 	// KTMB Pay was reached (or that KTMB refused Pay with money unmoved). Without it,
 	// the absence of a pay marker proves nothing: it may have been lost with the Pay.
 	NoPay bool `json:"noPay,omitempty"`
+	// PayToken is the pay-grant token of a feature row's attempt (written before the
+	// pay fence is asked for): the recoverer counts the KTMB booking-number link as
+	// attempt-bound evidence only together with it. Empty for ordinary rows.
+	PayToken string `json:"payToken,omitempty"`
 }
 
 func key(bookingId string) string { return keyPrefix + bookingId }
@@ -48,12 +52,20 @@ func Save(ctx context.Context, r redis.Cmdable, bookingId, attemptId, holdId str
 	if err != nil {
 		return err
 	}
-	pipe := r.TxPipeline()
-	pipe.HSet(ctx, key(bookingId), attemptId, string(b), current, attemptId)
-	pipe.Expire(ctx, key(bookingId), ttl)
-	_, err = pipe.Exec(ctx)
-	return err
+	// the record is always written; the current pointer moves only forward in time: a delayed Save of an
+	// OLDER attempt (a stalled buyer) can never overwrite the pointer a newer attempt already set
+	return saveScript.Run(ctx, r, []string{key(bookingId)}, attemptId, string(b), now.UTC().UnixNano(), int64(ttl/time.Second)).Err()
 }
+
+var saveScript = redis.NewScript(`
+redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
+local at = tonumber(redis.call('HGET', KEYS[1], 'currentAt'))
+if at == nil or at <= tonumber(ARGV[3]) then
+  redis.call('HSET', KEYS[1], 'current', ARGV[1])
+  redis.call('HSET', KEYS[1], 'currentAt', ARGV[3])
+end
+redis.call('EXPIRE', KEYS[1], ARGV[4])
+return 1`)
 
 // Get returns the record of attemptId (the current attempt when attemptId is empty)
 func Get(ctx context.Context, r redis.Cmdable, bookingId, attemptId string) (Record, bool, error) {
@@ -133,4 +145,19 @@ func write(ctx context.Context, r redis.Cmdable, bookingId, attemptId string, re
 	pipe.Expire(ctx, key(bookingId), ttl)
 	_, err = pipe.Exec(ctx)
 	return err
+}
+
+// MarkPayToken records the pay-grant token of a feature row's attempt (multi-slot
+// booking pay fence): written before the grant is asked for, so a recoverer that
+// finds a ticket linked to the attempt knows the buyer held the grant
+func MarkPayToken(ctx context.Context, r redis.Cmdable, bookingId, attemptId, payToken string) error {
+	rec, ok, err := Get(ctx, r, bookingId, attemptId)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		rec = Record{AttemptId: attemptId, At: time.Now().UTC()}
+	}
+	rec.PayToken = payToken
+	return write(ctx, r, bookingId, attemptId, rec)
 }

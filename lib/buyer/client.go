@@ -9,6 +9,7 @@ import (
 	"github.com/AtomiCloud/nitrite.tin/lib"
 	"github.com/AtomiCloud/nitrite.tin/lib/attempt"
 	"github.com/AtomiCloud/nitrite.tin/lib/encryptor"
+	"github.com/AtomiCloud/nitrite.tin/lib/featureq"
 	"github.com/AtomiCloud/nitrite.tin/lib/otelredis"
 	"github.com/AtomiCloud/nitrite.tin/lib/reserver"
 	"github.com/AtomiCloud/nitrite.tin/lib/safelog"
@@ -17,6 +18,7 @@ import (
 	"github.com/AtomiCloud/nitrite.tin/system/config"
 	"github.com/AtomiCloud/nitrite.tin/system/telemetry"
 	openapi_types "github.com/deepmap/oapi-codegen/pkg/types"
+	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/trace"
@@ -51,6 +53,10 @@ type Client struct {
 	track func() func()
 	// durableHook runs before a durable write starts (tests only: simulates slow Redis)
 	durableHook func()
+	// slot is the multi-slot mode switch (slotmode.go)
+	slot slotMode
+	// featureQ overrides the feature recover queue (tests only); nil = built from stateRedis
+	featureQ *featureq.Queue
 }
 
 var baseDelay = 1 * time.Second
@@ -149,6 +155,9 @@ func New(buyer *Buyer, stateRedis, streamRedis *otelredis.OtelRedis, otelConfigu
 
 func (c *Client) Start(ctx context.Context) error {
 	maxCounter := c.buyerCfg.BackoffLimit
+
+	// multi-slot mode switch: capabilities at start and every 5 min (no-op unless buyer.slotAware)
+	go c.watchCapabilities(ctx)
 
 	// retry durable pending seat releases in the background until shutdown
 	go func() {
@@ -286,18 +295,46 @@ func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingD
 		attemptID = data.PaymentAttemptId.String()
 	}
 
+	// feature row (multi-slot / party booking, slot-aware mode): the pay fence rules apply.
+	// Ordinary rows never enter this branch, so their calls stay byte-identical.
+	feature := zinc.IsFeatureRow(data)
+	var fx *featureState
+	if feature {
+		if attemptID == "" {
+			// zinc bound no attempt to a feature row: no fence can be taken, so nothing is paid
+			c.logger.Error().Ctx(ctx).Str("bookingId", data.Id.String()).Msg("Feature booking came back from buying without an attempt id, releasing the seat instead of buying")
+			c.cleanupSeat(ctx, "feature booking without attempt id", ktmbTokens{userData, bookingData}, ktmbTokens{userData, bookingData})
+			return nil
+		}
+		fx = &featureState{payToken: uuid.NewString()}
+	}
+
 	if attemptID != "" {
 		if serr := c.saveAttempt(ctx, data.Id.String(), attemptID, bookingData); serr != nil {
 			// without the durable attempt record recovery cannot be made safe: do not
 			// reach KTMB Buy/Pay. Treat it as a pre-purchase failure.
 			c.logger.Error().Ctx(ctx).Err(serr).Str("bookingId", data.Id.String()).Msg("Could not persist the payment attempt, releasing the seat and recycling the booking instead of buying")
 			c.cleanupSeat(ctx, "attempt not persisted", ktmbTokens{userData, bookingData}, ktmbTokens{userData, bookingData})
+			if feature {
+				c.payNotSent(ctx, data.Id, attemptID, fx.payToken)
+				return nil
+			}
 			rctx, cancel := detached(ctx, revertAttemptTimeout)
 			defer cancel()
 			if e := c.forceRevertOnce(rctx, data.Id, attemptID); e != nil {
 				c.logger.Error().Ctx(ctx).Err(e).Str("bookingId", data.Id.String()).Msg("Failed to revert booking to Pending (helium reverter cron recycles it after 5 min)")
 			}
 			return nil
+		}
+		if feature {
+			// the grant token is durable BEFORE the grant is asked for: a recoverer that finds the
+			// ticket linked to this attempt counts that link only together with it
+			if terr := c.savePayToken(ctx, data.Id.String(), attemptID, fx.payToken); terr != nil {
+				c.logger.Error().Ctx(ctx).Err(terr).Str("bookingId", data.Id.String()).Msg("Could not persist the pay token of a feature booking, releasing the seat instead of buying")
+				c.cleanupSeat(ctx, "pay token not persisted", ktmbTokens{userData, bookingData}, ktmbTokens{userData, bookingData})
+				c.payNotSent(ctx, data.Id, attemptID, fx.payToken)
+				return nil
+			}
 		}
 	}
 
@@ -311,13 +348,50 @@ func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingD
 	// don't log the passenger object (full name + passport number are PII)
 	c.logger.Info().Str("date", date).Str("time", t).Str("dir", direction).Msg("Buying for reserved booking")
 	var intent *payIntent
-	purchase, err := c.buyer.Buy(ctx, userData, bookingData, p, direction, date, t, BuyHooks{
+	hooks := BuyHooks{
 		BeforePay: func(hctx context.Context) error {
 			in, e := c.beginPayIntent(hctx, data.Id, direction, date, t, p, attemptID)
 			intent = in
 			return e
 		},
-	})
+	}
+	var ex []recoverExtra
+	if feature {
+		// pay fence: after the pay intent is durable and BEFORE KTMB Pay, ONE call to
+		// machine/paying. Pay only on a 2xx; anything else (or no answer) withdraws the
+		// intent and the buy aborts as a pre-payment failure, which reports pay-not-sent.
+		ex = []recoverExtra{{Feature: true, PayToken: fx.payToken}}
+		hooks = BuyHooks{
+			Feature: true,
+			BeforePay: func(hctx context.Context) error {
+				in, e := c.beginPayIntent(hctx, data.Id, direction, date, t, p, attemptID, ex...)
+				intent = in
+				if e != nil {
+					return e
+				}
+				if e := c.grantPayFence(hctx, data.Id, attemptID, fx.payToken); e != nil {
+					c.cleanPayIntent(hctx, intent, data.Id)
+					intent = nil
+					return e
+				}
+				return nil
+			},
+			AfterComplete: func(hctx context.Context, bookingNo, ticketNo string) error {
+				return c.recordEvidenceNow(hctx, data.Id, attemptID, fx, bookingNo, ticketNo, t, func(dctx context.Context) error {
+					qerr := c.queueEvidencePending(dctx, data.Id, direction, date, t, p, bookingNo, ticketNo, attemptID, fx)
+					if qerr == nil {
+						return nil
+					}
+					// the queue could not take it either: the pay intent itself carries the numbers
+					c.logger.Error().Ctx(dctx).Err(qerr).Str("bookingId", data.Id.String()).Msg("Feature queue could not take the ticket numbers, storing them in the pay intent")
+					pi, kerr := c.keepNumbersInIntent(dctx, intent, data.Id, direction, date, t, p, bookingNo, ticketNo, attemptID, fx)
+					intent = pi
+					return kerr
+				})
+			},
+		}
+	}
+	purchase, err := c.buyer.Buy(ctx, userData, bookingData, p, direction, date, t, hooks)
 	if err != nil {
 		var conflictErr *ConflictError
 		var purchasedErr *PurchasedError
@@ -329,6 +403,14 @@ func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingD
 			// transient failure that captured NO ticket (KTMB wallet cannot pay) —
 			// release the KTMB reservation, raise the wallet-low hold and put the
 			// booking back to Pending. Safe: no ticket exists. Never errors.
+			if feature {
+				// only the payEnabled dry-run fence reaches here for a feature row (any real Pay refusal is
+				// uncertain): no Pay was sent, so the row aborts with the same token
+				c.logger.Warn().Ctx(ctx).Err(err).Msg("Feature booking not paid (pay fence dry run), aborting the attempt")
+				c.cleanPayIntent(ctx, intent, data.Id)
+				c.abortFeature(ctx, "feature pay refused before Pay", data.Id, attemptID, fx, ktmbTokens{revertErr.UserData, revertErr.BookingData}, ktmbTokens{userData, bookingData})
+				return nil
+			}
 			c.logger.Warn().Ctx(ctx).Err(err).Str("date", date).Str("time", t).Str("dir", direction).Msg("Transient buy failure, reverting booking to Pending")
 			c.cleanPayIntent(ctx, intent, data.Id) // KTMB refused the Pay with a known answer: no money moved
 			c.markNoPay(ctx, data.Id.String(), attemptID)
@@ -340,7 +422,7 @@ func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingD
 			pctx, pcancel := detached(ctx, parkTimeout)
 			defer pcancel()
 			c.markNoPay(pctx, data.Id.String(), attemptID) // SetPassenger refused: Pay was never reached
-			return c.park(pctx, data.Id, direction, date, t, p, "", "", userData, bookingData, true, attemptID, false)
+			return c.park(pctx, data.Id, direction, date, t, p, "", "", userData, bookingData, true, attemptID, false, ex...)
 		case errors.As(err, &purchasedErr):
 			// the KTMB purchase went through — never release; park with the ticket
 			// identifiers so the recoverer can force-complete deterministically
@@ -348,8 +430,12 @@ func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingD
 			pctx, pcancel := detached(ctx, parkTimeout)
 			defer pcancel()
 			c.markBooked(pctx, data.Id.String(), attemptID, purchasedErr.BookingNo)
-			perr := c.park(pctx, data.Id, direction, date, t, p, purchasedErr.BookingNo, purchasedErr.TicketNo, userData, bookingData, false, attemptID, false)
-			if perr == nil {
+			parkEx := ex
+			if feature {
+				parkEx = []recoverExtra{{Feature: true, PayToken: fx.payToken, EvidencePending: !fx.evidenceOK && purchasedErr.BookingNo != "" && purchasedErr.TicketNo != ""}}
+			}
+			perr := c.park(pctx, data.Id, direction, date, t, p, purchasedErr.BookingNo, purchasedErr.TicketNo, userData, bookingData, false, attemptID, false, parkEx...)
+			if perr == nil && (!feature || fx.evidenceOK) {
 				c.finishPayIntent(pctx, intent, data.Id)
 			}
 			return perr
@@ -357,6 +443,13 @@ func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingD
 			// nothing was paid: release the seat (freshest tokens) on a context that
 			// survives SIGTERM, then recycle the booking Buying -> Pending
 			c.logger.Warn().Ctx(ctx).Err(err).Str("date", date).Str("time", t).Str("dir", direction).Msg("Failure before payment, releasing the seat and recycling the booking")
+			if feature {
+				// no Pay was sent: withdraw the intent (when the failing step left one), release
+				// the seat and tell zinc with the SAME token (it clears the fence if the grant landed)
+				c.cleanPayIntent(ctx, intent, data.Id)
+				c.abortFeature(ctx, "pre-payment failure", data.Id, attemptID, fx, prePayErr.Tokens, ktmbTokens{userData, bookingData})
+				return nil
+			}
 			c.markNoPay(ctx, data.Id.String(), attemptID)
 			c.cleanupSeat(ctx, "pre-payment failure", prePayErr.Tokens, ktmbTokens{userData, bookingData})
 			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), revertAttemptTimeout)
@@ -372,7 +465,7 @@ func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingD
 			pctx, pcancel := detached(ctx, parkTimeout)
 			defer pcancel()
 			c.markUncertain(pctx, data.Id.String(), attemptID)
-			perr := c.park(pctx, data.Id, direction, date, t, p, "", "", userData, bookingData, false, attemptID, true)
+			perr := c.park(pctx, data.Id, direction, date, t, p, "", "", userData, bookingData, false, attemptID, true, ex...)
 			if perr == nil {
 				c.finishPayIntent(pctx, intent, data.Id)
 			}
@@ -381,6 +474,10 @@ func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingD
 			c.logger.Error().Ctx(ctx).Err(err).Str("date", date).Str("time", t).Str("dir", direction).Msg("failed to buy")
 			return err
 		}
+	}
+
+	if feature {
+		return c.finishFeature(ctx, data.Id, direction, date, t, p, purchase, userData, bookingData, attemptID, fx, intent)
 	}
 
 	// evidence linking this KTMB booking to the card attempt, kept before reporting to zinc
@@ -405,17 +502,27 @@ func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingD
 
 // completeWithZinc reports a captured ticket to zinc, retrying with backoff:
 // the KTMB money is already spent, so this must not give up on a blip
-func (c *Client) completeWithZinc(ctx context.Context, id openapi_types.UUID, bookingNo, ticketNo string, ktmbAmount float32, ktmbCurrency string, pdf []byte, attemptID string) error {
-	return retryBackoffCtx(ctx, c.buyerCfg.CompleteRetries, func(attempt int) error {
-		err := c.completeOnce(ctx, id, bookingNo, ticketNo, ktmbAmount, ktmbCurrency, pdf, attemptID)
+func (c *Client) completeWithZinc(ctx context.Context, id openapi_types.UUID, bookingNo, ticketNo string, ktmbAmount float32, ktmbCurrency string, pdf []byte, attemptID string, ex ...completeExtra) error {
+	stale := false
+	err := retryBackoffCtx(ctx, c.buyerCfg.CompleteRetries, func(attempt int) error {
+		err := c.completeOnce(ctx, id, bookingNo, ticketNo, ktmbAmount, ktmbCurrency, pdf, attemptID, ex...)
+		if errors.Is(err, errCompleteStale) {
+			stale = true // a stale answer is final: retrying cannot change it
+			return nil
+		}
 		if err != nil {
 			c.logger.Error().Ctx(ctx).Err(err).Int("attempt", attempt).Msg("Failed to mark booking as complete")
 		}
 		return err
 	})
+	if err == nil && stale {
+		return errCompleteStale
+	}
+	return err
 }
 
-func (c *Client) completeOnce(ctx context.Context, id openapi_types.UUID, bookingNo, ticketNo string, ktmbAmount float32, ktmbCurrency string, pdf []byte, attemptID string) error {
+func (c *Client) completeOnce(ctx context.Context, id openapi_types.UUID, bookingNo, ticketNo string, ktmbAmount float32, ktmbCurrency string, pdf []byte, attemptID string, ex ...completeExtra) error {
+	feature := len(ex) > 0 && ex[0].Feature
 	fields := map[string]string{
 		"ktmbAmount":   strconv.FormatFloat(float64(ktmbAmount), 'f', -1, 32),
 		"ktmbCurrency": ktmbCurrency,
@@ -424,12 +531,24 @@ func (c *Client) completeOnce(ctx context.Context, id openapi_types.UUID, bookin
 	if attemptID != "" {
 		fields["attemptId"] = attemptID
 	}
+	if feature {
+		// a feature row's own complete carries the grant token and names the ticket's train
+		if ex[0].PayToken != "" {
+			fields["payToken"] = ex[0].PayToken
+		}
+		if ex[0].Train != "" {
+			fields["time"] = ex[0].Train
+		}
+	}
 	contentType, rr, err := CreateForm(map[string]io.Reader{
 		"file": bytes.NewReader(pdf),
 	}, fields)
 	if err != nil {
 		c.logger.Error().Ctx(ctx).Err(err).Msg("Failed to create form")
 		return err
+	}
+	if feature {
+		ctx = zinc.Strict(ctx) // a feature row's completion is never taken from a redirect target
 	}
 	completed, err := c.zinc.PostApiVVersionBookingMachineCompleteIdWithBody(ctx, "1.0", id, &zinc.PostApiVVersionBookingCompleteIdParams{
 		BookingNo: &bookingNo,
@@ -442,6 +561,9 @@ func (c *Client) completeOnce(ctx context.Context, id openapi_types.UUID, bookin
 
 	if completed.StatusCode != 200 {
 		body, _ := io.ReadAll(completed.Body)
+		if feature && zinc.IsStale(completed.StatusCode, body) {
+			return errCompleteStale // NOT success for a feature row (§4.4)
+		}
 		if zinc.IsStaleAttempt(completed.StatusCode, body) {
 			// a newer attempt owns the booking; completing would capture the wrong authorisation
 			c.logger.Warn().Ctx(ctx).Str("bookingId", id.String()).Msg("Complete refused: stale payment attempt, not retrying")
@@ -567,12 +689,12 @@ func (c *Client) markWalletLow(ctx context.Context) {
 // Recovering (the recoverer drives the transition itself if this fails), then
 // optionally releases the KTMB reservation (never when the purchase succeeded).
 func (c *Client) park(ctx context.Context, id openapi_types.UUID, direction, date, t string, p Passenger,
-	bookingNo, ticketNo, userData, bookingData string, release bool, attemptID string, uncertain bool) error {
+	bookingNo, ticketNo, userData, bookingData string, release bool, attemptID string, uncertain bool, ex ...recoverExtra) error {
 	if c.durableHook != nil {
 		c.durableHook()
 	}
 
-	dto := c.recoverRecord(id, direction, date, t, p, bookingNo, ticketNo, attemptID, uncertain, c.now())
+	dto := c.recoverRecord(id, direction, date, t, p, bookingNo, ticketNo, attemptID, uncertain, c.now(), ex...)
 	enc, err := c.recoverEncr.EncryptAny(dto)
 	if err != nil {
 		c.logger.Error().Ctx(ctx).Err(err).Msg("Failed to encrypt recover dto")
@@ -580,9 +702,9 @@ func (c *Client) park(ctx context.Context, id openapi_types.UUID, direction, dat
 	}
 
 	tracer := otel.Tracer(c.psm)
-	if err = c.pushRecover(ctx, tracer, enc); err != nil {
+	if err = c.routeRecover(ctx, tracer, enc, dto); err != nil {
 		// nothing more we can do — the money record could not be durably stored
-		c.logger.Error().Ctx(ctx).Err(err).Str("bookingId", id.String()).Str("bookingNo", bookingNo).Str("ticketNo", ticketNo).Str("queue", c.recovererCfg.QueueName).Msg("Failed to push recover dto after retries")
+		c.logger.Error().Ctx(ctx).Err(err).Str("bookingId", id.String()).Str("bookingNo", bookingNo).Str("ticketNo", ticketNo).Str("queue", c.recovererCfg.QueueName).Bool("feature", dto.Feature).Msg("Failed to push recover dto after retries")
 		return err
 	}
 	c.logger.Info().Ctx(ctx).Str("bookingId", id.String()).Str("queue", c.recovererCfg.QueueName).Msg("Booking recovery record queued")

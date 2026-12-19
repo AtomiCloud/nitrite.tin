@@ -36,7 +36,7 @@ func (c *Client) payIntentQueue() string { return payintent.DefaultQueue }
 // recoverRecord is the recovery record of a booking: what park queues, and what
 // a pay intent promotes when the buyer never got to park
 func (c *Client) recoverRecord(id openapi_types.UUID, direction, date, t string, p Passenger,
-	bookingNo, ticketNo, attemptID string, uncertain bool, uncertainAt time.Time) lib.RecoverDto {
+	bookingNo, ticketNo, attemptID string, uncertain bool, uncertainAt time.Time, ex ...recoverExtra) lib.RecoverDto {
 	dto := lib.RecoverDto{
 		BookingId:      id.String(),
 		Direction:      direction,
@@ -55,6 +55,7 @@ func (c *Client) recoverRecord(id openapi_types.UUID, direction, date, t string,
 	if uncertain {
 		dto.UncertainAt = uncertainAt.UTC().Format(time.RFC3339)
 	}
+	extraOf(ex).apply(&dto)
 	return dto
 }
 
@@ -63,7 +64,7 @@ func (c *Client) recoverRecord(id openapi_types.UUID, direction, date, t string,
 // then drop the seat guard so a drain can never cancel a seat that is being paid
 // for. Either failing aborts the Pay (the caller releases the seat); a failed
 // guard drop also withdraws the intent. With no durable store it is a no-op.
-func (c *Client) beginPayIntent(ctx context.Context, id openapi_types.UUID, direction, date, t string, p Passenger, attemptID string) (*payIntent, error) {
+func (c *Client) beginPayIntent(ctx context.Context, id openapi_types.UUID, direction, date, t string, p Passenger, attemptID string, ex ...recoverExtra) (*payIntent, error) {
 	if !c.payIntentsEnabled() {
 		return nil, nil
 	}
@@ -71,7 +72,7 @@ func (c *Client) beginPayIntent(ctx context.Context, id openapi_types.UUID, dire
 		return nil, err
 	}
 	at := c.now()
-	enc, err := c.recoverEncr.EncryptAny(c.recoverRecord(id, direction, date, t, p, "", "", attemptID, true, at))
+	enc, err := c.recoverEncr.EncryptAny(c.recoverRecord(id, direction, date, t, p, "", "", attemptID, true, at, ex...))
 	if err != nil {
 		return nil, err
 	}
@@ -141,7 +142,23 @@ func (c *Client) drainPayIntents(ctx context.Context) {
 			_ = payintent.Done(ctx, rdb, c.payIntentQueue(), member)
 			continue
 		}
-		if e = c.pushRecover(ctx, tracer, member); e != nil {
+		if dto.Feature {
+			// check-and-enqueue is one atomic step: an item already queued or claimed for this
+			// booking+attempt wins and the intent defers (it is retried after its lease)
+			q := c.featureQueue()
+			if q == nil {
+				continue
+			}
+			added, e := q.EnqueueIfAbsent(ctx, dto.BookingId, dto.AttemptId, member)
+			if e != nil {
+				c.logger.Error().Err(e).Str("bookingId", dto.BookingId).Msg("Could not promote the pay intent, it is retried after its lease")
+				continue
+			}
+			if !added {
+				c.logger.Info().Str("bookingId", dto.BookingId).Msg("Pay intent deferred to the queued feature recover item")
+				continue
+			}
+		} else if e = c.routeRecover(ctx, tracer, member, dto); e != nil {
 			c.logger.Error().Err(e).Str("bookingId", dto.BookingId).Msg("Could not promote the pay intent, it is retried after its lease")
 			continue
 		}

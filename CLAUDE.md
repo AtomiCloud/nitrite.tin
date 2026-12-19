@@ -149,6 +149,7 @@ Operational / utility subcommands:
   (config keys `auth.logto.*`). Zinc reads the `roles` claim; the M2M app needs the `tin` role. `RequestEditor()` injects
   a Bearer header on outbound HTTP. Empty `CLIENT_ID` or `CLIENT_SECRET` selects `auth.DisabledProvider`
   (no Logto call; zinc-dependent commands idle, see `cmds/auth_idle.go`).
+- **Multi-slot booking** — `buyer.slotAware` (default false) turns on tin's half of nitrite.zinc `docs/plans/multi-slot-booking.md`: slot-aware claims, the `machine/paying` pay fence before KTMB Pay, and the leased `recover-feature` queue (`lib/featureq`). See [`docs/contributor/buyer/features/multi-slot.mdx`](docs/contributor/buyer/features/multi-slot.mdx). `lib/zinc/multislot.go` is HAND-ADDED SDK code.
 - **lib/ktmb** — Hand-written HTTP client for the KTMB API (login, search, trip, reserve,
   book, pay, ticket). Supports a proxy pool (random pick from a `;`-separated list).
 - **lib/zinc** — **Generated** `oapi-codegen` client for `zinc`'s OpenAPI spec

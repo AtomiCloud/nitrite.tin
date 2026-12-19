@@ -42,6 +42,19 @@ type HttpClient[T any, Y any] struct {
 	Header map[string]string
 	logger *zerolog.Logger
 	client *http.Client
+	// noRedirect: a 3xx is an error and is never followed (a followed 307/308 would replay the body)
+	noRedirect bool
+}
+
+// WithoutRedirects returns the client with redirects switched off: a 3xx answer is returned as an
+// HttpStatusError instead of being followed, so a money-moving POST (Pay) is never replayed at
+// another URL. The shared client is not modified.
+func (k HttpClient[T, Y]) WithoutRedirects() HttpClient[T, Y] {
+	c := *k.client
+	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	k.client = &c
+	k.noRedirect = true
+	return k
 }
 
 func NewHttp[T any, Y any](c HttpConfig) HttpClient[T, Y] {
@@ -219,6 +232,11 @@ func (k HttpClient[T, Y]) SendWithContext(ctx context.Context, method string, pa
 		return y, err
 	}
 	defer res.Body.Close()
+
+	if k.noRedirect && res.StatusCode >= 300 && res.StatusCode < 400 {
+		k.logger.Error().Int("status", res.StatusCode).Msg("Redirect refused")
+		return y, &HttpStatusError{StatusCode: res.StatusCode}
+	}
 
 	resp, err := io.ReadAll(res.Body)
 	if err != nil {

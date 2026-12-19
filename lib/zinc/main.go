@@ -80,6 +80,20 @@ type BookingPrincipalRes struct {
 	// PaymentAttemptUncertainAt is when the attempt's outcome became uncertain
 	// (GET Booking/machine/booking/{id} only; zinc PR 18 contract).
 	PaymentAttemptUncertainAt *time.Time `json:"paymentAttemptUncertainAt,omitempty"`
+	// HAND-ADDED for multi-slot booking (nitrite.zinc docs/plans/multi-slot-booking.md
+	// §4.2 / §5): the fields below are present for FEATURE rows only (a booking with
+	// slotOptions or a party); ordinary rows omit all of them. Regenerate with
+	// `pls sdk:gen` once a zinc carrying the feature is up.
+	//
+	// SlotOptions is every time the customer accepts, in their order.
+	SlotOptions *[]string `json:"slotOptions,omitempty"`
+	// PartyId links the passengers of one submit that must share a train.
+	PartyId *openapi_types.UUID `json:"partyId,omitempty"`
+	// AcceptedTimes is the effective options (the party pin, else SlotOptions).
+	AcceptedTimes *[]string `json:"acceptedTimes,omitempty"`
+	// PayStartedAt is set once the pay fence was granted for the current attempt
+	// (on every machine read, in every status).
+	PayStartedAt *time.Time `json:"payStartedAt,omitempty"`
 }
 
 // BookingRes defines model for BookingRes.

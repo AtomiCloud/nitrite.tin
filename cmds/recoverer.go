@@ -48,6 +48,7 @@ func (state *State) buildRecoverer(ctx context.Context) (*recoverer.Client, *zin
 
 	client := recoverer.New(k, &s, &stateRedis, &streamRedis, zClient, recoverEncr, state.OtelConfigurator,
 		state.Logger, state.Config.Recoverer, state.Config.Enricher, state.Psm, state.Location)
+	client.SetSlotAware(state.Config.Buyer.SlotAware)
 	return client, zClient, nil
 }
 

@@ -99,6 +99,11 @@ type BuyerConfig struct {
 	// PassOfferedIds sends the already-offered booking ids to GET reserve as
 	// repeated exclude=<id> params (zinc PR 18). Keep on once zinc ships it.
 	PassOfferedIds bool
+	// SlotAware turns on multi-slot booking support (docs/plans/multi-slot-booking.md
+	// in nitrite.zinc). Default false = today's calls byte for byte. When true tin still
+	// stays in old behaviour (feature rows released) until zinc's
+	// GET Booking/machine/capabilities reports multiSlot AND payFence.
+	SlotAware bool
 }
 
 // Terminator Config
@@ -148,6 +153,17 @@ type RecovererConfig struct {
 	// parks the booking as RequireManualIntervention; any other error is
 	// treated as transient and retried next sweep. An empty list never parks.
 	RepairNotFoundPatterns []string
+	// FeatureQueueName is the base name of the leased queue for multi-slot / party
+	// ("feature") recover items (docs/plans/multi-slot-booking.md §5). Empty =
+	// recover-feature.
+	FeatureQueueName string
+	// FeatureMaxAttempts is the retry budget of one feature recover item (failed
+	// passes and reclaimed dead claims) before it is dead-lettered with an alert.
+	// 0 = MaxAttempts.
+	FeatureMaxAttempts int
+	// FeatureLeaseSeconds is how long a worker's claim on a feature item lasts
+	// between heartbeats; an expired claim is reclaimed. 0 = 120.
+	FeatureLeaseSeconds int
 }
 
 // Withdrawer Config
