@@ -97,7 +97,17 @@ func (c *Client) processInto(ctx context.Context, dto lib.RecoverDto, out *lib.R
 	// feature identity is carried from EVERY source: the machine read, the admin read, the item, and
 	// the buyer's own attempt record (only a feature row ever has a pay token). A reconstructed item
 	// whose machine read fails is never handled by the legacy recycle / duplicate path.
-	feature := (mb != nil && zinc.IsFeatureRow(*mb)) || zinc.IsFeatureRow(booking.Principal) || dto.Feature || c.attemptToken(ctx, dto) != ""
+	feature := (mb != nil && zinc.IsFeatureRow(*mb)) || zinc.IsFeatureRow(booking.Principal) || dto.Feature
+	if !feature {
+		rec, ok, rerr := c.attemptRecord(ctx, dto)
+		switch {
+		case rerr != nil && mb == nil:
+			// neither zinc nor Redis can say what this row is: never guess ordinary
+			return fmt.Errorf("could not tell whether the booking is a feature row (machine read and attempt record failed), retrying: %w", rerr)
+		case rerr == nil && ok && rec.PayToken != "":
+			feature = true
+		}
+	}
 	if feature && mb == nil {
 		return fmt.Errorf("feature recover item: the machine booking could not be read, retrying")
 	}

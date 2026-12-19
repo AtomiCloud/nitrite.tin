@@ -8,6 +8,7 @@ import (
 	"github.com/AtomiCloud/nitrite.tin/lib/safelog"
 	"io"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/AtomiCloud/nitrite.tin/lib"
@@ -60,6 +61,10 @@ type Client struct {
 	// bookings carry a feature item before it runs. Off = a feature-index failure never blocks the
 	// ordinary expiry.
 	slotAware bool
+	// pendingFeature holds items whose requeue failed EVERYWHERE (queue and outbox share Redis): kept in
+	// memory with what their pass discovered and retried on the next tick
+	pendingMu      sync.Mutex
+	pendingFeature map[string]lib.RecoverDto
 	// failPersist makes every feature item payload update fail (tests only)
 	failPersist bool
 	// featureQ overrides the feature recover queue (tests only); nil = built from stateRedis
@@ -279,6 +284,9 @@ func (c *Client) Sweep(ctx context.Context, skip map[string]bool) error {
 	c.logger.Info().Ctx(ctx).Int("count", len(bookings)).Msg("Sweeping recovering bookings")
 	for _, b := range bookings {
 		dto := ReconstructDto(b)
+		if p, ok := c.pendingFor(dto); ok {
+			dto = p // a failed requeue's enriched item, not a bare reconstruction
+		}
 		if dto.BookingId == "" || skip[dto.BookingId] || queued[dto.BookingId] || c.featureQueued(ctx, dto) {
 			continue
 		}
@@ -522,5 +530,38 @@ func (c *Client) requeueFeatureDurably(ctx context.Context, dto lib.RecoverDto) 
 			}
 		}
 	}
-	c.logger.Error().Ctx(ctx).Err(err).Str("alert", "feature_requeue_failed").Str("bookingId", dto.BookingId).Msg("ALERT: failed to requeue the feature recover item anywhere; it stays Recovering in zinc for the next sweep")
+	c.logger.Error().Ctx(ctx).Err(err).Str("alert", "feature_requeue_failed").Str("bookingId", dto.BookingId).Msg("ALERT: failed to requeue the feature recover item anywhere; keeping it in memory and retrying on the next tick")
+	c.pendingMu.Lock()
+	if c.pendingFeature == nil {
+		c.pendingFeature = map[string]lib.RecoverDto{}
+	}
+	c.pendingFeature[dto.BookingId+"|"+dto.AttemptId] = dto
+	c.pendingMu.Unlock()
+}
+
+// flushPendingFeature retries the items whose requeue failed everywhere (called every drain and sweep)
+func (c *Client) flushPendingFeature(ctx context.Context) {
+	c.pendingMu.Lock()
+	items := make(map[string]lib.RecoverDto, len(c.pendingFeature))
+	for k, v := range c.pendingFeature {
+		items[k] = v
+	}
+	c.pendingMu.Unlock()
+	for k, dto := range items {
+		if err := c.enqueueFeature(ctx, dto); err != nil {
+			continue // still failing: stays in memory
+		}
+		c.pendingMu.Lock()
+		delete(c.pendingFeature, k)
+		c.pendingMu.Unlock()
+	}
+}
+
+// pendingFor returns the in-memory item of a booking whose requeue failed (the sweep uses it instead
+// of a bare reconstruction, so what the failed pass discovered is not lost)
+func (c *Client) pendingFor(dto lib.RecoverDto) (lib.RecoverDto, bool) {
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
+	p, ok := c.pendingFeature[dto.BookingId+"|"+dto.AttemptId]
+	return p, ok
 }

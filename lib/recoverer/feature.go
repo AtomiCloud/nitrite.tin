@@ -283,20 +283,30 @@ func (c *Client) processFenced(ctx context.Context, l zerolog.Logger, dto lib.Re
 
 	// a ticket whose ownership is positive: the buyer's own booking-number link for THIS
 	// attempt, together with the attempt's grant token
+	// the attempt record is read ONCE and a read ERROR is never "no token / no link": the candidate stays
+	// unclassified and the pass is retried (only a clean absence means there is no link)
+	rec, recOK, rerr := c.attemptRecord(ctx, dto)
+	if rerr != nil {
+		c.noteDiscovered(ctx, dto, train, matches[0].BookingNo, matches[0].TicketNo)
+		return fmt.Errorf("could not read the attempt record, retrying with the candidate intact: %w", rerr)
+	}
 	token := dto.PayToken
-	if token == "" {
-		token = c.attemptToken(ctx, dto)
+	if token == "" && recOK {
+		token = rec.PayToken
+	}
+	linked := func(ktmbBookingNo string) bool {
+		return token != "" && recOK && dto.AttemptId != "" && rec.KtmbBookingNo != "" && rec.KtmbBookingNo == ktmbBookingNo
 	}
 	// the candidates linked to THIS attempt are evaluated FIRST, so an unrelated (cancelled, foreign)
 	// ticket can never mask the live one that is ours
 	ordered := make([]foundTicket, 0, len(matches))
 	for _, m := range matches {
-		if token != "" && c.attemptLinked(ctx, dto, m.BookingNo) {
+		if linked(m.BookingNo) {
 			ordered = append(ordered, m)
 		}
 	}
 	for _, m := range matches {
-		if !(token != "" && c.attemptLinked(ctx, dto, m.BookingNo)) {
+		if !linked(m.BookingNo) {
 			ordered = append(ordered, m)
 		}
 	}
@@ -308,7 +318,7 @@ func (c *Client) processFenced(ctx context.Context, l zerolog.Logger, dto lib.Re
 		return serr
 	}
 	for _, m := range ordered {
-		if !(token != "" && c.attemptLinked(ctx, dto, m.BookingNo)) {
+		if !linked(m.BookingNo) {
 			continue
 		}
 		if holder := holderOf(slot, dto.BookingId, m.BookingNo); holder != nil {
@@ -333,6 +343,12 @@ func (c *Client) processFenced(ctx context.Context, l zerolog.Logger, dto lib.Re
 		}
 		return c.completeBooking(ctx, dto.BookingId, m.BookingNo, m.TicketNo, dto.AttemptId, pdf, train)
 	}
+	if scanErr != nil {
+		// the matches may be incomplete (the page holding THIS attempt's live ticket may be missing):
+		// never park on foreign evidence from an incomplete scan, retry with the candidate intact
+		l.Warn().Err(scanErr).Msg("Fenced feature booking scan was partial, retrying before deciding")
+		return scanErr
+	}
 	for _, m := range ordered {
 		if holder := holderOf(slot, dto.BookingId, m.BookingNo); holder != nil {
 			l.Error().Str("ktmbBookingNo", m.BookingNo).Str("holderId", holder.Id.String()).
@@ -340,11 +356,6 @@ func (c *Client) processFenced(ctx context.Context, l zerolog.Logger, dto lib.Re
 			dto = c.persistDiscovered(ctx, dto, train, m.BookingNo, m.TicketNo, "", zinc.EvidenceObserved)
 			return c.observeAndPark(ctx, dto, train, m.BookingNo, m.TicketNo)
 		}
-	}
-	if scanErr != nil {
-		// matches may be incomplete: acting on a partial view is only safe for parking
-		l.Warn().Err(scanErr).Msg("Fenced feature booking scan was partial, retrying before deciding")
-		return scanErr
 	}
 	l.Error().Msg("A ticket for this passenger and train exists but nothing ties it to this attempt: recording it as observed and parking for manual intervention")
 	dto = c.persistDiscovered(ctx, dto, train, ordered[0].BookingNo, ordered[0].TicketNo, "", zinc.EvidenceObserved)
@@ -360,21 +371,19 @@ func (c *Client) observeAndPark(ctx context.Context, dto lib.RecoverDto, train, 
 	return c.parkItem(ctx, dto, "Recovering")
 }
 
-// attemptLinked: the buyer's own record ties this KTMB booking number to the attempt
-func (c *Client) attemptLinked(ctx context.Context, dto lib.RecoverDto, ktmbBookingNo string) bool {
+// attemptRecord is the buyer's own record of the attempt. ok=false with a nil error is a CLEAN absence;
+// an error is a failed read and must never be taken for "no token / no link".
+func (c *Client) attemptRecord(ctx context.Context, dto lib.RecoverDto) (attempt.Record, bool, error) {
 	if dto.AttemptId == "" || c.stateRedis == nil || c.stateRedis.Client == nil {
-		return false
+		return attempt.Record{}, false, nil
 	}
-	rec, ok, err := attempt.Get(ctx, c.stateRedis.Client, dto.BookingId, dto.AttemptId)
-	return err == nil && ok && rec.KtmbBookingNo != "" && rec.KtmbBookingNo == ktmbBookingNo
+	return attempt.Get(ctx, c.stateRedis.Client, dto.BookingId, dto.AttemptId)
 }
 
-// attemptToken is the attempt's grant token as the buyer persisted it
+// attemptToken is the attempt's grant token as the buyer persisted it ("" when absent or unreadable;
+// only used where an error may safely read as absent)
 func (c *Client) attemptToken(ctx context.Context, dto lib.RecoverDto) string {
-	if dto.AttemptId == "" || c.stateRedis == nil || c.stateRedis.Client == nil {
-		return ""
-	}
-	rec, ok, err := attempt.Get(ctx, c.stateRedis.Client, dto.BookingId, dto.AttemptId)
+	rec, ok, err := c.attemptRecord(ctx, dto)
 	if err != nil || !ok {
 		return ""
 	}
@@ -419,6 +428,7 @@ func (c *Client) enqueueFeature(ctx context.Context, dto lib.RecoverDto) error {
 // it touched so the sweep leaves them alone this cycle.
 func (c *Client) DrainFeature(ctx context.Context) (map[string]bool, error) {
 	handled := map[string]bool{}
+	c.flushPendingFeature(ctx)
 	q := c.featureQueue()
 	if q == nil {
 		return handled, nil

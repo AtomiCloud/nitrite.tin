@@ -1473,3 +1473,90 @@ func TestFailedFeatureEnqueueFallsBackToTheOutbox(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 }
+
+// ---------------------------------------------------------------- round 7
+
+func linkedLiveEnv(t *testing.T) (*fenv, *fstub) {
+	s := fencedStub()
+	e := newFenv(t, s)
+	_ = attempt.MarkBooked(context.Background(), e.rc, testBookingId, featAttempt, "KB1")
+	_ = attempt.MarkPayToken(context.Background(), e.rc, testBookingId, featAttempt, "tok-9")
+	e.c.scanFn = func(context.Context, time.Time, string, string) ([]foundTicket, error) {
+		return []foundTicket{{BookingNo: "KB1", TicketNo: "KT1"}}, nil
+	}
+	return e, s
+}
+
+// a transient Redis READ error is not "no token / no link": nothing is classified, the pass retries, and
+// the next pass (Redis back) completes with verified evidence
+func TestRedisReadErrorNeverClassifiesALiveLinkedTicketAsObserved(t *testing.T) {
+	e, s := linkedLiveEnv(t)
+	// the attempt hash cannot be read (WRONGTYPE), then it is restored
+	e.rc.Del(context.Background(), "attempt:"+testBookingId)
+	e.rc.Set(context.Background(), "attempt:"+testBookingId, "broken", 0)
+	if _, err := e.c.processItem(context.Background(), featDto()); err == nil {
+		t.Fatal("a failed read must retry")
+	}
+	if len(s.evPosts) != 0 || len(s.parked) != 0 || len(s.forms) != 0 {
+		t.Fatalf("nothing may be classified or written on a read error: ev=%+v parked=%v forms=%v", s.evPosts, s.parked, s.forms)
+	}
+	e.rc.Del(context.Background(), "attempt:"+testBookingId)
+	_ = attempt.MarkBooked(context.Background(), e.rc, testBookingId, featAttempt, "KB1")
+	_ = attempt.MarkPayToken(context.Background(), e.rc, testBookingId, featAttempt, "tok-9")
+	if _, err := e.c.processItem(context.Background(), featDto()); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.forms) != 1 || len(s.evPosts) != 1 || s.evPosts[0].Kind != zinc.EvidenceVerified {
+		t.Fatalf("verified completion after the retry: %+v %v", s.evPosts, s.forms)
+	}
+}
+
+// a PARTIAL scan that surfaced only a foreign ticket never parks: retry (the page with this attempt's live
+// ticket may be missing)
+func TestPartialScanNeverParksOnForeignEvidence(t *testing.T) {
+	s := fencedStub()
+	other := "Completed"
+	bx := "KBX"
+	s.slot = []zinc.BookingPrincipalRes{{Id: *uuidOf(t, "99999999-2222-4333-8444-555555555555"), Status: &other, BookingNo: &bx}}
+	e := newFenv(t, s)
+	_ = attempt.MarkBooked(context.Background(), e.rc, testBookingId, featAttempt, "KB1")
+	_ = attempt.MarkPayToken(context.Background(), e.rc, testBookingId, featAttempt, "tok-9")
+	e.c.scanFn = func(context.Context, time.Time, string, string) ([]foundTicket, error) {
+		return []foundTicket{{BookingNo: "KBX", TicketNo: "KTX"}}, errors.New("page 2 failed")
+	}
+	if _, err := e.c.processItem(context.Background(), featDto()); err == nil {
+		t.Fatal("an incomplete scan must retry")
+	}
+	if len(s.evPosts) != 0 || len(s.parked) != 0 {
+		t.Fatalf("no evidence, no park on an incomplete scan: %+v %v", s.evPosts, s.parked)
+	}
+}
+
+// both the feature queue and the outbox fail: the enriched item is kept in memory and retried next tick
+func TestFailedRequeueEverywhereIsKeptInMemoryAndRetried(t *testing.T) {
+	s := fencedStub()
+	e := newFenv(t, s)
+	e.rc.Set(context.Background(), "recover-feature", "x", 0)
+	e.rc.Set(context.Background(), payintent.DefaultQueue, "x", 0)
+	dto := featDto()
+	dto.BookingNo, dto.TicketNo, dto.EvidenceKind = "KB1", "KT1", zinc.EvidenceCandidate
+	e.c.requeueItem(context.Background(), dto, false)
+	if _, ok := e.c.pendingFor(dto); !ok {
+		t.Fatal("the enriched item must be kept in memory")
+	}
+	// the sweep uses it instead of a bare reconstruction
+	p, _ := e.c.pendingFor(lib.RecoverDto{BookingId: testBookingId, AttemptId: featAttempt})
+	if p.BookingNo != "KB1" {
+		t.Fatalf("%+v", p)
+	}
+	// Redis recovers: the next tick moves it onto the feature queue
+	e.rc.Del(context.Background(), "recover-feature")
+	e.rc.Del(context.Background(), payintent.DefaultQueue)
+	e.c.flushPendingFeature(context.Background())
+	if has, _ := e.c.featureQueue().Has(context.Background(), testBookingId, featAttempt); !has {
+		t.Fatal("flushed onto the queue")
+	}
+	if _, ok := e.c.pendingFor(dto); ok {
+		t.Fatal("no longer pending")
+	}
+}
