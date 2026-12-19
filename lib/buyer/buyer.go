@@ -197,11 +197,21 @@ func (c *Buyer) Buy(ctx context.Context, userData, bookingData string, p Passeng
 		return PurchaseResult{}, &UncertainError{Stage: "complete", Cause: e}
 	}
 
+	// the numbers exist in memory only until something durable holds them: a feature row's hook
+	// writes the verified evidence (or a durable recover item) BEFORE the sleep and the print
+	bookingNo, ticketNo, idErr := ticketIdsOf(complete.Data)
+	if idErr == nil {
+		for _, h := range hooks {
+			if h.AfterComplete != nil {
+				h.AfterComplete(ctx, bookingNo, ticketNo)
+			}
+		}
+	}
+
 	c.logger.Info().Int("sleepDuration", c.sleepBuffer).Msg("Purchase flow completed. Sleeping to prevent overloading...")
 	time.Sleep(sd)
 	c.logger.Info().Int("sleepDuration", c.sleepBuffer).Msg("Sleep Complete. Printing Ticket...")
 
-	bookingNo, ticketNo, idErr := ticketIdsOf(complete.Data)
 	if idErr != nil {
 		// Complete reported success, so the payment IS captured — a malformed
 		// response shape must park the booking (with whatever identifiers we
@@ -210,12 +220,6 @@ func (c *Buyer) Buy(ctx context.Context, userData, bookingData string, p Passeng
 		e := &PurchasedError{BookingNo: bookingNo, TicketNo: ticketNo, Cause: idErr}
 		c.logger.Error().Err(idErr).Str("bookingNo", bookingNo).Msg("Purchase succeeded but complete response is malformed, parking for recovery")
 		return PurchaseResult{}, e
-	}
-
-	for _, h := range hooks {
-		if h.AfterComplete != nil {
-			h.AfterComplete(ctx, bookingNo, ticketNo)
-		}
 	}
 
 	ticket, err := c.ktmb.PrintTicketContext(ctx, complete.Data.UserData, bookingNo, ticketNo)

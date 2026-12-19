@@ -41,6 +41,9 @@ func (c *Client) doMachine(ctx context.Context, req *http.Request, err error, re
 	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
 		return nil, err
 	}
+	if isStrict(ctx) {
+		return c.doStrict(req)
+	}
 	return c.Client.Do(req)
 }
 

@@ -22,7 +22,10 @@ const capabilitiesRefresh = 5 * time.Minute
 // (flag off, no answer, an error, an old zinc without the route) is OFF: tin acts as
 // old tin and releases the seat of any feature row. There is no 404 fallback to "on".
 type slotMode struct {
-	mu        sync.Mutex
+	mu sync.Mutex
+	// refreshMu serialises probes end to end: an earlier probe's answer can never overwrite a
+	// later probe's result
+	refreshMu sync.Mutex
 	on        bool
 	checkedAt time.Time
 	known     bool
@@ -46,6 +49,8 @@ func (c *Client) slotAwareOn(ctx context.Context) bool {
 
 // refreshCapabilities reads the capabilities once and stores the mode; fail closed.
 func (c *Client) refreshCapabilities(ctx context.Context) bool {
+	c.slot.refreshMu.Lock()
+	defer c.slot.refreshMu.Unlock()
 	on := c.readCapabilities(ctx)
 	c.slot.mu.Lock()
 	was := c.slot.on && c.slot.known

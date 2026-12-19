@@ -18,6 +18,8 @@ import (
 	"net/url"
 	"strings"
 
+	"time"
+
 	openapi_types "github.com/deepmap/oapi-codegen/pkg/types"
 )
 
@@ -151,6 +153,7 @@ func (c *Client) machineURL(version string, segments ...string) (string, error) 
 }
 
 func (c *Client) machineDo(ctx context.Context, method, target string, body io.Reader, eds []RequestEditorFn) (*http.Response, error) {
+	ctx = Strict(ctx)
 	req, err := http.NewRequest(method, target, body)
 	if err != nil {
 		return nil, err
@@ -235,4 +238,60 @@ func IsStale(status int, body []byte) bool {
 		return true
 	}
 	return status == http.StatusConflict && ProblemCode(body) == "stale"
+}
+
+type strictKey struct{}
+
+// Strict marks a context so the zinc machine call made with it never follows a redirect: the
+// answer a feature row's money steps act on (paying, pay-not-sent, attempt-evidence, complete)
+// must come from the URL that was called, never from a redirect target.
+func Strict(ctx context.Context) context.Context { return context.WithValue(ctx, strictKey{}, true) }
+
+func isStrict(ctx context.Context) bool { v, _ := ctx.Value(strictKey{}).(bool); return v }
+
+func (c *Client) doStrict(req *http.Request) (*http.Response, error) {
+	doer := c.Client
+	if hc, ok := c.Client.(*http.Client); ok {
+		clone := *hc // shares the transport; the shared client is not modified
+		clone.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		doer = &clone
+	}
+	resp, err := doer.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 ||
+		(resp.Request != nil && (resp.Request.Method != req.Method || resp.Request.URL.String() != req.URL.String())) {
+		status := resp.StatusCode
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("zinc answered a redirect (status %d): refused", status)
+	}
+	return resp, nil
+}
+
+// PayFenceGrant is the answer of a granted machine/paying call
+type PayFenceGrant struct {
+	AttemptId    string     `json:"attemptId"`
+	PayToken     string     `json:"payToken"`
+	PayStartedAt *time.Time `json:"payStartedAt"`
+}
+
+// ValidateGrant checks a 2xx paying answer is a real grant for this attempt and token: it must
+// carry payStartedAt, and attemptId / payToken, when echoed, must be the ones asked for. A
+// generic 200 with no payStartedAt (a proxy, a redirect target, a stub) is not a grant.
+func ValidateGrant(body []byte, attemptId, payToken string) error {
+	var g PayFenceGrant
+	if err := json.Unmarshal(body, &g); err != nil {
+		return fmt.Errorf("unreadable pay fence answer: %w", err)
+	}
+	if g.PayStartedAt == nil || g.PayStartedAt.IsZero() {
+		return fmt.Errorf("pay fence answer carries no payStartedAt")
+	}
+	if g.AttemptId != "" && !strings.EqualFold(g.AttemptId, attemptId) {
+		return fmt.Errorf("pay fence answer is for another attempt")
+	}
+	if g.PayToken != "" && g.PayToken != payToken {
+		return fmt.Errorf("pay fence answer echoes another token")
+	}
+	return nil
 }

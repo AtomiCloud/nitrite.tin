@@ -323,8 +323,10 @@ func (c *Client) featureQueued(ctx context.Context, dto lib.RecoverDto) bool {
 	}
 	has, err := q.Has(ctx, dto.BookingId, dto.AttemptId)
 	if err != nil {
-		c.logger.Warn().Ctx(ctx).Err(err).Str("bookingId", dto.BookingId).Msg("Could not check the feature queue, the sweep defers this booking")
-		return true
+		// not deferring is safe: the fenced rules only complete with evidence or park, and a strong
+		// item that surfaces later records its numbers as late proof. It keeps ordinary rows moving.
+		c.logger.Warn().Ctx(ctx).Err(err).Str("bookingId", dto.BookingId).Msg("Could not check the feature queue, the sweep does not defer this booking")
+		return false
 	}
 	return has
 }
@@ -389,7 +391,11 @@ func (c *Client) alertDeadLetter(ctx context.Context, it featureq.Item, why stri
 // workFeatureItem processes one claimed item under a heartbeat, then acks or nacks it
 func (c *Client) workFeatureItem(ctx context.Context, q *featureq.Queue, it *featureq.Item, budget int) {
 	lease := c.featureLease()
-	hbCtx, stop := context.WithCancel(ctx)
+	// processing runs on the LEASE context: losing the lease (reclaimed by another worker) cancels it,
+	// so an old and a new owner never act in zinc at the same time
+	leaseCtx, cancelLease := context.WithCancel(ctx)
+	defer cancelLease()
+	hbCtx, stop := context.WithCancel(leaseCtx)
 	defer stop()
 	go func() {
 		every := lease / 3
@@ -405,7 +411,8 @@ func (c *Client) workFeatureItem(ctx context.Context, q *featureq.Queue, it *fea
 			case <-t.C:
 				ok, err := q.Heartbeat(hbCtx, it, time.Now(), lease)
 				if err == nil && !ok {
-					c.logger.Warn().Str("bookingId", it.BookingID).Msg("Lost the lease of a feature recover item: it was reclaimed")
+					c.logger.Warn().Str("bookingId", it.BookingID).Msg("Lost the lease of a feature recover item: it was reclaimed, stopping work on it")
+					cancelLease()
 					return
 				}
 			}
@@ -420,7 +427,7 @@ func (c *Client) workFeatureItem(ctx context.Context, q *featureq.Queue, it *fea
 		perr = derr
 	} else {
 		c.logger.Info().Ctx(ctx).Str("bookingId", dto.BookingId).Int("attempts", it.Attempts).Msg("Processing feature recover item")
-		resolved, perr = c.processItem(ctx, dto)
+		resolved, perr = c.processItem(leaseCtx, dto)
 	}
 	stop()
 	if perr == nil {
@@ -436,7 +443,9 @@ func (c *Client) workFeatureItem(ctx context.Context, q *featureq.Queue, it *fea
 		return
 	}
 	c.logger.Error().Ctx(ctx).Err(perr).Str("bookingId", it.BookingID).Msg("Failed to process feature recover item")
-	if it.Attempts+1 >= budget && derr == nil {
+	if it.Attempts+1 >= budget && derr == nil && dto.BookingNo == "" && dto.TicketNo == "" {
+		// (an item that carries ticket identifiers is never acknowledged on a park: zinc may hold no
+		// evidence of them, so it goes to the dead-letter list WITH its encrypted payload instead)
 		// last attempt: the robot's own safe end is parking the row for a human
 		resolved.Attempts = it.Attempts + 1
 		if c.parkExhausted(ctx, resolved) {
@@ -452,4 +461,17 @@ func (c *Client) workFeatureItem(ctx context.Context, q *featureq.Queue, it *fea
 	if res == featureq.NackDeadLettered {
 		c.alertDeadLetter(ctx, *it, "it kept failing")
 	}
+}
+
+// featureWorkInFlight is true while a worker holds a claim on a feature item. The bulk recovery
+// expiry (a single zinc call that cannot be narrowed per booking) defers then, so it can never end
+// a row a claimed item is still reconciling; ordinary rows only wait for the next tick. (Queued but
+// unclaimed items are fenced rows in Recovering: zinc's fence refuses their expiry.)
+func (c *Client) featureWorkInFlight(ctx context.Context) bool {
+	q := c.featureQueue()
+	if q == nil {
+		return false
+	}
+	n, err := q.Claimed(ctx)
+	return err == nil && n > 0
 }

@@ -36,18 +36,19 @@ type fstub struct {
 	t  *testing.T
 	mu sync.Mutex
 
-	status      string // booking status
-	attemptID   string // the live attempt
-	payStarted  bool
-	feature     bool
-	bookingNo   string // admin read booking number
-	evidence    []zinc.AttemptEvidenceRes
-	evidencePut int // status of POST evidence (0 = 200)
-	failEvPost  int // first n evidence POSTs answer 500
-	manualCode  int
-	completeSt  int
-	slot        []zinc.BookingPrincipalRes // search results (other bookings of the slot)
-	machineMiss bool
+	status            string // booking status
+	attemptID         string // the live attempt
+	payStarted        bool
+	feature           bool
+	bookingNo         string // admin read booking number
+	evidence          []zinc.AttemptEvidenceRes
+	evidencePut       int // status of POST evidence (0 = 200)
+	failEvPost        int // first n evidence POSTs answer 500
+	manualCode        int
+	completeSt        int
+	slot              []zinc.BookingPrincipalRes // search results (other bookings of the slot)
+	machineMiss       bool
+	fenceOnRecovering bool // the fence is granted the moment the row moves to Recovering
 
 	calls    []string
 	evPosts  []zinc.AttemptEvidenceReq
@@ -133,6 +134,11 @@ func (s *fstub) handler() http.Handler {
 			}
 			_ = json.NewEncoder(w).Encode(res)
 		case r.Method == http.MethodPost && strings.HasPrefix(p, "/recovering/"):
+			s.mu.Lock()
+			if s.fenceOnRecovering {
+				s.payStarted, s.status = true, "Recovering"
+			}
+			s.mu.Unlock()
 			_, _ = w.Write([]byte(`{}`))
 		case r.Method == http.MethodPost && strings.HasPrefix(p, "/manual-intervention/"):
 			s.mu.Lock()
@@ -782,5 +788,151 @@ func TestStaleEvidenceKeepsTheItemsOwnTrain(t *testing.T) {
 	}
 	if len(s.evPosts) != 1 || s.evPosts[0].Time != "07:15:00" || !strings.Contains(s.evQuery[0], "attemptId="+featAttempt) {
 		t.Fatalf("evidence must carry attempt A and its own train: %+v %v", s.evPosts, s.evQuery)
+	}
+}
+
+// ---------------------------------------------------------------- review round
+
+// an item that carries ticket identifiers is never acknowledged on a park or a terminal/404 read when
+// the evidence could not be written: it dead-letters WITH its payload instead
+func TestExhaustedItemWithNumbersIsDeadLetteredNeverParkedAndAcked(t *testing.T) {
+	s := fencedStub()
+	s.failEvPost = 100 // zinc never commits the evidence
+	e := newFenv(t, s)
+	e.c.config.FeatureMaxAttempts = 2
+	dto := featDto()
+	dto.BookingNo, dto.TicketNo, dto.PayToken = "KB1", "KT1", "tok-2"
+	e.enqueue(t, dto)
+	for i := 0; i < 4; i++ {
+		_, _ = e.c.DrainFeature(context.Background())
+	}
+	dead, _ := e.c.featureQueue().Dead(context.Background())
+	if len(dead) != 1 || !strings.Contains(dead[0].Payload, "KT1") {
+		t.Fatalf("dead-lettered with its encrypted payload: %+v", dead)
+	}
+	if len(s.parked) != 0 || len(s.forms) != 0 {
+		t.Fatalf("no park/complete may stand in for the lost numbers: %v %v", s.parked, s.forms)
+	}
+}
+
+func TestFeatureItemWithNumbersIsNotAckedOnA404(t *testing.T) {
+	s := fencedStub()
+	e := newFenv(t, s)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(404) }))
+	defer srv.Close()
+	e.c.zinc, _ = zinc.NewClient(srv.URL)
+	dto := featDto()
+	dto.BookingNo, dto.TicketNo = "KB1", "KT1"
+	if _, err := e.c.processItem(context.Background(), dto); err == nil {
+		t.Fatal("a missing booking must not acknowledge the only copy of the numbers")
+	}
+	// without numbers the legacy drop stays
+	if _, err := e.c.processItem(context.Background(), featDto()); err != nil {
+		t.Fatalf("an item without numbers is dropped: %v", err)
+	}
+}
+
+// a reconstructed item (Feature unset) whose machine read fails is a feature row when the buyer's attempt
+// record shows a pay token: retried, never sent down the legacy recycle / duplicate path
+func TestReconstructedFeatureItemNeverTakesTheLegacyPathOnAFailedRead(t *testing.T) {
+	s := fencedStub()
+	s.machineMiss = true
+	e := newFenv(t, s)
+	if err := attempt.Save(context.Background(), e.rc, testBookingId, featAttempt, "hold", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := attempt.MarkPayToken(context.Background(), e.rc, testBookingId, featAttempt, "tok-9"); err != nil {
+		t.Fatal(err)
+	}
+	dto := featDto()
+	dto.Feature = false
+	if _, err := e.c.processItem(context.Background(), dto); err == nil {
+		t.Fatal("must retry")
+	}
+	e.neverCycle(t)
+	if len(s.parked)+len(s.forms) != 0 {
+		t.Fatal("nothing may move")
+	}
+}
+
+// the fence granted between the first read and the Recovering transition is seen on a fresh read
+func TestFeatureRowIsReReadAfterTheRecoveringTransition(t *testing.T) {
+	s := &fstub{status: "Buying", attemptID: featAttempt, feature: true, fenceOnRecovering: true}
+	e := newFenv(t, s)
+	e.c.scanFn = func(context.Context, time.Time, string, string) ([]foundTicket, error) { return nil, nil }
+	dto := featDto()
+	dto.Feature = false
+	_, _ = e.c.processItem(context.Background(), dto)
+	reads := s.count("GET /machine/booking/")
+	if reads < 2 {
+		t.Fatalf("expected a re-read after recovering: %d (%v)", reads, s.calls)
+	}
+	e.neverCycle(t)
+}
+
+// losing the lease cancels the processing context: the old owner stops acting in zinc
+func TestLostLeaseCancelsTheProcessing(t *testing.T) {
+	s := fencedStub()
+	e := newFenv(t, s)
+	e.c.config.FeatureLeaseSeconds = 3
+	e.c.config.UncertainGraceMinutes = 1
+	stopped := make(chan struct{})
+	started := make(chan struct{})
+	e.c.scanFn = func(ctx context.Context, _ time.Time, _, _ string) ([]foundTicket, error) {
+		close(started)
+		select {
+		case <-ctx.Done():
+			close(stopped)
+			return nil, ctx.Err()
+		case <-time.After(20 * time.Second):
+			return nil, errors.New("never cancelled")
+		}
+	}
+	e.enqueue(t, featDto())
+	go func() { _, _ = e.c.DrainFeature(context.Background()) }()
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("never started")
+	}
+	// another worker reclaims: the lease entry disappears from the processing set
+	for _, k := range e.rc.Keys(context.Background(), "*processing*").Val() {
+		e.rc.Del(context.Background(), k)
+	}
+	select {
+	case <-stopped:
+	case <-time.After(8 * time.Second):
+		t.Fatal("the lost lease must cancel the work in flight")
+	}
+}
+
+// the bulk expiry defers while a feature item is claimed; ordinary behaviour otherwise
+func TestBulkExpiryDefersWhileAFeatureItemIsClaimed(t *testing.T) {
+	s := fencedStub()
+	e := newFenv(t, s)
+	e.enqueue(t, featDto())
+	if _, err := e.c.featureQueue().Claim(context.Background(), time.Now(), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.c.ExpireRecovery(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if s.count("/recovery/expire") != 0 {
+		t.Fatalf("expiry must wait: %v", s.calls)
+	}
+}
+
+// a sweep promotion and a strong item never both exist: EnqueueIfAbsent is atomic
+func TestEnqueueIfAbsentDefersToAnExistingItem(t *testing.T) {
+	s := fencedStub()
+	e := newFenv(t, s)
+	q := e.c.featureQueue()
+	ok, err := q.EnqueueIfAbsent(context.Background(), testBookingId, featAttempt, "a")
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	ok, _ = q.EnqueueIfAbsent(context.Background(), testBookingId, featAttempt, "b")
+	if ok {
+		t.Fatal("second promotion must defer")
 	}
 }

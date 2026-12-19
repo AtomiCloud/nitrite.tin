@@ -232,7 +232,7 @@ func (k *Ktmb) SetPassengerContext(ctx context.Context, userData, bookingData st
 }
 
 func (k *Ktmb) PayContext(ctx context.Context, userData, bookingData, method string, amount float32) (GenericRes[PaymentRes], error) {
-	client := NewHttp[PayReq, GenericRes[PaymentRes]](k.NewApp())
+	client := NewHttp[PayReq, GenericRes[PaymentRes]](k.NewApp()).WithoutRedirects()
 
 	req := PayReq{
 		BookingData:    bookingData,

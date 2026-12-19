@@ -291,6 +291,10 @@ func (c *Client) Sweep(ctx context.Context, skip map[string]bool) error {
 // window and re-guards each booking transactionally, so this is idempotent
 // and safe to call every drain tick.
 func (c *Client) ExpireRecovery(ctx context.Context) error {
+	if c.featureWorkInFlight(ctx) {
+		c.logger.Info().Ctx(ctx).Msg("A feature recover item is being worked on: deferring the bulk recovery expiry to the next tick")
+		return nil
+	}
 	if c.holdForWallet(ctx) {
 		c.logger.Warn().Ctx(ctx).Msg("KTMB wallet is low: not expiring recycled bookings (held, not refunded as Duplicate)")
 		return nil

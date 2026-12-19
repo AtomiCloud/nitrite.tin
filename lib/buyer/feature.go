@@ -51,6 +51,8 @@ type featureState struct {
 	payToken string
 	// evidenceOK is true once zinc committed the verified evidence of this attempt
 	evidenceOK bool
+	// evidenceQueued is true once a durable recover item holds the numbers, train and token
+	evidenceQueued bool
 }
 
 func (c *Client) featureQueue() *featureq.Queue {
@@ -109,6 +111,11 @@ func (c *Client) grantPayFence(ctx context.Context, id openapi_types.UUID, attem
 	if resp.StatusCode/100 != 2 {
 		c.logger.Warn().Ctx(ctx).Int("status", resp.StatusCode).Str("code", zinc.ProblemCode(body)).Str("bookingId", id.String()).Msg("zinc refused the pay fence, not paying")
 		return fmt.Errorf("pay fence refused: status %d", resp.StatusCode)
+	}
+	// a 2xx must be a real grant (payStartedAt, echoes matching), not any generic 200
+	if verr := zinc.ValidateGrant(body, attemptID, payToken); verr != nil {
+		c.logger.Error().Ctx(ctx).Err(verr).Str("bookingId", id.String()).Msg("zinc answered 2xx but it is not a pay fence grant, not paying")
+		return fmt.Errorf("pay fence answer invalid: %w", verr)
 	}
 	return nil
 }
@@ -178,7 +185,7 @@ func (c *Client) writeVerifiedEvidence(ctx context.Context, id openapi_types.UUI
 // recordEvidenceNow is the AfterComplete hook: right after KTMB Complete returned the
 // booking and ticket numbers (before printing) the verified evidence is written, with
 // one retry, so a crash during printing or reporting can never lose the ticket.
-func (c *Client) recordEvidenceNow(ctx context.Context, id openapi_types.UUID, attemptID string, fx *featureState, bookingNo, ticketNo, train string) {
+func (c *Client) recordEvidenceNow(ctx context.Context, id openapi_types.UUID, attemptID string, fx *featureState, bookingNo, ticketNo, train string, durable func(ctx context.Context) error) {
 	ectx, cancel := detached(ctx, parkTimeout)
 	defer cancel()
 	err := retryBackoffCtx(ectx, 2, func(int) error {
@@ -186,6 +193,15 @@ func (c *Client) recordEvidenceNow(ctx context.Context, id openapi_types.UUID, a
 	})
 	if err != nil {
 		c.logger.Error().Ctx(ctx).Err(err).Str("bookingId", id.String()).Str("bookingNo", bookingNo).Msg("Could not write the verified evidence yet (the numbers go into the recover item)")
+		// before anything else happens to these numbers (the sleep, the print): a durable, encrypted
+		// recover item that any worker can use to retry the write
+		if durable != nil {
+			if derr := durable(ectx); derr != nil {
+				c.logger.Error().Ctx(ctx).Err(derr).Str("bookingId", id.String()).Msg("Could not queue the evidence-pending recover item either; the pay intent still holds the attempt")
+			} else {
+				fx.evidenceQueued = true
+			}
+		}
 		return
 	}
 	fx.evidenceOK = true
@@ -238,24 +254,23 @@ func (c *Client) finishFeature(ctx context.Context, id openapi_types.UUID, direc
 	defer pcancel()
 	perr := c.park(pctx, id, direction, date, t, p, purchase.BookingNo, purchase.TicketNo, userData, bookingData, false, attemptID, false,
 		recoverExtra{Feature: true, PayToken: fx.payToken, EvidencePending: !fx.evidenceOK})
-	if perr == nil {
+	if perr == nil && fx.evidenceOK {
+		// the pay intent is kept until zinc committed the evidence or the completion; while the
+		// evidence is pending the queued item carries the numbers and the intent defers to it
 		c.finishPayIntent(pctx, intent, id)
 	}
 	return perr
 }
 
-// deferToFeatureQueue says whether the pay-intent drain must leave this intent alone: an
-// item for the same booking+attempt is queued, claimed or reclaimable in the feature queue
-func (c *Client) deferToFeatureQueue(ctx context.Context, dto lib.RecoverDto) bool {
-	q := c.featureQueue()
-	if q == nil {
-		return false
-	}
-	has, err := q.Has(ctx, dto.BookingId, dto.AttemptId)
+// queueEvidencePending durably queues (feature queue) the encrypted numbers, train and grant token of
+// a paid ticket whose verified evidence zinc has not committed, without any zinc transition
+func (c *Client) queueEvidencePending(ctx context.Context, id openapi_types.UUID, direction, date, t string, p Passenger,
+	bookingNo, ticketNo, attemptID string, fx *featureState) error {
+	dto := c.recoverRecord(id, direction, date, t, p, bookingNo, ticketNo, attemptID, true, c.now(),
+		recoverExtra{Feature: true, PayToken: fx.payToken, EvidencePending: true})
+	enc, err := c.recoverEncr.EncryptAny(dto)
 	if err != nil {
-		// cannot tell: do not promote a duplicate now, the next drain asks again
-		c.logger.Warn().Err(err).Str("bookingId", dto.BookingId).Msg("Could not check the feature queue, deferring the pay intent")
-		return true
+		return err
 	}
-	return has
+	return c.routeRecover(ctx, nil, enc, dto)
 }

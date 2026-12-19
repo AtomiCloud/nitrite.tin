@@ -377,7 +377,9 @@ func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingD
 				return nil
 			},
 			AfterComplete: func(hctx context.Context, bookingNo, ticketNo string) {
-				c.recordEvidenceNow(hctx, data.Id, attemptID, fx, bookingNo, ticketNo, t)
+				c.recordEvidenceNow(hctx, data.Id, attemptID, fx, bookingNo, ticketNo, t, func(dctx context.Context) error {
+					return c.queueEvidencePending(dctx, data.Id, direction, date, t, p, bookingNo, ticketNo, attemptID, fx)
+				})
 			},
 		}
 	}
@@ -425,7 +427,7 @@ func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingD
 				parkEx = []recoverExtra{{Feature: true, PayToken: fx.payToken, EvidencePending: !fx.evidenceOK && purchasedErr.BookingNo != "" && purchasedErr.TicketNo != ""}}
 			}
 			perr := c.park(pctx, data.Id, direction, date, t, p, purchasedErr.BookingNo, purchasedErr.TicketNo, userData, bookingData, false, attemptID, false, parkEx...)
-			if perr == nil {
+			if perr == nil && (!feature || fx.evidenceOK) {
 				c.finishPayIntent(pctx, intent, data.Id)
 			}
 			return perr
@@ -536,6 +538,9 @@ func (c *Client) completeOnce(ctx context.Context, id openapi_types.UUID, bookin
 	if err != nil {
 		c.logger.Error().Ctx(ctx).Err(err).Msg("Failed to create form")
 		return err
+	}
+	if feature {
+		ctx = zinc.Strict(ctx) // a feature row's completion is never taken from a redirect target
 	}
 	completed, err := c.zinc.PostApiVVersionBookingMachineCompleteIdWithBody(ctx, "1.0", id, &zinc.PostApiVVersionBookingCompleteIdParams{
 		BookingNo: &bookingNo,

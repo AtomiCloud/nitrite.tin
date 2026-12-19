@@ -68,8 +68,12 @@ type sworld struct {
 	capsStatus       int    // 0 = 200
 	buyingStatus     map[string]int
 	buyingCode       map[string]string
-	payingStatus     int  // 0 = 200
-	payingHang       bool // paying never answers (until the request is cancelled)
+	payingStatus     int    // 0 = 200
+	payingHang       bool   // paying never answers (until the request is cancelled)
+	payingRedirect   bool   // paying answers 307 to a URL that answers a generic 200
+	payingBody       string // body of a granted paying (default carries payStartedAt)
+	ktmbPayRedirect  bool   // KTMB UpdatePayment answers 307 to a second URL
+	stamps           map[string]time.Time
 	notSentStatus    int
 	evidenceStatus   int // 0 = 200
 	evidenceFailures int // the first n evidence POSTs answer 500
@@ -96,7 +100,7 @@ type sworld struct {
 
 func newSWorld(t *testing.T) *sworld {
 	w := &sworld{t: t, buyingStatus: map[string]int{}, buyingCode: map[string]string{}, payMode: "ok", bookStartOK: true,
-		capsBody: `{"multiSlot":true,"payFence":true}`, clock: time.Now()}
+		capsBody: `{"multiSlot":true,"payFence":true}`, clock: time.Now(), stamps: map[string]time.Time{}}
 	w.mr = miniredis.RunT(t)
 	w.rc = redis.NewClient(&redis.Options{Addr: w.mr.Addr()})
 	return w
@@ -117,6 +121,7 @@ func (w *sworld) advance(d time.Duration) {
 func (w *sworld) rec(e string) {
 	w.mu.Lock()
 	w.ev = append(w.ev, e)
+	w.stamps[e] = time.Now()
 	cb := w.onEvent
 	w.mu.Unlock()
 	if cb != nil {
@@ -257,8 +262,20 @@ func (w *sworld) zincHandler() http.Handler {
 				w.problem(rw, st, "pay_refused")
 				return
 			}
+			if w.payingRedirect {
+				http.Redirect(rw, r, "/elsewhere/granted", http.StatusTemporaryRedirect)
+				return
+			}
+			body := w.payingBody
+			if body == "" {
+				body = `{"payStartedAt":"2027-01-01T00:00:00Z"}`
+			}
 			rw.Header().Set("Content-Type", "application/json")
-			_, _ = rw.Write([]byte(`{"payStartedAt":"2027-01-01T00:00:00Z"}`))
+			_, _ = rw.Write([]byte(body))
+		case strings.HasPrefix(r.URL.Path, "/elsewhere/"):
+			w.rec("zinc:REDIRECT-TARGET " + r.Method)
+			rw.Header().Set("Content-Type", "application/json")
+			_, _ = rw.Write([]byte(`{}`))
 		case r.Method == http.MethodPost && strings.HasPrefix(p, "machine/pay-not-sent/"):
 			w.mu.Lock()
 			w.notSent = append(w.notSent, r.URL.Query().Get("payToken"))
@@ -331,7 +348,13 @@ func (w *sworld) ktmbHandler() http.Handler {
 			out(w.bookStartOK, "m", map[string]any{"bookingData": "bd1", "userData": "ud1", "passengers": []any{map[string]any{"passengerData": "pd"}}})
 		case "UpdatePassenger":
 			out(true, "m", map[string]any{"bookingData": "bd2", "userData": "ud2", "paymentAmount": 10})
+		case "UpdatePayment2": // the redirect target: a replayed Pay would land here
+			out(true, "m", map[string]any{"bookingData": "bd3"})
 		case "UpdatePayment":
+			if w.ktmbPayRedirect {
+				http.Redirect(rw, r, r.URL.Path+"2", http.StatusTemporaryRedirect)
+				return
+			}
 			switch w.payMode {
 			case "http500":
 				rw.WriteHeader(http.StatusInternalServerError)
@@ -1122,4 +1145,194 @@ func mustUUID(t *testing.T, s string) openapi_types.UUID {
 		t.Fatal(err)
 	}
 	return u
+}
+
+// ---------------------------------------------------------------- review round: redirects, grant, evidence timing
+
+// a paying POST that zinc REDIRECTS to a URL answering a generic 200 is no grant: never Pay
+func TestPayingRedirectIsNeverAGrant(t *testing.T) {
+	w := newSWorld(t)
+	w.rows = []srow{featureRow("01")}
+	w.payingRedirect = true
+	if err := w.buy(w.client(slotCfg())); err != nil {
+		t.Fatal(err)
+	}
+	if w.count("ktmb:UpdatePayment") != 0 || w.count("REDIRECT-TARGET") != 0 {
+		t.Fatalf("the redirect must not even be followed, and Pay must not run: %s", w.log())
+	}
+	if len(w.notSent) != 1 || w.cancels() != 1 || w.intents() != 0 {
+		t.Fatalf("aborted with pay-not-sent: %s", w.log())
+	}
+}
+
+// a 2xx that is not a real grant (no payStartedAt / echoes another attempt or token) is not a grant
+func TestPayingGenericOKIsNotAGrant(t *testing.T) {
+	for name, body := range map[string]string{
+		"empty object":    `{}`,
+		"not json":        `ok`,
+		"other attempt":   `{"payStartedAt":"2027-01-01T00:00:00Z","attemptId":"cccccccc-0000-4000-8000-00000000000c"}`,
+		"other token":     `{"payStartedAt":"2027-01-01T00:00:00Z","payToken":"someone-else"}`,
+		"zero started at": `{"payStartedAt":"0001-01-01T00:00:00Z"}`,
+	} {
+		w := newSWorld(t)
+		w.rows = []srow{featureRow("01")}
+		w.payingBody = body
+		if err := w.buy(w.client(slotCfg())); err != nil {
+			t.Fatal(err)
+		}
+		if w.count("ktmb:UpdatePayment") != 0 || len(w.notSent) != 1 {
+			t.Errorf("%s: must not Pay: %s", name, w.log())
+		}
+	}
+}
+
+// a grant echoing the right attempt and token is accepted
+func TestPayingGrantEchoIsAccepted(t *testing.T) {
+	w := newSWorld(t)
+	w.rows = []srow{featureRow("01")}
+	w.payingBody = `{"payStartedAt":"2027-01-01T00:00:00Z","attemptId":"` + attA + `"}`
+	if err := w.buy(w.client(slotCfg())); err != nil {
+		t.Fatal(err)
+	}
+	if w.count("ktmb:UpdatePayment") != 1 {
+		t.Fatalf("%s", w.log())
+	}
+}
+
+// KTMB answers Pay with a 307: it is never replayed at the target; the outcome is uncertain (parked)
+func TestKtmbPayRedirectIsNeverReplayed(t *testing.T) {
+	for _, row := range []srow{featureRow("01"), ordinaryRow("01")} {
+		w := newSWorld(t)
+		w.rows = []srow{row}
+		w.ktmbPayRedirect = true
+		if err := w.buy(w.client(slotCfg())); err != nil {
+			t.Fatal(err)
+		}
+		if w.count("ktmb:UpdatePayment2") != 0 || w.count("ktmb:UpdatePayment") != 1 {
+			t.Fatalf("feature=%v: the Pay must not be replayed: %s", row.feature, w.log())
+		}
+		if w.cancels() != 0 {
+			t.Fatalf("feature=%v: an unknown Pay outcome never releases the seat: %s", row.feature, w.log())
+		}
+	}
+}
+
+// the verified evidence is written BEFORE the post-Complete sleep (the numbers are in memory only until then)
+func TestEvidenceIsWrittenBeforeThePostCompleteSleep(t *testing.T) {
+	w := newSWorld(t)
+	w.rows = []srow{featureRow("01")}
+	c := w.client(slotCfg())
+	c.buyer.sleepBuffer = 1
+	if err := w.buy(c); err != nil {
+		t.Fatal(err)
+	}
+	var ev, printed time.Time
+	w.mu.Lock()
+	for e, at := range w.stamps {
+		if strings.Contains(e, "machine/attempt-evidence/") {
+			ev = at
+		}
+		if e == "ktmb:PrintTicketPdf" {
+			printed = at
+		}
+	}
+	w.mu.Unlock()
+	if ev.IsZero() || printed.IsZero() || printed.Sub(ev) < 800*time.Millisecond {
+		t.Fatalf("evidence must precede the sleep before printing: evidence %v print %v", ev, printed)
+	}
+}
+
+// if the evidence cannot be written, a durable encrypted item holds numbers + train + token BEFORE the print
+func TestEvidenceFailureQueuesADurableItemBeforePrinting(t *testing.T) {
+	w := newSWorld(t)
+	w.rows = []srow{featureRow("01")}
+	w.evidenceStatus = 500
+	itemAtPrint := int64(-1)
+	w.onEvent = func(e string) {
+		if e == "ktmb:PrintTicketPdf" {
+			itemAtPrint, _ = w.featureQ().Len(context.Background())
+		}
+	}
+	if err := w.buy(w.client(slotCfg())); err != nil {
+		t.Fatal(err)
+	}
+	if itemAtPrint != 1 {
+		t.Fatalf("a durable recover item must exist before printing: %d", itemAtPrint)
+	}
+	// the zinc complete (carrying the token) then commits; the intent is finished by that completion
+	if w.count("machine/complete/") != 1 || w.intents() != 0 {
+		t.Fatalf("%s", w.log())
+	}
+	_, dto := w.featureItem()
+	if !dto.EvidencePending || dto.BookingNo != "KB1" || dto.TicketNo != "KT1" || dto.Time != holdTime || dto.PayToken != w.payTok[0] {
+		t.Fatalf("%+v", dto)
+	}
+}
+
+// evidence pending AND complete stale/failing: the pay intent is KEPT until zinc commits one of them
+func TestPayIntentKeptWhileEvidenceIsPending(t *testing.T) {
+	w := newSWorld(t)
+	w.rows = []srow{featureRow("01")}
+	w.evidenceStatus = 500
+	w.completeStatus, w.completeCode = 409, "stale"
+	if err := w.buy(w.client(slotCfg())); err != nil {
+		t.Fatal(err)
+	}
+	if w.intents() != 1 {
+		t.Fatalf("the intent must stay until the evidence or the completion is committed: %d", w.intents())
+	}
+	// and the intent drain defers to the queued item rather than promoting a duplicate
+	w.advance(payIntentLease + time.Second)
+	c := w.client(slotCfg())
+	c.drainPayIntents(context.Background())
+	if n, _ := w.featureQ().Len(context.Background()); n < 1 {
+		t.Fatal("the item stays queued")
+	}
+}
+
+// the zinc evidence/complete calls of a feature row never follow a redirect either
+func TestFeatureMachineCallsRefuseRedirects(t *testing.T) {
+	var hits int
+	target := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) { hits++; _, _ = rw.Write([]byte(`{}`)) }))
+	defer target.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		http.Redirect(rw, r, target.URL+"/x", http.StatusTemporaryRedirect)
+	}))
+	defer srv.Close()
+	zc, _ := zinc.NewClient(srv.URL)
+	l := zerolog.Nop()
+	c := &Client{zinc: zc, logger: &l}
+	if err := c.writeVerifiedEvidence(context.Background(), mustUUID(t, id("01")), attA, "tok", "KB1", "KT1", holdTime); err == nil {
+		t.Fatal("a redirected evidence write is not a success")
+	}
+	if err := c.completeOnce(context.Background(), mustUUID(t, id("01")), "KB1", "KT1", 1, "MYR", []byte("pdf"), attA,
+		completeExtra{Feature: true, PayToken: "tok", Train: holdTime}); err == nil {
+		t.Fatal("a redirected complete is not a success")
+	}
+	if hits != 0 {
+		t.Fatalf("the redirect target must never be called: %d", hits)
+	}
+}
+
+// concurrent capability probes never leave an older answer in place of a newer one
+func TestCapabilitiesProbesAreSerialised(t *testing.T) {
+	w := newSWorld(t)
+	c := w.client(slotCfg())
+	done := make(chan struct{})
+	for i := 0; i < 8; i++ {
+		go func() {
+			for j := 0; j < 20; j++ {
+				c.refreshCapabilities(context.Background())
+			}
+			done <- struct{}{}
+		}()
+	}
+	for i := 0; i < 8; i++ {
+		<-done
+	}
+	w.capsStatus = 500
+	c.refreshCapabilities(context.Background())
+	if c.slotAwareOn(context.Background()) {
+		t.Fatal("the latest probe (failed) must win")
+	}
 }

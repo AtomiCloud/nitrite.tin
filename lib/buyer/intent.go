@@ -142,13 +142,23 @@ func (c *Client) drainPayIntents(ctx context.Context) {
 			_ = payintent.Done(ctx, rdb, c.payIntentQueue(), member)
 			continue
 		}
-		if dto.Feature && c.deferToFeatureQueue(ctx, dto) {
-			// the feature queue already holds (or is processing) an item for this booking+attempt:
-			// the weaker sweep defers; the intent is retried after its lease
-			c.logger.Info().Str("bookingId", dto.BookingId).Msg("Pay intent deferred to the queued feature recover item")
-			continue
-		}
-		if e = c.routeRecover(ctx, tracer, member, dto); e != nil {
+		if dto.Feature {
+			// check-and-enqueue is one atomic step: an item already queued or claimed for this
+			// booking+attempt wins and the intent defers (it is retried after its lease)
+			q := c.featureQueue()
+			if q == nil {
+				continue
+			}
+			added, e := q.EnqueueIfAbsent(ctx, dto.BookingId, dto.AttemptId, member)
+			if e != nil {
+				c.logger.Error().Err(e).Str("bookingId", dto.BookingId).Msg("Could not promote the pay intent, it is retried after its lease")
+				continue
+			}
+			if !added {
+				c.logger.Info().Str("bookingId", dto.BookingId).Msg("Pay intent deferred to the queued feature recover item")
+				continue
+			}
+		} else if e = c.routeRecover(ctx, tracer, member, dto); e != nil {
 			c.logger.Error().Err(e).Str("bookingId", dto.BookingId).Msg("Could not promote the pay intent, it is retried after its lease")
 			continue
 		}

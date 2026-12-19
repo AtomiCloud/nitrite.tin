@@ -352,3 +352,27 @@ func (q *Queue) Dead(ctx context.Context) ([]Item, error) {
 func (it Item) String() string {
 	return fmt.Sprintf("feature item %s booking %s attempt %s", it.ID, it.BookingID, attemptOrDash(it.AttemptID))
 }
+
+var enqueueIfAbsentScript = redis.NewScript(`
+local n = redis.call('HGET', KEYS[2], ARGV[2])
+if n and tonumber(n) > 0 then return 0 end
+redis.call('HINCRBY', KEYS[2], ARGV[2], 1)
+redis.call('LPUSH', KEYS[1], ARGV[1])
+return 1`)
+
+// EnqueueIfAbsent adds the item only when no item for the same booking+attempt is queued or claimed,
+// check and add in one script (a weaker sweep promoting an item never races the strong item's
+// owner). It reports whether it enqueued.
+func (q *Queue) EnqueueIfAbsent(ctx context.Context, bookingID, attemptID, payload string) (bool, error) {
+	if bookingID == "" {
+		return false, errors.New("feature queue: bookingId is required")
+	}
+	m := member(uuid.NewString(), bookingID, attemptID, payload)
+	got, err := enqueueIfAbsentScript.Run(ctx, q.rdb, []string{q.queueKey(), q.indexKey()}, m, indexField(bookingID, attemptID)).Int()
+	return got == 1, err
+}
+
+// Claimed is the number of items currently claimed by a worker (or waiting to be reclaimed)
+func (q *Queue) Claimed(ctx context.Context) (int64, error) {
+	return q.rdb.ZCard(ctx, q.processingKey()).Result()
+}

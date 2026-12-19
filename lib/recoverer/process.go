@@ -60,6 +60,10 @@ func (c *Client) processInto(ctx context.Context, dto lib.RecoverDto, out *lib.R
 		return err
 	}
 	if status == http.StatusNotFound {
+		if dto.Feature && (dto.BookingNo != "" || dto.TicketNo != "") {
+			// the item holds the only copy of a paid ticket's numbers: never acknowledged on a missing booking
+			return fmt.Errorf("feature recover item with ticket numbers: the booking read answered 404, retrying")
+		}
 		l.Warn().Msg("Booking no longer exists in zinc, dropping recover item")
 		return nil
 	}
@@ -67,7 +71,8 @@ func (c *Client) processInto(ctx context.Context, dto lib.RecoverDto, out *lib.R
 	// load the attempt BEFORE any zinc write: an item of an older attempt must
 	// never move a newer live attempt (Buying/Recovering/recycle/complete)
 	if c.staleAttempt(ctx, dto) {
-		if dto.Feature {
+		if dto.Feature || c.attemptToken(ctx, dto) != "" {
+			dto.Feature = true
 			// a feature item's ticket numbers are recorded with zinc before the drop
 			return c.lateProof(ctx, l, dto, nil, "an older payment attempt than the booking's current one")
 		}
@@ -79,8 +84,11 @@ func (c *Client) processInto(ctx context.Context, dto lib.RecoverDto, out *lib.R
 	dto, stale, mb = c.zincRead(ctx, dto)
 	// a multi-slot / party row is recognised by zinc's machine read (ordinary rows carry
 	// none of the fields); an item that says it is one but cannot be confirmed retries
-	feature := mb != nil && zinc.IsFeatureRow(*mb)
-	if dto.Feature && mb == nil {
+	// feature identity is carried from EVERY source: the machine read, the admin read, the item, and
+	// the buyer's own attempt record (only a feature row ever has a pay token). A reconstructed item
+	// whose machine read fails is never handled by the legacy recycle / duplicate path.
+	feature := (mb != nil && zinc.IsFeatureRow(*mb)) || zinc.IsFeatureRow(booking.Principal) || dto.Feature || c.attemptToken(ctx, dto) != ""
+	if feature && mb == nil {
 		return fmt.Errorf("feature recover item: the machine booking could not be read, retrying")
 	}
 	if feature {
@@ -141,12 +149,23 @@ func (c *Client) processInto(ctx context.Context, dto lib.RecoverDto, out *lib.R
 			if errors.Is(err, errStaleAttempt) {
 				// a replacement attempt started between our read and the POST: an item
 				// with a proven ticket still delivers it against its own attempt
+				if feature {
+					return c.lateProof(ctx, l, dto, nil, "a replacement attempt that started while this item was processed")
+				}
 				return c.dropStale(ctx, l, dto, "a replacement attempt that started while this item was processed")
 			}
 			l.Error().Err(err).Msg("Failed to transition booking to recovering")
 			return err
 		}
 		bookStatus = "Recovering"
+		if feature {
+			// the fence may have been granted between the first read and now: decide on a fresh read
+			fresh, rerr := c.readMachine(ctx, dto.BookingId)
+			if rerr != nil || fresh == nil {
+				return fmt.Errorf("feature recover item: the machine booking could not be re-read after recovering, retrying")
+			}
+			mb = fresh
+		}
 	}
 
 	if bookStatus != "Recovering" {
@@ -549,6 +568,9 @@ func (c *Client) completeBooking(ctx context.Context, bookingId, bookingNo, tick
 	}, fields)
 	if err != nil {
 		return err
+	}
+	if len(train) > 0 && train[0] != "" {
+		ctx = zinc.Strict(ctx)
 	}
 	resp, err := c.zinc.PostApiVVersionBookingMachineCompleteIdWithBody(ctx, "1.0", id, &zinc.PostApiVVersionBookingCompleteIdParams{
 		BookingNo: &bookingNo,
