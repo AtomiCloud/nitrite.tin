@@ -189,7 +189,9 @@ func (c *Client) writeVerifiedEvidence(ctx context.Context, id openapi_types.UUI
 	// the RETURNED kind counts: zinc may record an observation for a contested ownership. That is not
 	// committed verified evidence, so the numbers still go to the durable recover item.
 	var res zinc.AttemptEvidenceRes
-	if json.Unmarshal(body, &res) == nil && res.Kind != "" && res.Kind != zinc.EvidenceVerified {
+	if jerr := json.Unmarshal(body, &res); jerr != nil || res.Kind != zinc.EvidenceVerified {
+		// only an explicit `verified` is committed proof; observed, missing or malformed keeps the
+		// numbers in the durable recover item
 		return fmt.Errorf("attempt-evidence: zinc recorded %q, not verified", res.Kind)
 	}
 	return nil

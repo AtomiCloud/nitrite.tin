@@ -1228,15 +1228,15 @@ func TestObservedAnswerToAVerifiedWriteParksNeverCompletes(t *testing.T) {
 	if len(s.forms) != 0 || len(s.parked) != 1 {
 		t.Fatalf("park, never complete: forms=%v parked=%v", s.forms, s.parked)
 	}
-	// and a missing kind in the answer is never read as verified either
+	// a missing / unrecognised kind is neither verified nor committed: the item is RETRIED with its proof
 	s2 := fencedStub()
 	s2.evidenceRecorded = "none"
 	e2 := newFenv(t, s2)
-	if _, err := e2.c.processItem(context.Background(), dto); err != nil {
-		t.Fatal(err)
+	if _, err := e2.c.processItem(context.Background(), dto); err == nil {
+		t.Fatal("an unrecognised kind must be retried, not treated as committed")
 	}
-	if len(s2.forms) != 0 {
-		t.Fatalf("an unknown kind must not complete: %v", s2.forms)
+	if len(s2.forms) != 0 || len(s2.parked) != 0 {
+		t.Fatalf("an unknown kind must neither complete nor park: %v %v", s2.forms, s2.parked)
 	}
 	e.neverCycle(t)
 }
@@ -1250,6 +1250,7 @@ func TestDiscoveryWithFailedLookupAndFailedUpdateIsNeverAcked(t *testing.T) {
 		return []foundTicket{{BookingNo: "KB1", TicketNo: "KT1"}}, nil
 	}
 	e.c.config.FeatureMaxAttempts = 1 // the failing pass is the final one
+	e.c.failPersist = true            // EVERY payload update fails too
 	e.enqueue(t, featDto())
 	// break the slot lookup: the zinc list answers 500
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1289,5 +1290,58 @@ func TestBulkExpiryRunsWithAHugeBacklogWhenSlotAwareIsOff(t *testing.T) {
 	}
 	if len(s.expireBody) != 1 || s.expireBody[0] != "" {
 		t.Fatalf("ordinary expiry runs without exclusions: %q", s.expireBody)
+	}
+}
+
+// the sweep (no queue entry to update) requeues the ENRICHED item, not the pre-scan one
+func TestSweepRequeuesTheEnrichedItemAfterAFailedLookup(t *testing.T) {
+	st := "Recovering"
+	s := fencedStub()
+	dir, date, tm, passport := "WToJ", futureDate, featTrain, "E1234567X"
+	s.slot = []zinc.BookingPrincipalRes{{Id: *uuidOf(t, testBookingId), Status: &st, PaymentAttemptId: uuidOf(t, featAttempt),
+		Direction: &dir, Date: &date, Time: &tm, Passenger: zinc.BookingPassengerRes{PassportNumber: &passport}}}
+	e := newFenv(t, s)
+	e.c.scanFn = func(context.Context, time.Time, string, string) ([]foundTicket, error) {
+		return []foundTicket{{BookingNo: "KB1", TicketNo: "KT1"}}, nil
+	}
+	e.c.config.StuckBuyingMinutes = 15
+	// the slot lookup (a list read) fails AFTER the sweep's own list read succeeded
+	reads := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasSuffix(strings.TrimSuffix(r.URL.Path, "/"), "/Booking") {
+			reads++
+			if reads > 1 {
+				w.WriteHeader(500)
+				return
+			}
+		}
+		s.handler().ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	e.c.zinc, _ = zinc.NewClient(srv.URL)
+	_ = e.c.Sweep(context.Background(), map[string]bool{})
+	it, _ := e.c.featureQueue().Claim(context.Background(), time.Now(), time.Minute)
+	if it == nil {
+		t.Fatalf("the failed item must be requeued on the feature queue: reads=%d calls=%v", reads, s.calls)
+	}
+	got, _ := e.c.encr.DecryptAny(it.Payload)
+	if got.BookingNo != "KB1" || got.TicketNo != "KT1" {
+		t.Fatalf("the requeued item carries the discovered numbers: %+v", got)
+	}
+}
+
+// a feature item that carries numbers is never parked-and-dropped by the plain requeue's attempt cap
+func TestRequeueCapNeverDropsAnItemWithNumbers(t *testing.T) {
+	s := fencedStub()
+	e := newFenv(t, s)
+	dto := featDto()
+	dto.BookingNo, dto.TicketNo = "KB1", "KT1"
+	dto.Attempts = e.c.config.MaxAttempts
+	e.c.requeueItem(context.Background(), dto, true)
+	if len(s.parked) != 0 {
+		t.Fatalf("not parked: %v", s.parked)
+	}
+	if has, _ := e.c.featureQueue().Has(context.Background(), testBookingId, featAttempt); !has {
+		t.Fatal("it goes back to the feature queue")
 	}
 }

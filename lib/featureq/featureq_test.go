@@ -325,3 +325,60 @@ func TestWrongTypeNeverErasesTheSourceEntry(t *testing.T) {
 		t.Fatalf("the expired claim must stay: %d", n)
 	}
 }
+
+// command errors INSIDE correctly typed keys (a non-integer counter) never lose an entry: the claim is
+// removed only after the destination write, and a corrupt retry count dead-letters the entry
+func TestCorruptCountersNeverLoseAnEntry(t *testing.T) {
+	ctx := context.Background()
+	// nack with a non-integer retry count -> dead letter (with the enriched payload), claim removed last
+	q, r := newQ(t)
+	_ = q.Enqueue(ctx, "b1", "a1", "old")
+	it, _ := q.Claim(ctx, time.Now(), time.Minute)
+	r.HSet(ctx, "recover-feature:attempts", it.ID, "not-a-number")
+	r.HSet(ctx, "recover-feature:index", "b1|a1", "garbage")
+	res, err := q.NackWith(ctx, it, true, 5, "enriched")
+	if err != nil || res != NackDeadLettered {
+		t.Fatalf("a corrupt count dead-letters: %v %v", res, err)
+	}
+	dead, _ := q.Dead(ctx)
+	if len(dead) != 1 || dead[0].Payload != "enriched" {
+		t.Fatalf("the dead letter carries the enriched payload: %+v", dead)
+	}
+	if n, _ := r.ZCard(ctx, "recover-feature:processing").Result(); n != 0 {
+		t.Fatalf("the claim is removed (after the push): %d", n)
+	}
+	// a normal requeue also carries the enriched payload
+	q, _ = newQ(t)
+	_ = q.Enqueue(ctx, "b1", "a1", "old")
+	it, _ = q.Claim(ctx, time.Now(), time.Minute)
+	if res, err := q.NackWith(ctx, it, true, 5, "enriched"); err != nil || res != NackRequeued {
+		t.Fatal(res, err)
+	}
+	again, _ := q.Claim(ctx, time.Now(), time.Minute)
+	if again == nil || again.Payload != "enriched" || again.Attempts != 1 {
+		t.Fatalf("%+v", again)
+	}
+	// reclaim with a corrupt count dead-letters, never errors mid-way
+	q, r = newQ(t)
+	_ = q.Enqueue(ctx, "b2", "a2", "secret")
+	it, _ = q.Claim(ctx, time.Now().Add(-time.Hour), time.Second)
+	r.HSet(ctx, "recover-feature:attempts", it.ID, "x")
+	dead2, err := q.Reclaim(ctx, time.Now(), 5, 10)
+	if err != nil || len(dead2) != 1 {
+		t.Fatalf("%v %v", dead2, err)
+	}
+	if d, _ := q.Dead(ctx); len(d) != 1 || d[0].Payload != "secret" {
+		t.Fatalf("%+v", d)
+	}
+	// ack and enqueue over a corrupt index never raise
+	q, r = newQ(t)
+	r.HSet(ctx, "recover-feature:index", "b3|a3", "garbage")
+	if err := q.Enqueue(ctx, "b3", "a3", "p"); err != nil {
+		t.Fatalf("enqueue over a corrupt index: %v", err)
+	}
+	it, _ = q.Claim(ctx, time.Now(), time.Minute)
+	r.HSet(ctx, "recover-feature:index", "b3|a3", "garbage")
+	if ok, err := q.Ack(ctx, it); err != nil || !ok {
+		t.Fatalf("ack over a corrupt index: %v %v", ok, err)
+	}
+}

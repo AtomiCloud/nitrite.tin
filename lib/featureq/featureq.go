@@ -125,12 +125,24 @@ local function need(k, t)
   local x = redis.call('TYPE', k)['ok']
   return x == 'none' or x == t
 end
+-- num is nil for a value that is not a number (a corrupt counter): callers decide, nothing errors
+local function num(v)
+  if v == false or v == nil then return 0 end
+  return tonumber(v)
+end
+-- idxadd moves a counter without ever raising on a non-integer value (it is overwritten)
+local function idxadd(k, f, d)
+  local cur = num(redis.call('HGET', k, f))
+  if cur == nil then cur = 0 end
+  local n = cur + d
+  if n <= 0 then redis.call('HDEL', k, f) else redis.call('HSET', k, f, n) end
+end
 `
 
 var enqueueScript = redis.NewScript(luaPrelude + `
 if not (need(KEYS[1], 'list') and need(KEYS[2], 'hash')) then return redis.error_reply('WRONGTYPE feature queue key') end
 redis.call('LPUSH', KEYS[1], ARGV[1])
-redis.call('HINCRBY', KEYS[2], ARGV[2], 1)
+idxadd(KEYS[2], ARGV[2], 1)
 return 1`)
 
 // Enqueue durably adds an item. Never returns before the entry and its index are
@@ -205,11 +217,10 @@ var ackScript = redis.NewScript(luaPrelude + `
 if not (need(KEYS[1], 'zset') and need(KEYS[2], 'hash') and need(KEYS[3], 'hash') and need(KEYS[4], 'hash')) then return redis.error_reply('WRONGTYPE feature queue key') end
 local id = string.match(ARGV[1], '^(%S+) ')
 if redis.call('HGET', KEYS[2], id) ~= ARGV[2] then return 0 end
-redis.call('ZREM', KEYS[1], ARGV[1])
-redis.call('HDEL', KEYS[2], id)
+idxadd(KEYS[4], ARGV[3], -1)
 redis.call('HDEL', KEYS[3], id)
-local n = redis.call('HINCRBY', KEYS[4], ARGV[3], -1)
-if n <= 0 then redis.call('HDEL', KEYS[4], ARGV[3]) end
+redis.call('HDEL', KEYS[2], id)
+redis.call('ZREM', KEYS[1], ARGV[1])
 return 1`)
 
 // Ack removes a claimed item: ONLY with the claim's own lease token (false = the
@@ -237,19 +248,32 @@ var nackScript = redis.NewScript(luaPrelude + `
 if not (need(KEYS[1], 'list') and need(KEYS[2], 'zset') and need(KEYS[3], 'hash') and need(KEYS[4], 'hash') and need(KEYS[5], 'list') and need(KEYS[6], 'hash')) then return redis.error_reply('WRONGTYPE feature queue key') end
 local id = string.match(ARGV[1], '^(%S+) ')
 if redis.call('HGET', KEYS[3], id) ~= ARGV[2] then return 0 end
-redis.call('ZREM', KEYS[2], ARGV[1])
-redis.call('HDEL', KEYS[3], id)
+-- everything is computed and validated first; ARGV[6], when set, is the ENRICHED entry that replaces the claimed one
+local m = ARGV[1]
+if ARGV[6] ~= '' then m = ARGV[6] end
+local dead = false
+local n = 0
 if ARGV[3] == '1' then
-  local n = redis.call('HINCRBY', KEYS[4], id, 1)
-  if tonumber(ARGV[4]) > 0 and n >= tonumber(ARGV[4]) then
-    redis.call('LPUSH', KEYS[5], ARGV[1])
-    redis.call('HDEL', KEYS[4], id)
-    local k = redis.call('HINCRBY', KEYS[6], ARGV[5], -1)
-    if k <= 0 then redis.call('HDEL', KEYS[6], ARGV[5]) end
-    return 2
+  n = num(redis.call('HGET', KEYS[4], id))
+  if n == nil then
+    dead = true -- a non-numeric retry count: dead-letter it, never lose it
+  else
+    n = n + 1
+    if tonumber(ARGV[4]) > 0 and n >= tonumber(ARGV[4]) then dead = true end
   end
 end
-redis.call('LPUSH', KEYS[1], ARGV[1])
+if dead then
+  redis.call('LPUSH', KEYS[5], m)      -- destination first
+  redis.call('HDEL', KEYS[4], id)
+  idxadd(KEYS[6], ARGV[5], -1)
+  redis.call('HDEL', KEYS[3], id)      -- source last
+  redis.call('ZREM', KEYS[2], ARGV[1])
+  return 2
+end
+redis.call('LPUSH', KEYS[1], m)
+if ARGV[3] == '1' then redis.call('HSET', KEYS[4], id, n) end
+redis.call('HDEL', KEYS[3], id)
+redis.call('ZREM', KEYS[2], ARGV[1])
 return 1`)
 
 // Nack hands a claimed item back after a pass that did not finish it. With
@@ -257,12 +281,23 @@ return 1`)
 // dead-letters the item when that was the last one; a pass that merely waits (a
 // grace window) passes false and costs nothing. Needs the claim's lease token.
 func (q *Queue) Nack(ctx context.Context, it *Item, countAttempt bool, budget int) (NackResult, error) {
+	return q.NackWith(ctx, it, countAttempt, budget, "")
+}
+
+// NackWith is Nack that stores payload (when not empty) as the item's payload in the same step: what a
+// worker learned about the item (ticket numbers found by a scan) rides into the requeued entry or the
+// dead letter even when an earlier payload update failed.
+func (q *Queue) NackWith(ctx context.Context, it *Item, countAttempt bool, budget int, payload string) (NackResult, error) {
+	enriched := ""
+	if payload != "" {
+		enriched = member(it.ID, it.BookingID, it.AttemptID, payload)
+	}
 	count := "0"
 	if countAttempt {
 		count = "1"
 	}
 	got, err := nackScript.Run(ctx, q.rdb, []string{q.queueKey(), q.processingKey(), q.leasesKey(), q.attemptsKey(), q.DeadKey(), q.indexKey()},
-		it.Member, it.Token, count, budget, indexField(it.BookingID, it.AttemptID)).Int()
+		it.Member, it.Token, count, budget, indexField(it.BookingID, it.AttemptID), enriched).Int()
 	if err != nil {
 		return NackLost, err
 	}
@@ -281,22 +316,24 @@ local expired = redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', ARGV[1], 'LIMIT', 0
 local dead = {}
 for _, m in ipairs(expired) do
   local id, b, a = string.match(m, '^(%S+) (%S+) (%S+)\n')
-  redis.call('ZREM', KEYS[2], m)
-  if id then redis.call('HDEL', KEYS[3], id) end
   local n = 1
-  if id then n = redis.call('HINCRBY', KEYS[4], id, 1) end
-  if tonumber(ARGV[2]) > 0 and n >= tonumber(ARGV[2]) then
-    redis.call('LPUSH', KEYS[5], m)
+  local isDead = false
+  if id then
+    n = num(redis.call('HGET', KEYS[4], id))
+    if n == nil then isDead = true else n = n + 1 end
+  end
+  if not isDead and tonumber(ARGV[2]) > 0 and n >= tonumber(ARGV[2]) then isDead = true end
+  if isDead then
+    redis.call('LPUSH', KEYS[5], m)    -- destination first
     if id then redis.call('HDEL', KEYS[4], id) end
-    if b then
-      local f = b .. '|' .. a
-      local k = redis.call('HINCRBY', KEYS[6], f, -1)
-      if k <= 0 then redis.call('HDEL', KEYS[6], f) end
-    end
+    if b then idxadd(KEYS[6], b .. '|' .. a, -1) end
     dead[#dead + 1] = m
   else
     redis.call('LPUSH', KEYS[1], m)
+    if id then redis.call('HSET', KEYS[4], id, n) end
   end
+  if id then redis.call('HDEL', KEYS[3], id) end
+  redis.call('ZREM', KEYS[2], m)       -- source last
 end
 return dead`)
 
@@ -386,10 +423,10 @@ func (it Item) String() string {
 
 var enqueueIfAbsentScript = redis.NewScript(luaPrelude + `
 if not (need(KEYS[1], 'list') and need(KEYS[2], 'hash')) then return redis.error_reply('WRONGTYPE feature queue key') end
-local n = redis.call('HGET', KEYS[2], ARGV[2])
-if n and tonumber(n) > 0 then return 0 end
+local n = num(redis.call('HGET', KEYS[2], ARGV[2]))
+if n ~= nil and n > 0 then return 0 end
 redis.call('LPUSH', KEYS[1], ARGV[1])
-redis.call('HINCRBY', KEYS[2], ARGV[2], 1)
+idxadd(KEYS[2], ARGV[2], 1)
 return 1`)
 
 // EnqueueIfAbsent adds the item only when no item for the same booking+attempt is queued or claimed,

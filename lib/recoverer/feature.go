@@ -145,7 +145,10 @@ func (c *Client) postEvidenceKind(ctx context.Context, bookingId, attemptId, pay
 		return "", fmt.Errorf("failed to record attempt evidence: status %d: %s", resp.StatusCode, safelog.Body(body))
 	}
 	var res zinc.AttemptEvidenceRes
-	_ = json.Unmarshal(body, &res)
+	if jerr := json.Unmarshal(body, &res); jerr != nil || (res.Kind != zinc.EvidenceVerified && res.Kind != zinc.EvidenceObserved) {
+		// a 2xx without a recognised kind proves nothing was recorded: the proof stays with the item
+		return "", fmt.Errorf("attempt evidence answered 2xx without a recognised kind (%q): keeping the proof and retrying", res.Kind)
+	}
 	c.logger.Info().Ctx(ctx).Str("bookingId", bookingId).Str("asked", kind).Str("recorded", res.Kind).Str("source", source).Msg("Attempt evidence recorded in zinc")
 	return res.Kind, nil
 }
@@ -474,6 +477,9 @@ func (c *Client) workFeatureItem(ctx context.Context, q *featureq.Queue, it *fea
 
 	disc := &discovery{} // numbers discovered in THIS pass, from the moment a scan matched
 	persist := func(pctx context.Context, d lib.RecoverDto) error {
+		if c.failPersist {
+			return errors.New("payload update failed (test)")
+		}
 		enc, err := c.encr.EncryptAny(d)
 		if err != nil {
 			return err
@@ -544,18 +550,21 @@ func (c *Client) workFeatureItem(ctx context.Context, q *featureq.Queue, it *fea
 			return
 		}
 	}
-	// numbers found in this pass whose store failed are stored again NOW (still under the lease), so
-	// the requeued item and any dead letter carry them
-	if dd, set, stored := disc.get(); set && !stored {
-		if serr := persist(leaseCtx, dd); serr != nil {
-			c.logger.Error().Ctx(ctx).Err(serr).Str("bookingId", it.BookingID).Str("alert", "feature_numbers_unstored").Msg("ALERT: discovered ticket numbers could not be stored in the feature item")
+	// numbers found in this pass travel INTO the Nack itself: the requeued entry or the dead letter is
+	// written with the ENRICHED payload even when every earlier payload update failed
+	enriched := ""
+	if dd, set, _ := disc.get(); set {
+		if enc, eerr := c.encr.EncryptAny(dd); eerr == nil {
+			enriched = enc
+		} else {
+			c.logger.Error().Ctx(ctx).Err(eerr).Str("bookingId", it.BookingID).Str("alert", "feature_numbers_unstored").Msg("ALERT: discovered ticket numbers could not be encrypted into the feature item")
 		}
 	}
 	if lost.Load() {
 		return
 	}
 	mu.Lock()
-	res, err := q.Nack(ctx, it, true, budget)
+	res, err := q.NackWith(ctx, it, true, budget, enriched)
 	mu.Unlock()
 	if err != nil {
 		c.logger.Error().Ctx(ctx).Err(err).Str("bookingId", it.BookingID).Msg("Failed to hand a feature item back")
@@ -654,4 +663,18 @@ func (c *Client) featureBookings(ctx context.Context) ([]string, error) {
 func (d *discovery) has() bool {
 	dto, set, _ := d.get()
 	return set && (dto.BookingNo != "" || dto.TicketNo != "")
+}
+
+// processTracked is processItem that keeps what a scan discovered even when the pass fails: the item a
+// caller requeues carries the numbers, not the pre-scan one (sweep and plain drain have no queue entry
+// to update in place)
+func (c *Client) processTracked(ctx context.Context, dto lib.RecoverDto) (lib.RecoverDto, error) {
+	disc := &discovery{}
+	resolved, err := c.processItem(context.WithValue(ctx, discoveryKey{}, disc), dto)
+	if err != nil && disc.has() {
+		dd, _, _ := disc.get()
+		resolved.BookingNo, resolved.TicketNo, resolved.Time, resolved.EvidenceKind, resolved.PayToken = dd.BookingNo, dd.TicketNo, dd.Time, dd.EvidenceKind, dd.PayToken
+		resolved.Feature = true
+	}
+	return resolved, err
 }

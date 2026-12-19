@@ -58,6 +58,8 @@ type Client struct {
 	// bookings carry a feature item before it runs. Off = a feature-index failure never blocks the
 	// ordinary expiry.
 	slotAware bool
+	// failPersist makes every feature item payload update fail (tests only)
+	failPersist bool
 	// featureQ overrides the feature recover queue (tests only); nil = built from stateRedis
 	featureQ *featureq.Queue
 	// scanFn overrides the KTMB ticket scan (tests only); nil = real KTMB
@@ -214,7 +216,7 @@ func (c *Client) Drain(ctx context.Context) (map[string]bool, error) {
 			}
 			handled[dto.BookingId] = true
 			c.logger.Info().Ctx(ctx).Str("bookingId", dto.BookingId).Int("attempts", dto.Attempts).Msg("Processing recover item")
-			resolved, pErr := c.processItem(ctx, dto)
+			resolved, pErr := c.processTracked(ctx, dto)
 			if pErr != nil {
 				c.requeueAfter(ctx, resolved, pErr, "Failed to process recover item, requeueing")
 			}
@@ -278,7 +280,7 @@ func (c *Client) Sweep(ctx context.Context, skip map[string]bool) error {
 		if dto.BookingId == "" || skip[dto.BookingId] || queued[dto.BookingId] || c.featureQueued(ctx, dto) {
 			continue
 		}
-		if resolved, err := c.processItem(ctx, dto); err != nil {
+		if resolved, err := c.processTracked(ctx, dto); err != nil {
 			// requeue with an attempt count so the failure is durably counted:
 			// repeated failures escalate to RequireManualIntervention (§5.7)
 			// instead of silently retrying every sweep forever. The live queue
@@ -426,7 +428,10 @@ func (c *Client) requeueItem(ctx context.Context, dto lib.RecoverDto, countAttem
 	if countAttempt {
 		dto.Attempts++
 	}
-	if countAttempt && dto.Attempts >= c.config.MaxAttempts {
+	// an item that carries ticket numbers is never parked-and-dropped here: zinc may hold no evidence of
+	// them, so it goes back to the leased feature queue, whose retry budget dead-letters it WITH them
+	carriesNumbers := dto.Feature && (dto.BookingNo != "" || dto.TicketNo != "")
+	if countAttempt && dto.Attempts >= c.config.MaxAttempts && !carriesNumbers {
 		c.logger.Error().Ctx(ctx).Str("bookingId", dto.BookingId).Int("attempts", dto.Attempts).
 			Msg("Recover item exceeded max attempts, parking for manual intervention")
 		if c.parkExhausted(ctx, dto) {
