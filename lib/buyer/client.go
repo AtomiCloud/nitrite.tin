@@ -376,8 +376,8 @@ func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingD
 				}
 				return nil
 			},
-			AfterComplete: func(hctx context.Context, bookingNo, ticketNo string) {
-				c.recordEvidenceNow(hctx, data.Id, attemptID, fx, bookingNo, ticketNo, t, func(dctx context.Context) error {
+			AfterComplete: func(hctx context.Context, bookingNo, ticketNo string) error {
+				return c.recordEvidenceNow(hctx, data.Id, attemptID, fx, bookingNo, ticketNo, t, func(dctx context.Context) error {
 					return c.queueEvidencePending(dctx, data.Id, direction, date, t, p, bookingNo, ticketNo, attemptID, fx)
 				})
 			},

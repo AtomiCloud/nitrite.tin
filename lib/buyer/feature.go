@@ -184,8 +184,9 @@ func (c *Client) writeVerifiedEvidence(ctx context.Context, id openapi_types.UUI
 
 // recordEvidenceNow is the AfterComplete hook: right after KTMB Complete returned the
 // booking and ticket numbers (before printing) the verified evidence is written, with
-// one retry, so a crash during printing or reporting can never lose the ticket.
-func (c *Client) recordEvidenceNow(ctx context.Context, id openapi_types.UUID, attemptID string, fx *featureState, bookingNo, ticketNo, train string, durable func(ctx context.Context) error) {
+// one retry, so a crash during printing or reporting can never lose the ticket. It returns nil only
+// once something durable holds the numbers: zinc's commit or the fallback recover item.
+func (c *Client) recordEvidenceNow(ctx context.Context, id openapi_types.UUID, attemptID string, fx *featureState, bookingNo, ticketNo, train string, durable func(ctx context.Context) error) error {
 	ectx, cancel := detached(ctx, parkTimeout)
 	defer cancel()
 	err := retryBackoffCtx(ectx, 2, func(int) error {
@@ -195,17 +196,22 @@ func (c *Client) recordEvidenceNow(ctx context.Context, id openapi_types.UUID, a
 		c.logger.Error().Ctx(ctx).Err(err).Str("bookingId", id.String()).Str("bookingNo", bookingNo).Msg("Could not write the verified evidence yet (the numbers go into the recover item)")
 		// before anything else happens to these numbers (the sleep, the print): a durable, encrypted
 		// recover item that any worker can use to retry the write
-		if durable != nil {
-			if derr := durable(ectx); derr != nil {
-				c.logger.Error().Ctx(ctx).Err(derr).Str("bookingId", id.String()).Msg("Could not queue the evidence-pending recover item either; the pay intent still holds the attempt")
-			} else {
-				fx.evidenceQueued = true
-			}
+		// (its OWN detached budget: the evidence retries above may have used the whole one)
+		if durable == nil {
+			return fmt.Errorf("evidence not committed and no durable fallback: %w", err)
 		}
-		return
+		dctx, dcancel := detached(ctx, parkTimeout)
+		defer dcancel()
+		if derr := durable(dctx); derr != nil {
+			c.logger.Error().Ctx(ctx).Err(derr).Str("bookingId", id.String()).Msg("Could not queue the evidence-pending recover item either; the pay intent still holds the attempt")
+			return fmt.Errorf("no durable record of the ticket numbers: %w", derr)
+		}
+		fx.evidenceQueued = true
+		return nil
 	}
 	fx.evidenceOK = true
 	c.logger.Info().Ctx(ctx).Str("bookingId", id.String()).Str("bookingNo", bookingNo).Msg("Verified evidence recorded in zinc")
+	return nil
 }
 
 // errCompleteStale: zinc answered a feature row's complete with 409 stale. It is NOT

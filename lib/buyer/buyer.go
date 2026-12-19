@@ -48,8 +48,10 @@ type BuyHooks struct {
 	BeforePay func(ctx context.Context) error
 	// AfterComplete runs right after KTMB Complete answered with booking and ticket
 	// numbers and BEFORE the ticket is printed (multi-slot feature rows: it writes the
-	// verified evidence). It cannot fail the purchase.
-	AfterComplete func(ctx context.Context, bookingNo, ticketNo string)
+	// verified evidence). It returns an error only when NO durable record of the numbers
+	// exists (zinc did not commit and the fallback item was not written): the ticket is then not
+	// printed or slept on, and the purchase is parked as purchased-but-unreported.
+	AfterComplete func(ctx context.Context, bookingNo, ticketNo string) error
 	// Feature marks a multi-slot / party booking: ANY Pay failure (including a known
 	// revertPatterns refusal) is uncertain and never releases the seat, because once the
 	// pay fence was granted the row is never re-opened for another train.
@@ -163,7 +165,12 @@ func (c *Buyer) Buy(ctx context.Context, userData, bookingData string, p Passeng
 		}
 	}
 
-	pay, err := c.ktmb.PayContext(ctx, ud2, bd2, "KtmbEWallet", passenger.Data.PaymentAmount)
+	var pay ktmb.GenericRes[ktmb.PaymentRes]
+	if feature {
+		pay, err = c.ktmb.PayContextStrict(ctx, ud2, bd2, "KtmbEWallet", passenger.Data.PaymentAmount)
+	} else {
+		pay, err = c.ktmb.PayContext(ctx, ud2, bd2, "KtmbEWallet", passenger.Data.PaymentAmount)
+	}
 	if err != nil {
 		c.logger.Error().Err(err).Msg("Failed to pay")
 		// the request may have reached KTMB: never release, reconcile first
@@ -203,7 +210,10 @@ func (c *Buyer) Buy(ctx context.Context, userData, bookingData string, p Passeng
 	if idErr == nil {
 		for _, h := range hooks {
 			if h.AfterComplete != nil {
-				h.AfterComplete(ctx, bookingNo, ticketNo)
+				if e := h.AfterComplete(ctx, bookingNo, ticketNo); e != nil {
+					c.logger.Error().Err(e).Str("bookingNo", bookingNo).Msg("Purchase succeeded but no durable record of the ticket exists, not printing; parking")
+					return PurchaseResult{}, &PurchasedError{BookingNo: bookingNo, TicketNo: ticketNo, Cause: e}
+				}
 			}
 		}
 	}

@@ -785,6 +785,7 @@ func ReconstructDto(b zinc.BookingPrincipalRes) lib.RecoverDto {
 		PassportExpiry: safeHeliumExpiry(lib.Deref(b.Passenger.PassportExpiry)),
 		PassportNumber: lib.Deref(b.Passenger.PassportNumber),
 		AttemptId:      attemptIdOf(b),
+		Feature:        zinc.IsFeatureRow(b),
 		Reconstructed:  true,
 	}
 }

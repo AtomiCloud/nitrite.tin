@@ -27,6 +27,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -372,7 +373,52 @@ func (q *Queue) EnqueueIfAbsent(ctx context.Context, bookingID, attemptID, paylo
 	return got == 1, err
 }
 
-// Claimed is the number of items currently claimed by a worker (or waiting to be reclaimed)
-func (q *Queue) Claimed(ctx context.Context) (int64, error) {
-	return q.rdb.ZCard(ctx, q.processingKey()).Result()
+var updatePayloadScript = redis.NewScript(`
+local id = string.match(ARGV[1], '^(%S+) ')
+if redis.call('HGET', KEYS[2], id) ~= ARGV[2] then return 0 end
+local s = redis.call('ZSCORE', KEYS[1], ARGV[1])
+if not s then return 0 end
+redis.call('ZREM', KEYS[1], ARGV[1])
+redis.call('ZADD', KEYS[1], s, ARGV[3])
+return 1`)
+
+// UpdatePayload replaces the payload of a CLAIMED item in place (same id, same lease, same
+// expiry), atomically and only with the claim's lease token. A worker that discovered something
+// durable about the item (ticket numbers found by a scan) stores it here, so every later retry,
+// reclaim and dead-letter carries it. On success it.Member and it.Payload are the new ones; false
+// means the lease is no longer this worker's. The caller serialises it with Heartbeat.
+func (q *Queue) UpdatePayload(ctx context.Context, it *Item, payload string) (bool, error) {
+	nm := member(it.ID, it.BookingID, it.AttemptID, payload)
+	got, err := updatePayloadScript.Run(ctx, q.rdb, []string{q.processingKey(), q.leasesKey()}, it.Member, it.Token, nm).Int()
+	if err != nil || got != 1 {
+		return false, err
+	}
+	it.Member, it.Payload = nm, payload
+	return true, nil
+}
+
+// Bookings lists the booking ids that have an item queued or claimed (the index holds one count per
+// booking+attempt), for the bulk recovery expiry to exclude.
+func (q *Queue) Bookings(ctx context.Context) ([]string, error) {
+	all, err := q.rdb.HGetAll(ctx, q.indexKey()).Result()
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	var out []string
+	for f, v := range all {
+		if n, e := strconv.Atoi(v); e != nil || n <= 0 {
+			continue
+		}
+		b := f
+		if i := strings.IndexByte(f, '|'); i >= 0 {
+			b = f[:i]
+		}
+		if !seen[b] {
+			seen[b] = true
+			out = append(out, b)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
 }

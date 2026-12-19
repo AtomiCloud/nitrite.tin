@@ -266,10 +266,12 @@ func (w *sworld) zincHandler() http.Handler {
 				http.Redirect(rw, r, "/elsewhere/granted", http.StatusTemporaryRedirect)
 				return
 			}
+			// zinc answers EXACTLY attemptId, payToken and payStartedAt ({ATT}/{TOK} echo the request)
 			body := w.payingBody
 			if body == "" {
-				body = `{"payStartedAt":"2027-01-01T00:00:00Z"}`
+				body = `{"attemptId":"{ATT}","payToken":"{TOK}","payStartedAt":"2027-01-01T00:00:00Z"}`
 			}
+			body = strings.ReplaceAll(strings.ReplaceAll(body, "{ATT}", r.URL.Query().Get("attemptId")), "{TOK}", r.URL.Query().Get("payToken"))
 			rw.Header().Set("Content-Type", "application/json")
 			_, _ = rw.Write([]byte(body))
 		case strings.HasPrefix(r.URL.Path, "/elsewhere/"):
@@ -352,7 +354,7 @@ func (w *sworld) ktmbHandler() http.Handler {
 			out(true, "m", map[string]any{"bookingData": "bd3"})
 		case "UpdatePayment":
 			if w.ktmbPayRedirect {
-				http.Redirect(rw, r, r.URL.Path+"2", http.StatusTemporaryRedirect)
+				http.Redirect(rw, r, "http://"+r.Host+"/v1/bookshuttle/UpdatePayment2", http.StatusTemporaryRedirect)
 				return
 			}
 			switch w.payMode {
@@ -1170,9 +1172,12 @@ func TestPayingGenericOKIsNotAGrant(t *testing.T) {
 	for name, body := range map[string]string{
 		"empty object":    `{}`,
 		"not json":        `ok`,
-		"other attempt":   `{"payStartedAt":"2027-01-01T00:00:00Z","attemptId":"cccccccc-0000-4000-8000-00000000000c"}`,
-		"other token":     `{"payStartedAt":"2027-01-01T00:00:00Z","payToken":"someone-else"}`,
-		"zero started at": `{"payStartedAt":"0001-01-01T00:00:00Z"}`,
+		"other attempt":   `{"attemptId":"cccccccc-0000-4000-8000-00000000000c","payToken":"{TOK}","payStartedAt":"2027-01-01T00:00:00Z"}`,
+		"other token":     `{"attemptId":"{ATT}","payToken":"someone-else","payStartedAt":"2027-01-01T00:00:00Z"}`,
+		"zero started at": `{"attemptId":"{ATT}","payToken":"{TOK}","payStartedAt":"0001-01-01T00:00:00Z"}`,
+		"no started at":   `{"attemptId":"{ATT}","payToken":"{TOK}"}`,
+		"no attempt echo": `{"payToken":"{TOK}","payStartedAt":"2027-01-01T00:00:00Z"}`,
+		"no token echo":   `{"attemptId":"{ATT}","payStartedAt":"2027-01-01T00:00:00Z"}`,
 	} {
 		w := newSWorld(t)
 		w.rows = []srow{featureRow("01")}
@@ -1186,11 +1191,11 @@ func TestPayingGenericOKIsNotAGrant(t *testing.T) {
 	}
 }
 
-// a grant echoing the right attempt and token is accepted
+// the production schema: attemptId, payToken and payStartedAt, all echoed correctly
 func TestPayingGrantEchoIsAccepted(t *testing.T) {
 	w := newSWorld(t)
 	w.rows = []srow{featureRow("01")}
-	w.payingBody = `{"payStartedAt":"2027-01-01T00:00:00Z","attemptId":"` + attA + `"}`
+	w.payingBody = `{"attemptId":"{ATT}","payToken":"{TOK}","payStartedAt":"2027-01-01T00:00:00Z"}`
 	if err := w.buy(w.client(slotCfg())); err != nil {
 		t.Fatal(err)
 	}
@@ -1201,7 +1206,7 @@ func TestPayingGrantEchoIsAccepted(t *testing.T) {
 
 // KTMB answers Pay with a 307: it is never replayed at the target; the outcome is uncertain (parked)
 func TestKtmbPayRedirectIsNeverReplayed(t *testing.T) {
-	for _, row := range []srow{featureRow("01"), ordinaryRow("01")} {
+	for _, row := range []srow{featureRow("01")} {
 		w := newSWorld(t)
 		w.rows = []srow{row}
 		w.ktmbPayRedirect = true
@@ -1334,5 +1339,36 @@ func TestCapabilitiesProbesAreSerialised(t *testing.T) {
 	c.refreshCapabilities(context.Background())
 	if c.slotAwareOn(context.Background()) {
 		t.Fatal("the latest probe (failed) must win")
+	}
+}
+
+// evidence NOT committed and the fallback item NOT written: nothing is printed, the pay intent stays
+func TestNoDurableRecordMeansNoPrintAndTheIntentStays(t *testing.T) {
+	w := newSWorld(t)
+	w.rows = []srow{featureRow("01")}
+	w.evidenceStatus = 500
+	w.rc.Set(context.Background(), "recover-feature", "not-a-list", 0) // the feature queue cannot take the item
+	if err := w.buy(w.client(slotCfg())); err != nil {
+		t.Logf("buy: %v", err)
+	}
+	if w.count("ktmb:PrintTicketPdf") != 0 {
+		t.Fatalf("the ticket must not be printed without a durable record: %s", w.log())
+	}
+	if w.intents() != 1 {
+		t.Fatalf("the pay intent must stay: %d", w.intents())
+	}
+	if w.cancels() != 0 || w.count("pay-not-sent") != 0 {
+		t.Fatalf("a paid seat is never released: %s", w.log())
+	}
+}
+
+// KTMB Pay redirects are refused for FEATURE rows only: ordinary rows keep the shared client
+func TestOrdinaryPayKeepsTheDefaultRedirectBehaviour(t *testing.T) {
+	w := newSWorld(t)
+	w.rows = []srow{ordinaryRow("01")}
+	w.ktmbPayRedirect = true
+	_ = w.buy(w.client(slotCfg()))
+	if w.count("ktmb:UpdatePayment2") == 0 {
+		t.Fatalf("an ordinary row's Pay is byte-identical to before (redirects followed): %s", w.log())
 	}
 }

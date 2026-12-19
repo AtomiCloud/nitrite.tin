@@ -232,7 +232,21 @@ func (k *Ktmb) SetPassengerContext(ctx context.Context, userData, bookingData st
 }
 
 func (k *Ktmb) PayContext(ctx context.Context, userData, bookingData, method string, amount float32) (GenericRes[PaymentRes], error) {
-	client := NewHttp[PayReq, GenericRes[PaymentRes]](k.NewApp()).WithoutRedirects()
+	return k.pay(ctx, userData, bookingData, method, amount, false)
+}
+
+// PayContextStrict is PayContext that never follows a redirect (a 307/308 would replay the money
+// POST at another URL): a 3xx is an error and the outcome is treated as uncertain. Used for
+// multi-slot / party (feature) rows only; ordinary rows keep PayContext byte for byte.
+func (k *Ktmb) PayContextStrict(ctx context.Context, userData, bookingData, method string, amount float32) (GenericRes[PaymentRes], error) {
+	return k.pay(ctx, userData, bookingData, method, amount, true)
+}
+
+func (k *Ktmb) pay(ctx context.Context, userData, bookingData, method string, amount float32, strict bool) (GenericRes[PaymentRes], error) {
+	client := NewHttp[PayReq, GenericRes[PaymentRes]](k.NewApp())
+	if strict {
+		client = client.WithoutRedirects()
+	}
 
 	req := PayReq{
 		BookingData:    bookingData,

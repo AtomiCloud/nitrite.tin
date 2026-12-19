@@ -34,6 +34,9 @@ type RecoverDto struct {
 	// EvidencePending: BookingNo/TicketNo came from KTMB Complete (Time is the train) but
 	// zinc has not committed the verified evidence yet; any worker retries the write.
 	EvidencePending bool `json:"evidencePending,omitempty"`
+	// EvidenceKind is the kind of evidence (verified / observed) the numbers of a scan-discovered
+	// item are to be recorded as; stored with the numbers so retries and dead letters keep it.
+	EvidenceKind string `json:"evidenceKind,omitempty"`
 	// Reconstructed marks an item rebuilt from zinc by the sweep (never queued, so
 	// never serialized): nothing the buyer knew about Pay came with it
 	Reconstructed bool `json:"-"`

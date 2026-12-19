@@ -16,6 +16,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/AtomiCloud/nitrite.tin/lib"
@@ -255,6 +257,7 @@ func (c *Client) processFenced(ctx context.Context, l zerolog.Logger, dto lib.Re
 		if holder := holderOf(slot, dto.BookingId, m.BookingNo); holder != nil {
 			l.Error().Str("ktmbBookingNo", m.BookingNo).Str("holderId", holder.Id.String()).
 				Msg("The ticket on our KTMB account is recorded on another booking: recording it as observed and parking for manual intervention")
+			dto = c.persistDiscovered(ctx, dto, train, m.BookingNo, m.TicketNo, "", zinc.EvidenceObserved)
 			return c.observeAndPark(ctx, dto, train, m.BookingNo, m.TicketNo)
 		}
 	}
@@ -275,12 +278,14 @@ func (c *Client) processFenced(ctx context.Context, l zerolog.Logger, dto lib.Re
 			continue
 		}
 		l.Info().Str("ktmbBookingNo", m.BookingNo).Msg("Ticket on our KTMB account is linked to this attempt and the buyer held its grant: recording verified evidence and completing")
+		dto = c.persistDiscovered(ctx, dto, train, m.BookingNo, m.TicketNo, token, zinc.EvidenceVerified)
 		if e := c.postEvidence(ctx, dto.BookingId, dto.AttemptId, token, zinc.EvidenceVerified, m.BookingNo, m.TicketNo, train, "recoverer-scan"); e != nil {
 			return e
 		}
 		return c.completeBooking(ctx, dto.BookingId, m.BookingNo, m.TicketNo, dto.AttemptId, pdf, train)
 	}
 	l.Error().Msg("A ticket for this passenger and train exists but nothing ties it to this attempt: recording it as observed and parking for manual intervention")
+	dto = c.persistDiscovered(ctx, dto, train, matches[0].BookingNo, matches[0].TicketNo, "", zinc.EvidenceObserved)
 	return c.observeAndPark(ctx, dto, train, matches[0].BookingNo, matches[0].TicketNo)
 }
 
@@ -388,16 +393,32 @@ func (c *Client) alertDeadLetter(ctx context.Context, it featureq.Item, why stri
 		Msg("ALERT: a feature recover item spent its retry budget (" + why + ") and moved to the dead-letter list; a human must reconcile it")
 }
 
-// workFeatureItem processes one claimed item under a heartbeat, then acks or nacks it
+// workFeatureItem processes one claimed item under a heartbeat, then acks or nacks it.
+//
+// The lease is held for the WHOLE pass, finalisation included: the heartbeat only stops when this
+// function returns. Expiry is enforced locally too: if no heartbeat extended the lease in time
+// (including on a Redis error) or another worker reclaimed it, the lease context is cancelled at
+// once and no further zinc write happens for the item.
 func (c *Client) workFeatureItem(ctx context.Context, q *featureq.Queue, it *featureq.Item, budget int) {
 	lease := c.featureLease()
-	// processing runs on the LEASE context: losing the lease (reclaimed by another worker) cancels it,
-	// so an old and a new owner never act in zinc at the same time
 	leaseCtx, cancelLease := context.WithCancel(ctx)
 	defer cancelLease()
-	hbCtx, stop := context.WithCancel(leaseCtx)
-	defer stop()
+	var lost atomic.Bool
+	lose := func(why string) {
+		if lost.CompareAndSwap(false, true) {
+			c.logger.Warn().Str("bookingId", it.BookingID).Str("why", why).Msg("Lost the lease of a feature recover item, stopping all work on it")
+		}
+		cancelLease()
+	}
+	// the local expiry: re-armed by every successful heartbeat
+	expiry := time.AfterFunc(lease, func() { lose("the lease expired before a heartbeat extended it") })
+	defer expiry.Stop()
+
+	var mu sync.Mutex // serialises heartbeat with payload updates (both address the entry by it.Member)
+	hbDone := make(chan struct{})
+	hbCtx, stop := context.WithCancel(ctx)
 	go func() {
+		defer close(hbDone)
 		every := lease / 3
 		if every <= 0 {
 			every = time.Second
@@ -409,15 +430,41 @@ func (c *Client) workFeatureItem(ctx context.Context, q *featureq.Queue, it *fea
 			case <-hbCtx.Done():
 				return
 			case <-t.C:
+				mu.Lock()
 				ok, err := q.Heartbeat(hbCtx, it, time.Now(), lease)
-				if err == nil && !ok {
-					c.logger.Warn().Str("bookingId", it.BookingID).Msg("Lost the lease of a feature recover item: it was reclaimed, stopping work on it")
-					cancelLease()
+				mu.Unlock()
+				switch {
+				case err != nil:
+					// not extended: the local expiry timer keeps running and will cut the work off
+					c.logger.Warn().Err(err).Str("bookingId", it.BookingID).Msg("Feature item heartbeat failed")
+				case !ok:
+					lose("it was reclaimed by another worker")
 					return
+				default:
+					expiry.Reset(lease)
 				}
 			}
 		}
 	}()
+	defer func() { stop(); <-hbDone }()
+
+	persist := func(pctx context.Context, d lib.RecoverDto) error {
+		enc, err := c.encr.EncryptAny(d)
+		if err != nil {
+			return err
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		ok, err := q.UpdatePayload(pctx, it, enc)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			lose("the payload update found the lease gone")
+			return errors.New("lease lost")
+		}
+		return nil
+	}
 
 	dto, derr := c.encr.DecryptAny(it.Payload)
 	var resolved lib.RecoverDto
@@ -427,9 +474,12 @@ func (c *Client) workFeatureItem(ctx context.Context, q *featureq.Queue, it *fea
 		perr = derr
 	} else {
 		c.logger.Info().Ctx(ctx).Str("bookingId", dto.BookingId).Int("attempts", it.Attempts).Msg("Processing feature recover item")
-		resolved, perr = c.processItem(leaseCtx, dto)
+		resolved, perr = c.processItem(withPersister(leaseCtx, persist), dto)
 	}
-	stop()
+	if lost.Load() {
+		// its new owner finishes the item: no ack, no nack, no zinc write from here
+		return
+	}
 	if perr == nil {
 		if ok, err := q.Ack(ctx, it); err != nil || !ok {
 			c.logger.Warn().Ctx(ctx).Err(err).Bool("owned", ok).Str("bookingId", it.BookingID).Msg("Feature item not acknowledged (the lease was lost): its new owner finishes it")
@@ -439,21 +489,29 @@ func (c *Client) workFeatureItem(ctx context.Context, q *featureq.Queue, it *fea
 	var wait *uncertainWaitError
 	if errors.As(perr, &wait) {
 		c.logger.Info().Ctx(ctx).Str("bookingId", it.BookingID).Msg("Feature item waits out the grace without spending an attempt")
+		mu.Lock()
 		_, _ = q.Nack(ctx, it, false, budget)
+		mu.Unlock()
 		return
 	}
 	c.logger.Error().Ctx(ctx).Err(perr).Str("bookingId", it.BookingID).Msg("Failed to process feature recover item")
-	if it.Attempts+1 >= budget && derr == nil && dto.BookingNo == "" && dto.TicketNo == "" {
+	if it.Attempts+1 >= budget && derr == nil && dto.BookingNo == "" && dto.TicketNo == "" && resolved.BookingNo == "" && resolved.TicketNo == "" {
 		// (an item that carries ticket identifiers is never acknowledged on a park: zinc may hold no
 		// evidence of them, so it goes to the dead-letter list WITH its encrypted payload instead)
-		// last attempt: the robot's own safe end is parking the row for a human
+		// last attempt: the robot's own safe end is parking the row for a human. It runs on the lease
+		// context under the same heartbeat, so a lost lease cancels it.
 		resolved.Attempts = it.Attempts + 1
-		if c.parkExhausted(ctx, resolved) {
+		if c.parkExhausted(leaseCtx, resolved) && !lost.Load() {
 			_, _ = q.Ack(ctx, it)
 			return
 		}
+		if lost.Load() {
+			return
+		}
 	}
+	mu.Lock()
 	res, err := q.Nack(ctx, it, true, budget)
+	mu.Unlock()
 	if err != nil {
 		c.logger.Error().Ctx(ctx).Err(err).Str("bookingId", it.BookingID).Msg("Failed to hand a feature item back")
 		return
@@ -463,15 +521,39 @@ func (c *Client) workFeatureItem(ctx context.Context, q *featureq.Queue, it *fea
 	}
 }
 
-// featureWorkInFlight is true while a worker holds a claim on a feature item. The bulk recovery
-// expiry (a single zinc call that cannot be narrowed per booking) defers then, so it can never end
-// a row a claimed item is still reconciling; ordinary rows only wait for the next tick. (Queued but
-// unclaimed items are fenced rows in Recovering: zinc's fence refuses their expiry.)
-func (c *Client) featureWorkInFlight(ctx context.Context) bool {
+type persistKey struct{}
+
+// withPersister gives processing a way to durably store what it discovers about the item (ticket
+// numbers found by a scan) in the claimed queue entry itself
+func withPersister(ctx context.Context, fn func(context.Context, lib.RecoverDto) error) context.Context {
+	return context.WithValue(ctx, persistKey{}, fn)
+}
+
+// persistDiscovered stores the numbers, train, grant token and evidence kind a scan found into the
+// claimed item BEFORE the evidence write is attempted, so a failed write, a crash, a reclaim or the
+// dead-letter list all still carry the only copy of the ticket identifiers. It returns the item
+// updated. A failed store is logged, never fatal: the scan can find the ticket again.
+func (c *Client) persistDiscovered(ctx context.Context, dto lib.RecoverDto, train, bookingNo, ticketNo, token, kind string) lib.RecoverDto {
+	if dto.BookingNo == bookingNo && dto.TicketNo == ticketNo && dto.PayToken == token && dto.EvidenceKind == kind && dto.Time == train {
+		return dto
+	}
+	dto.BookingNo, dto.TicketNo, dto.Time, dto.EvidenceKind = bookingNo, ticketNo, train, kind
+	if token != "" {
+		dto.PayToken = token
+	}
+	if fn, ok := ctx.Value(persistKey{}).(func(context.Context, lib.RecoverDto) error); ok && fn != nil {
+		if err := fn(ctx, dto); err != nil {
+			c.logger.Error().Ctx(ctx).Err(err).Str("bookingId", dto.BookingId).Msg("Could not store the discovered ticket numbers in the feature item")
+		}
+	}
+	return dto
+}
+
+// featureBookings are the bookings with a feature item queued or claimed (the expiry excludes them)
+func (c *Client) featureBookings(ctx context.Context) ([]string, error) {
 	q := c.featureQueue()
 	if q == nil {
-		return false
+		return nil, nil
 	}
-	n, err := q.Claimed(ctx)
-	return err == nil && n > 0
+	return q.Bookings(ctx)
 }

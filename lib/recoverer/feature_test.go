@@ -48,6 +48,7 @@ type fstub struct {
 	completeSt        int
 	slot              []zinc.BookingPrincipalRes // search results (other bookings of the slot)
 	machineMiss       bool
+	expireQuery       []string
 	fenceOnRecovering bool // the fence is granted the moment the row moves to Recovering
 
 	calls    []string
@@ -133,6 +134,11 @@ func (s *fstub) handler() http.Handler {
 				res.Principal.BookingNo = &bn
 			}
 			_ = json.NewEncoder(w).Encode(res)
+		case r.Method == http.MethodPost && strings.HasPrefix(p, "/recovery-expire"):
+			s.mu.Lock()
+			s.expireQuery = append(s.expireQuery, r.URL.RawQuery)
+			s.mu.Unlock()
+			_, _ = w.Write([]byte(`[]`))
 		case r.Method == http.MethodPost && strings.HasPrefix(p, "/recovering/"):
 			s.mu.Lock()
 			if s.fenceOnRecovering {
@@ -178,6 +184,7 @@ type fenv struct {
 	c  *Client
 	s  *fstub
 	rc *redis.Client
+	mr *miniredis.Miniredis
 }
 
 func newFenv(t *testing.T, s *fstub) *fenv {
@@ -202,7 +209,7 @@ func newFenv(t *testing.T, s *fstub) *fenv {
 		return nil, errors.New("unexpected scan")
 	}
 	c.printTicket = printer(map[string]string{"KB1": livePDF, "KB-OTHER": livePDF})
-	return &fenv{c: c, s: s, rc: rc}
+	return &fenv{c: c, s: s, rc: rc, mr: mr}
 }
 
 func fencedStub() *fstub {
@@ -906,19 +913,30 @@ func TestLostLeaseCancelsTheProcessing(t *testing.T) {
 	}
 }
 
-// the bulk expiry defers while a feature item is claimed; ordinary behaviour otherwise
-func TestBulkExpiryDefersWhileAFeatureItemIsClaimed(t *testing.T) {
+// the bulk expiry excludes the bookings that have a feature item queued OR claimed (per booking); with none
+// the call is unchanged (no exclude parameter)
+func TestBulkExpiryExcludesFeatureBookings(t *testing.T) {
 	s := fencedStub()
 	e := newFenv(t, s)
-	e.enqueue(t, featDto())
-	if _, err := e.c.featureQueue().Claim(context.Background(), time.Now(), time.Minute); err != nil {
+	if err := e.c.ExpireRecovery(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.expireQuery) != 1 || s.expireQuery[0] != "" {
+		t.Fatalf("nothing queued: the call is unchanged: %q", s.expireQuery)
+	}
+	e.enqueue(t, featDto()) // queued
+	other := featDto()
+	other.BookingId = "22222222-3333-4444-8555-666666666666"
+	e.enqueue(t, other)
+	if _, err := e.c.featureQueue().Claim(context.Background(), time.Now(), time.Minute); err != nil { // one claimed
 		t.Fatal(err)
 	}
 	if err := e.c.ExpireRecovery(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if s.count("/recovery/expire") != 0 {
-		t.Fatalf("expiry must wait: %v", s.calls)
+	got := s.expireQuery[1]
+	if !strings.Contains(got, "exclude=") || !strings.Contains(got, testBookingId) || !strings.Contains(got, "22222222-3333-4444-8555-666666666666") {
+		t.Fatalf("both bookings must be excluded: %q", got)
 	}
 }
 
@@ -934,5 +952,119 @@ func TestEnqueueIfAbsentDefersToAnExistingItem(t *testing.T) {
 	ok, _ = q.EnqueueIfAbsent(context.Background(), testBookingId, featAttempt, "b")
 	if ok {
 		t.Fatal("second promotion must defer")
+	}
+}
+
+// numbers a scan DISCOVERED are stored in the item before the evidence write: a failed write keeps
+// them through retries, and the dead letter carries them
+func TestDiscoveredNumbersSurviveFailedEvidenceWritesAndDeadLetter(t *testing.T) {
+	s := fencedStub()
+	s.failEvPost = 1000
+	other := "Completed"
+	bn := "KB1"
+	s.slot = []zinc.BookingPrincipalRes{{Id: *uuidOf(t, "99999999-2222-4333-8444-555555555555"), Status: &other, BookingNo: &bn}}
+	e := newFenv(t, s)
+	e.c.scanFn = func(context.Context, time.Time, string, string) ([]foundTicket, error) {
+		return []foundTicket{{BookingNo: "KB1", TicketNo: "KT1"}}, nil
+	}
+	e.c.config.FeatureMaxAttempts = 3
+	e.enqueue(t, featDto()) // an item that carries NO numbers
+	_, _ = e.c.DrainFeature(context.Background())
+	it, err := e.c.featureQueue().Claim(context.Background(), time.Now(), time.Minute)
+	if err != nil || it == nil {
+		t.Fatal("the item must be back on the queue", err)
+	}
+	dto, _ := e.c.encr.DecryptAny(it.Payload)
+	if dto.BookingNo != "KB1" || dto.TicketNo != "KT1" || dto.EvidenceKind != zinc.EvidenceObserved || dto.Time != featTrain {
+		t.Fatalf("the requeued item must carry the discovered numbers: %+v", dto)
+	}
+	_, _ = e.c.featureQueue().Nack(context.Background(), it, false, 3)
+	for i := 0; i < 4; i++ {
+		_, _ = e.c.DrainFeature(context.Background())
+	}
+	dead, _ := e.c.featureQueue().Dead(context.Background())
+	if len(dead) != 1 {
+		t.Fatalf("dead-lettered: %+v", dead)
+	}
+	dd, _ := e.c.encr.DecryptAny(dead[0].Payload)
+	if dd.BookingNo != "KB1" || dd.TicketNo != "KT1" {
+		t.Fatalf("the dead letter carries the numbers: %+v", dd)
+	}
+	if len(s.parked) != 0 {
+		t.Fatalf("never parked-and-acked with numbers it could not record: %v", s.parked)
+	}
+}
+
+// a lost lease stops EVERY zinc write of the old owner, finalisation included
+func TestLostLeaseSkipsFinalZincWrites(t *testing.T) {
+	s := fencedStub()
+	e := newFenv(t, s)
+	e.c.config.FeatureLeaseSeconds = 3
+	e.c.config.FeatureMaxAttempts = 1 // the very first failure would park the row
+	started := make(chan struct{})
+	e.c.scanFn = func(ctx context.Context, _ time.Time, _, _ string) ([]foundTicket, error) {
+		close(started)
+		<-ctx.Done()
+		return nil, errors.New("scan interrupted")
+	}
+	e.enqueue(t, featDto())
+	done := make(chan struct{})
+	go func() { _, _ = e.c.DrainFeature(context.Background()); close(done) }()
+	<-started
+	for _, k := range e.rc.Keys(context.Background(), "*processing*").Val() {
+		e.rc.Del(context.Background(), k)
+	}
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the worker must stop")
+	}
+	if len(s.parked) != 0 || s.count("manual-intervention") != 0 {
+		t.Fatalf("no zinc write after the lease was lost: %v", s.calls)
+	}
+}
+
+// heartbeat ERRORS never keep the work alive past the local expiry
+func TestHeartbeatErrorsEndTheWorkAtTheLocalExpiry(t *testing.T) {
+	s := fencedStub()
+	e := newFenv(t, s)
+	e.c.config.FeatureLeaseSeconds = 1
+	started := make(chan struct{})
+	stopped := make(chan struct{})
+	e.c.scanFn = func(ctx context.Context, _ time.Time, _, _ string) ([]foundTicket, error) {
+		close(started)
+		select {
+		case <-ctx.Done():
+			close(stopped)
+		case <-time.After(15 * time.Second):
+		}
+		return nil, errors.New("scan interrupted")
+	}
+	e.enqueue(t, featDto())
+	go func() { _, _ = e.c.DrainFeature(context.Background()) }()
+	<-started
+	e.mr.Close() // redis is gone: every heartbeat errors
+	select {
+	case <-stopped:
+	case <-time.After(8 * time.Second):
+		t.Fatal("the local lease expiry must cut the work off")
+	}
+}
+
+// a reconstructed item (sweep / manual recover) copies the feature identity from the source row
+func TestReconstructDtoCopiesTheFeatureIdentity(t *testing.T) {
+	st := "Recovering"
+	id := uuidOf(t, testBookingId)
+	ordinary := zinc.BookingPrincipalRes{Id: *id, Status: &st}
+	if ReconstructDto(ordinary).Feature {
+		t.Fatal("an ordinary row is not a feature row")
+	}
+	for name, b := range map[string]zinc.BookingPrincipalRes{
+		"slotOptions": {Id: *id, Status: &st, SlotOptions: &[]string{"08:30:00", "09:00:00"}},
+		"party":       {Id: *id, Status: &st, PartyId: uuidOf(t, featAttempt)},
+	} {
+		if !ReconstructDto(b).Feature {
+			t.Errorf("%s: a feature row must stay a feature row", name)
+		}
 	}
 }

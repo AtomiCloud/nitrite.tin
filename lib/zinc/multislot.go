@@ -276,9 +276,10 @@ type PayFenceGrant struct {
 	PayStartedAt *time.Time `json:"payStartedAt"`
 }
 
-// ValidateGrant checks a 2xx paying answer is a real grant for this attempt and token: it must
-// carry payStartedAt, and attemptId / payToken, when echoed, must be the ones asked for. A
-// generic 200 with no payStartedAt (a proxy, a redirect target, a stub) is not a grant.
+// ValidateGrant checks a 2xx paying answer is a real grant: zinc answers EXACTLY attemptId, payToken
+// and payStartedAt, and ALL THREE are required: the attempt and token must be the ones asked for and
+// payStartedAt must be set. Anything else (a generic 200, a proxy or redirect target, a partial echo)
+// is not a grant and the buyer must not Pay.
 func ValidateGrant(body []byte, attemptId, payToken string) error {
 	var g PayFenceGrant
 	if err := json.Unmarshal(body, &g); err != nil {
@@ -287,11 +288,26 @@ func ValidateGrant(body []byte, attemptId, payToken string) error {
 	if g.PayStartedAt == nil || g.PayStartedAt.IsZero() {
 		return fmt.Errorf("pay fence answer carries no payStartedAt")
 	}
-	if g.AttemptId != "" && !strings.EqualFold(g.AttemptId, attemptId) {
-		return fmt.Errorf("pay fence answer is for another attempt")
+	if g.AttemptId == "" || !strings.EqualFold(g.AttemptId, attemptId) {
+		return fmt.Errorf("pay fence answer is not for this attempt")
 	}
-	if g.PayToken != "" && g.PayToken != payToken {
-		return fmt.Errorf("pay fence answer echoes another token")
+	if g.PayToken == "" || g.PayToken != payToken {
+		return fmt.Errorf("pay fence answer does not echo this token")
 	}
 	return nil
+}
+
+// WithExclude adds exclude=<id,id,...> to POST Booking/recovery/expire: bookings that have a feature
+// recover item queued or claimed in tin and must not be ended by the bulk expiry this tick. Sends
+// nothing for an empty list, so the call stays byte-identical to before when no such item exists.
+func WithExclude(ids []string) RequestEditorFn {
+	return func(_ context.Context, req *http.Request) error {
+		if len(ids) == 0 {
+			return nil
+		}
+		q := req.URL.Query()
+		q.Set("exclude", strings.Join(ids, ","))
+		req.URL.RawQuery = q.Encode()
+		return nil
+	}
 }
