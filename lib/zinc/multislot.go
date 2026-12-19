@@ -39,6 +39,9 @@ const (
 const (
 	EvidenceVerified = "verified"
 	EvidenceObserved = "observed"
+	// EvidenceCandidate is tin-internal (never sent to zinc): a ticket a scan found and has not yet
+	// classified (verified / observed) because a lookup failed; its ownership is checked again on retry
+	EvidenceCandidate = "candidate"
 )
 
 // IsFeatureRow reports whether a booking read carries the multi-slot / party

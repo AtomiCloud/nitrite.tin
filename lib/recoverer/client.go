@@ -15,11 +15,13 @@ import (
 	"github.com/AtomiCloud/nitrite.tin/lib/featureq"
 	"github.com/AtomiCloud/nitrite.tin/lib/ktmb"
 	"github.com/AtomiCloud/nitrite.tin/lib/otelredis"
+	"github.com/AtomiCloud/nitrite.tin/lib/payintent"
 	"github.com/AtomiCloud/nitrite.tin/lib/session"
 	"github.com/AtomiCloud/nitrite.tin/lib/walletlow"
 	"github.com/AtomiCloud/nitrite.tin/lib/zinc"
 	"github.com/AtomiCloud/nitrite.tin/system/config"
 	"github.com/AtomiCloud/nitrite.tin/system/telemetry"
+	"github.com/redis/go-redis/v9"
 	"github.com/robfig/cron"
 	"github.com/rs/zerolog"
 	"go.opentelemetry.io/otel"
@@ -440,9 +442,7 @@ func (c *Client) requeueItem(ctx context.Context, dto lib.RecoverDto, countAttem
 	}
 
 	if dto.Feature {
-		if err := c.enqueueFeature(ctx, dto); err != nil {
-			c.logger.Error().Ctx(ctx).Err(err).Str("bookingId", dto.BookingId).Msg("Failed to requeue the feature recover item; it stays Recovering in zinc for the next sweep")
-		}
+		c.requeueFeatureDurably(ctx, dto)
 		return
 	}
 	enc, err := c.encr.EncryptAny(dto)
@@ -501,3 +501,26 @@ const maxExpireExclude = 500
 
 // SetSlotAware mirrors buyer.slotAware (cmds wires it)
 func (c *Client) SetSlotAware(on bool) { c.slotAware = on }
+
+// requeueFeatureDurably keeps an item (and what its pass discovered) alive: the enqueue is retried and,
+// when the feature queue stays unavailable, the encrypted item goes to the pay-intent outbox (a buyer's
+// drain promotes it). Only when both fail is it left to the next sweep, with a loud alert.
+func (c *Client) requeueFeatureDurably(ctx context.Context, dto lib.RecoverDto) {
+	var err error
+	for i := 0; i < recoverRequeueRetries; i++ {
+		if err = c.enqueueFeature(ctx, dto); err == nil {
+			return
+		}
+		time.Sleep(time.Duration(i+1) * 50 * time.Millisecond)
+	}
+	if c.stateRedis != nil && c.stateRedis.Client != nil {
+		dto.Feature = true
+		if enc, eerr := c.encr.EncryptAny(dto); eerr == nil {
+			if zerr := c.stateRedis.Client.ZAdd(ctx, payintent.DefaultQueue, redis.Z{Score: float64(time.Now().Unix()), Member: enc}).Err(); zerr == nil {
+				c.logger.Warn().Ctx(ctx).Err(err).Str("bookingId", dto.BookingId).Msg("The feature queue is unavailable: the item was parked in the pay-intent outbox")
+				return
+			}
+		}
+	}
+	c.logger.Error().Ctx(ctx).Err(err).Str("alert", "feature_requeue_failed").Str("bookingId", dto.BookingId).Msg("ALERT: failed to requeue the feature recover item anywhere; it stays Recovering in zinc for the next sweep")
+}

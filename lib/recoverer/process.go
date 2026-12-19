@@ -73,10 +73,20 @@ func (c *Client) processInto(ctx context.Context, dto lib.RecoverDto, out *lib.R
 	if c.staleAttempt(ctx, dto) {
 		if dto.Feature || c.attemptToken(ctx, dto) != "" {
 			dto.Feature = true
-			// a feature item's ticket numbers are recorded with zinc before the drop
-			return c.lateProof(ctx, l, dto, nil, "an older payment attempt than the booking's current one")
+			// the Redis pointer is advisory only (a delayed write of an older buyer can move it): proof is
+			// downgraded only after zinc itself says this attempt is not the booking's current one
+			cur, rerr := c.readMachine(ctx, dto.BookingId)
+			if rerr != nil || cur == nil {
+				return fmt.Errorf("feature recover item: the current attempt could not be confirmed with zinc, retrying")
+			}
+			if cur.PaymentAttemptId == nil || cur.PaymentAttemptId.String() != dto.AttemptId {
+				// a feature item's ticket numbers are recorded with zinc before the drop
+				return c.lateProof(ctx, l, dto, cur, "an older payment attempt than the booking's current one")
+			}
+			l.Warn().Str("attemptId", dto.AttemptId).Msg("Redis points at another attempt but zinc says this one is current: the pointer is ignored")
+		} else {
+			return c.dropStale(ctx, l, dto, "an older payment attempt than the booking's current one")
 		}
-		return c.dropStale(ctx, l, dto, "an older payment attempt than the booking's current one")
 	}
 	dto = c.withAttempt(ctx, dto)
 	var stale bool

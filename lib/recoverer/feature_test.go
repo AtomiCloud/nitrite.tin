@@ -20,6 +20,7 @@ import (
 	"github.com/AtomiCloud/nitrite.tin/lib"
 	"github.com/AtomiCloud/nitrite.tin/lib/attempt"
 	"github.com/AtomiCloud/nitrite.tin/lib/otelredis"
+	"github.com/AtomiCloud/nitrite.tin/lib/payintent"
 	"github.com/AtomiCloud/nitrite.tin/lib/zinc"
 	"github.com/AtomiCloud/nitrite.tin/system/config"
 	"github.com/alicebob/miniredis/v2"
@@ -1343,5 +1344,132 @@ func TestRequeueCapNeverDropsAnItemWithNumbers(t *testing.T) {
 	}
 	if has, _ := e.c.featureQueue().Has(context.Background(), testBookingId, featAttempt); !has {
 		t.Fatal("it goes back to the feature queue")
+	}
+}
+
+// ---------------------------------------------------------------- round 6: never downgrade real proof
+
+// a transient slot-lookup error must not turn the candidate into an observation: the retry re-runs the
+// ownership checks and completes with verified evidence
+func TestTransientLookupErrorKeepsTheCandidateUnclassified(t *testing.T) {
+	s := fencedStub()
+	e := newFenv(t, s)
+	_ = attempt.MarkBooked(context.Background(), e.rc, testBookingId, featAttempt, "KB1")
+	_ = attempt.MarkPayToken(context.Background(), e.rc, testBookingId, featAttempt, "tok-9")
+	e.c.scanFn = func(context.Context, time.Time, string, string) ([]foundTicket, error) {
+		return []foundTicket{{BookingNo: "KB1", TicketNo: "KT1"}}, nil
+	}
+	failLookups := 1
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasSuffix(strings.TrimSuffix(r.URL.Path, "/"), "/Booking") && failLookups > 0 {
+			failLookups--
+			w.WriteHeader(500)
+			return
+		}
+		s.handler().ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	e.c.zinc, _ = zinc.NewClient(srv.URL)
+	e.enqueue(t, featDto())
+	_, _ = e.c.DrainFeature(context.Background()) // pass 1: the lookup fails
+	it, _ := e.c.featureQueue().Claim(context.Background(), time.Now(), time.Minute)
+	if it == nil {
+		t.Fatal("requeued")
+	}
+	got, _ := e.c.encr.DecryptAny(it.Payload)
+	if got.EvidenceKind != zinc.EvidenceCandidate || got.BookingNo != "KB1" {
+		t.Fatalf("the requeued item holds an UNCLASSIFIED candidate: %+v", got)
+	}
+	_, _ = e.c.featureQueue().Nack(context.Background(), it, false, 3)
+	_, _ = e.c.DrainFeature(context.Background()) // pass 2: ownership is checked again
+	if len(s.forms) != 1 || len(s.parked) != 0 {
+		t.Fatalf("must complete (verified), not park: forms=%v parked=%v", s.forms, s.parked)
+	}
+	for i, p := range s.evPosts {
+		if p.Kind != zinc.EvidenceVerified || !strings.Contains(s.evQuery[i], "payToken=tok-9") {
+			t.Fatalf("only verified writes: %+v %v", s.evPosts, s.evQuery)
+		}
+	}
+}
+
+// the Redis current-attempt pointer is advisory: zinc says this attempt is current, so valid proof is NOT
+// downgraded to observed
+func TestRedisPointerOfAnotherAttemptDoesNotDowngradeProof(t *testing.T) {
+	s := fencedStub() // zinc: the current attempt IS featAttempt
+	e := newFenv(t, s)
+	_ = attempt.Save(context.Background(), e.rc, testBookingId, "99999999-2222-4333-8444-555555555555", "h", time.Now()) // a delayed older write moved the pointer
+	dto := featDto()
+	dto.BookingNo, dto.TicketNo, dto.PayToken = "KB1", "KT1", "tok"
+	if _, err := e.c.processItem(context.Background(), dto); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.evPosts) != 1 || s.evPosts[0].Kind != zinc.EvidenceVerified || len(s.forms) != 1 {
+		t.Fatalf("valid proof stays verified and completes: %+v %v", s.evPosts, s.forms)
+	}
+	// and when zinc cannot be asked, nothing is downgraded: the pass is retried
+	s2 := fencedStub()
+	s2.machineMiss = true
+	e2 := newFenv(t, s2)
+	_ = attempt.Save(context.Background(), e2.rc, testBookingId, "99999999-2222-4333-8444-555555555555", "h", time.Now())
+	if _, err := e2.c.processItem(context.Background(), dto); err == nil || len(s2.evPosts) != 0 {
+		t.Fatalf("zinc unavailable: retry, no evidence write: %v %+v", err, s2.evPosts)
+	}
+}
+
+// Save moves the current pointer only forward in time
+func TestAttemptSaveIsCompareAndSetByTime(t *testing.T) {
+	s := fencedStub()
+	e := newFenv(t, s)
+	now := time.Now()
+	_ = attempt.Save(context.Background(), e.rc, testBookingId, "new-attempt", "h", now)
+	_ = attempt.Save(context.Background(), e.rc, testBookingId, "old-attempt", "h", now.Add(-time.Minute)) // delayed
+	cur, ok, _ := attempt.Get(context.Background(), e.rc, testBookingId, "")
+	if !ok || cur.AttemptId != "new-attempt" {
+		t.Fatalf("a delayed older Save must not move the pointer: %+v", cur)
+	}
+	if rec, ok, _ := attempt.Get(context.Background(), e.rc, testBookingId, "old-attempt"); !ok || rec.AttemptId != "old-attempt" {
+		t.Fatal("the older record is still written")
+	}
+}
+
+// a foreign/cancelled ticket recorded on another booking never masks the live ticket tied to THIS attempt
+func TestForeignTicketDoesNotMaskTheLinkedLiveTicket(t *testing.T) {
+	s := holderStub(t) // KB1 is recorded on another booking in this stub; use KBX as the foreign one instead
+	other := "Completed"
+	bx := "KBX"
+	s.slot = []zinc.BookingPrincipalRes{{Id: *uuidOf(t, "99999999-2222-4333-8444-555555555555"), Status: &other, BookingNo: &bx}}
+	e := newFenv(t, s)
+	e.c.printTicket = printer(map[string]string{"KB1": livePDF, "KBX": livePDF})
+	_ = attempt.MarkBooked(context.Background(), e.rc, testBookingId, featAttempt, "KB1")
+	_ = attempt.MarkPayToken(context.Background(), e.rc, testBookingId, featAttempt, "tok-9")
+	e.c.scanFn = func(context.Context, time.Time, string, string) ([]foundTicket, error) {
+		return []foundTicket{{BookingNo: "KBX", TicketNo: "KTX"}, {BookingNo: "KB1", TicketNo: "KT1"}}, nil // the foreign one first
+	}
+	if _, err := e.c.processItem(context.Background(), featDto()); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.forms) != 1 || !strings.Contains(s.forms[0]["query"], "bookingNo=KB1") {
+		t.Fatalf("the live linked ticket completes: forms=%v parked=%v ev=%+v", s.forms, s.parked, s.evPosts)
+	}
+	if len(s.parked) != 0 {
+		t.Fatalf("not parked on the unrelated match: %v", s.parked)
+	}
+}
+
+// a failed feature enqueue during a sweep keeps the enriched item in the pay-intent outbox
+func TestFailedFeatureEnqueueFallsBackToTheOutbox(t *testing.T) {
+	s := fencedStub()
+	e := newFenv(t, s)
+	e.rc.Set(context.Background(), "recover-feature", "not-a-list", 0)
+	dto := featDto()
+	dto.BookingNo, dto.TicketNo, dto.EvidenceKind = "KB1", "KT1", zinc.EvidenceCandidate
+	e.c.requeueItem(context.Background(), dto, false)
+	members, _ := e.rc.ZRange(context.Background(), payintent.DefaultQueue, 0, -1).Result()
+	if len(members) != 1 {
+		t.Fatalf("the enriched item must be kept in the outbox: %v", members)
+	}
+	got, _ := e.c.encr.DecryptAny(members[0])
+	if got.BookingNo != "KB1" || got.EvidenceKind != zinc.EvidenceCandidate {
+		t.Fatalf("%+v", got)
 	}
 }

@@ -52,12 +52,20 @@ func Save(ctx context.Context, r redis.Cmdable, bookingId, attemptId, holdId str
 	if err != nil {
 		return err
 	}
-	pipe := r.TxPipeline()
-	pipe.HSet(ctx, key(bookingId), attemptId, string(b), current, attemptId)
-	pipe.Expire(ctx, key(bookingId), ttl)
-	_, err = pipe.Exec(ctx)
-	return err
+	// the record is always written; the current pointer moves only forward in time: a delayed Save of an
+	// OLDER attempt (a stalled buyer) can never overwrite the pointer a newer attempt already set
+	return saveScript.Run(ctx, r, []string{key(bookingId)}, attemptId, string(b), now.UTC().UnixNano(), int64(ttl/time.Second)).Err()
 }
+
+var saveScript = redis.NewScript(`
+redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
+local at = tonumber(redis.call('HGET', KEYS[1], 'currentAt'))
+if at == nil or at <= tonumber(ARGV[3]) then
+  redis.call('HSET', KEYS[1], 'current', ARGV[1])
+  redis.call('HSET', KEYS[1], 'currentAt', ARGV[3])
+end
+redis.call('EXPIRE', KEYS[1], ARGV[4])
+return 1`)
 
 // Get returns the record of attemptId (the current attempt when attemptId is empty)
 func Get(ctx context.Context, r redis.Cmdable, bookingId, attemptId string) (Record, bool, error) {

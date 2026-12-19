@@ -175,7 +175,7 @@ func (c *Client) lateProof(ctx context.Context, l zerolog.Logger, dto lib.Recove
 		return nil
 	}
 	kind, token := zinc.EvidenceObserved, ""
-	if dto.PayToken != "" && dto.EvidenceKind != zinc.EvidenceObserved && mb != nil && mb.PaymentAttemptId != nil && mb.PaymentAttemptId.String() == dto.AttemptId {
+	if dto.PayToken != "" && verifiableKind(dto) && mb != nil && mb.PaymentAttemptId != nil && mb.PaymentAttemptId.String() == dto.AttemptId {
 		kind, token = zinc.EvidenceVerified, dto.PayToken
 	}
 	if err := c.postEvidence(ctx, dto.BookingId, dto.AttemptId, token, kind, dto.BookingNo, dto.TicketNo, trainOf(dto, mb), "recoverer-late-proof"); err != nil {
@@ -211,7 +211,7 @@ func (c *Client) processFenced(ctx context.Context, l zerolog.Logger, dto lib.Re
 	// 2. an item that carries the numbers KTMB Complete returned PLUS the grant token came from the
 	//    grant holder (the buyer); zinc has no verified record yet (the buyer's write failed, or it
 	//    parked before it): any worker writes it now
-	if verified == nil && dto.BookingNo != "" && dto.TicketNo != "" && dto.PayToken != "" && dto.EvidenceKind != zinc.EvidenceObserved {
+	if verified == nil && dto.BookingNo != "" && dto.TicketNo != "" && dto.PayToken != "" && verifiableKind(dto) {
 		got, err := c.postEvidenceKind(ctx, dto.BookingId, dto.AttemptId, dto.PayToken, zinc.EvidenceVerified, dto.BookingNo, dto.TicketNo, train, "recoverer-evidence-pending")
 		if err != nil {
 			return err
@@ -229,7 +229,9 @@ func (c *Client) processFenced(ctx context.Context, l zerolog.Logger, dto lib.Re
 	}
 
 	// 3. numbers without the grant token: a Redis-only link is an observation, not proof
-	if dto.BookingNo != "" && dto.TicketNo != "" {
+	// (a CANDIDATE a previous pass found but could not classify is NOT an observation: it goes through
+	// the ownership checks again below)
+	if dto.BookingNo != "" && dto.TicketNo != "" && dto.EvidenceKind != zinc.EvidenceCandidate {
 		l.Error().Str("bookingNo", dto.BookingNo).Msg("Fenced feature item carries ticket numbers but no grant token: recording them as observed and parking for manual intervention")
 		return c.observeAndPark(ctx, dto, train, dto.BookingNo, dto.TicketNo)
 	}
@@ -243,11 +245,28 @@ func (c *Client) processFenced(ctx context.Context, l zerolog.Logger, dto lib.Re
 		l.Error().Err(perr).Msg("Failed to parse the feature item date/time, parking for manual intervention")
 		return c.parkItem(ctx, dto, "Recovering")
 	}
+	candidate := dto.EvidenceKind == zinc.EvidenceCandidate && dto.BookingNo != "" && dto.TicketNo != ""
 	if target.Before(time.Now().In(c.loc)) {
+		if candidate {
+			// the scan cannot run any more, but the numbers must not vanish: observed evidence + park
+			l.Warn().Msg("Departure already passed with an unclassified ticket candidate: recording it as observed and parking")
+			dto = c.persistDiscovered(ctx, dto, train, dto.BookingNo, dto.TicketNo, "", zinc.EvidenceObserved)
+			return c.observeAndPark(ctx, dto, train, dto.BookingNo, dto.TicketNo)
+		}
 		l.Warn().Msg("Departure already passed, cannot verify against KTMB, parking the fenced feature booking for manual intervention")
 		return c.parkItem(ctx, dto, "Recovering")
 	}
 	matches, scanErr := c.scanOurAccountAll(ctx, target, dto.Direction, dto.PassportNumber)
+	if candidate {
+		// the candidate a previous pass found is re-evaluated even if this scan no longer lists it
+		seen := false
+		for _, m := range matches {
+			seen = seen || m.BookingNo == dto.BookingNo
+		}
+		if !seen {
+			matches = append(matches, foundTicket{BookingNo: dto.BookingNo, TicketNo: dto.TicketNo})
+		}
+	}
 	if len(matches) == 0 {
 		if scanErr != nil {
 			l.Error().Err(scanErr).Msg("KTMB ticket scan inconclusive for a fenced feature booking, will retry")
@@ -268,27 +287,32 @@ func (c *Client) processFenced(ctx context.Context, l zerolog.Logger, dto lib.Re
 	if token == "" {
 		token = c.attemptToken(ctx, dto)
 	}
-	c.noteDiscovered(ctx, dto, train, matches[0].BookingNo, matches[0].TicketNo)
+	// the candidates linked to THIS attempt are evaluated FIRST, so an unrelated (cancelled, foreign)
+	// ticket can never mask the live one that is ours
+	ordered := make([]foundTicket, 0, len(matches))
+	for _, m := range matches {
+		if token != "" && c.attemptLinked(ctx, dto, m.BookingNo) {
+			ordered = append(ordered, m)
+		}
+	}
+	for _, m := range matches {
+		if !(token != "" && c.attemptLinked(ctx, dto, m.BookingNo)) {
+			ordered = append(ordered, m)
+		}
+	}
+	// in memory from here on, UNCLASSIFIED: a transient failure below must not turn the candidate into
+	// an observation (that would skip the ownership checks on the retry)
+	c.noteDiscovered(ctx, dto, train, ordered[0].BookingNo, ordered[0].TicketNo)
 	slot, serr := c.slotBookings(ctx, dto)
 	if serr != nil {
 		return serr
 	}
-	for _, m := range matches {
-		if holder := holderOf(slot, dto.BookingId, m.BookingNo); holder != nil {
-			l.Error().Str("ktmbBookingNo", m.BookingNo).Str("holderId", holder.Id.String()).
-				Msg("The ticket on our KTMB account is recorded on another booking: recording it as observed and parking for manual intervention")
-			dto = c.persistDiscovered(ctx, dto, train, m.BookingNo, m.TicketNo, "", zinc.EvidenceObserved)
-			return c.observeAndPark(ctx, dto, train, m.BookingNo, m.TicketNo)
-		}
-	}
-	if scanErr != nil {
-		// matches may be incomplete: acting on a partial view is only safe for parking
-		l.Warn().Err(scanErr).Msg("Fenced feature booking scan was partial, retrying before deciding")
-		return scanErr
-	}
-	for _, m := range matches {
-		if !c.attemptLinked(ctx, dto, m.BookingNo) || token == "" {
+	for _, m := range ordered {
+		if !(token != "" && c.attemptLinked(ctx, dto, m.BookingNo)) {
 			continue
+		}
+		if holder := holderOf(slot, dto.BookingId, m.BookingNo); holder != nil {
+			continue // recorded on another booking: not provably ours, handled below
 		}
 		state, pdf, e := c.ticketState(ctx, m)
 		if e != nil {
@@ -309,9 +333,22 @@ func (c *Client) processFenced(ctx context.Context, l zerolog.Logger, dto lib.Re
 		}
 		return c.completeBooking(ctx, dto.BookingId, m.BookingNo, m.TicketNo, dto.AttemptId, pdf, train)
 	}
+	for _, m := range ordered {
+		if holder := holderOf(slot, dto.BookingId, m.BookingNo); holder != nil {
+			l.Error().Str("ktmbBookingNo", m.BookingNo).Str("holderId", holder.Id.String()).
+				Msg("The ticket on our KTMB account is recorded on another booking: recording it as observed and parking for manual intervention")
+			dto = c.persistDiscovered(ctx, dto, train, m.BookingNo, m.TicketNo, "", zinc.EvidenceObserved)
+			return c.observeAndPark(ctx, dto, train, m.BookingNo, m.TicketNo)
+		}
+	}
+	if scanErr != nil {
+		// matches may be incomplete: acting on a partial view is only safe for parking
+		l.Warn().Err(scanErr).Msg("Fenced feature booking scan was partial, retrying before deciding")
+		return scanErr
+	}
 	l.Error().Msg("A ticket for this passenger and train exists but nothing ties it to this attempt: recording it as observed and parking for manual intervention")
-	dto = c.persistDiscovered(ctx, dto, train, matches[0].BookingNo, matches[0].TicketNo, "", zinc.EvidenceObserved)
-	return c.observeAndPark(ctx, dto, train, matches[0].BookingNo, matches[0].TicketNo)
+	dto = c.persistDiscovered(ctx, dto, train, ordered[0].BookingNo, ordered[0].TicketNo, "", zinc.EvidenceObserved)
+	return c.observeAndPark(ctx, dto, train, ordered[0].BookingNo, ordered[0].TicketNo)
 }
 
 // observeAndPark records a ticket the recoverer saw (kind `observed`: never proof) with
@@ -605,10 +642,11 @@ func discoveryOf(ctx context.Context) *discovery {
 	return d
 }
 
-// noteDiscovered records a scan match in memory (kind observed, no token) before anything can fail
+// noteDiscovered records a scan match in memory as an UNCLASSIFIED candidate (the grant token stays on
+// the item) before anything can fail
 func (c *Client) noteDiscovered(ctx context.Context, dto lib.RecoverDto, train, bookingNo, ticketNo string) {
 	if d := discoveryOf(ctx); d != nil {
-		dto.BookingNo, dto.TicketNo, dto.Time, dto.EvidenceKind, dto.PayToken = bookingNo, ticketNo, train, zinc.EvidenceObserved, ""
+		dto.BookingNo, dto.TicketNo, dto.Time, dto.EvidenceKind = bookingNo, ticketNo, train, zinc.EvidenceCandidate
 		if _, set, _ := d.get(); !set {
 			d.note(dto, false)
 		}
@@ -677,4 +715,10 @@ func (c *Client) processTracked(ctx context.Context, dto lib.RecoverDto) (lib.Re
 		resolved.Feature = true
 	}
 	return resolved, err
+}
+
+// verifiableKind: the item's numbers may still be written as verified evidence (they came from the
+// buyer's own post-Complete write, or were classified verified); observed and unclassified ones may not
+func verifiableKind(dto lib.RecoverDto) bool {
+	return dto.EvidenceKind == "" || dto.EvidenceKind == zinc.EvidenceVerified
 }
