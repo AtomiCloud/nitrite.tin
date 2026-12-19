@@ -1,0 +1,228 @@
+package zinc
+
+// HAND-ADDED: zinc's multi-slot booking endpoints and query parameters
+// (nitrite.zinc docs/plans/multi-slot-booking.md §4.2-§4.4, §5), written by hand
+// because `pls sdk:gen` needs a running zinc that carries the feature. Replace
+// with the generated client once one is up; the optional BookingPrincipalRes
+// fields live in main.go next to the other hand-added ones.
+//
+// Nothing here is reached unless buyer.slotAware is on AND zinc's capabilities
+// report multiSlot and payFence, except IsFeatureRow (a pure read of a booking).
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+
+	openapi_types "github.com/deepmap/oapi-codegen/pkg/types"
+)
+
+// Hand-off and fence problem codes (409 `data.code`) zinc answers for feature rows.
+const (
+	CodeBookingNotPending = "booking_not_pending"
+	CodeSlotNotAcceptable = "slot_not_acceptable"
+	CodePartyPinned       = "party_pinned"
+	CodeSlotRequired      = "slot_required"
+	CodePassengerBusy     = "passenger_busy"
+	CodePayStarted        = "pay_started"
+	CodeAlreadyGranted    = "already_granted"
+)
+
+// Evidence kinds of POST machine/attempt-evidence.
+const (
+	EvidenceVerified = "verified"
+	EvidenceObserved = "observed"
+)
+
+// IsFeatureRow reports whether a booking read carries the multi-slot / party
+// fields: a booking with slotOptions or a partyId (acceptedTimes only ever
+// accompanies one of the two). Ordinary rows omit all of them, so this is false.
+func IsFeatureRow(b BookingPrincipalRes) bool {
+	return (b.SlotOptions != nil && len(*b.SlotOptions) > 0) || b.PartyId != nil ||
+		(b.AcceptedTimes != nil && len(*b.AcceptedTimes) > 0)
+}
+
+// IsFenced reports whether the pay fence was granted for the booking's current attempt.
+func IsFenced(b BookingPrincipalRes) bool { return b.PayStartedAt != nil }
+
+// Capabilities is GET Booking/machine/capabilities.
+type Capabilities struct {
+	MultiSlot bool `json:"multiSlot"`
+	PayFence  bool `json:"payFence"`
+}
+
+// SlotAware reports whether zinc supports everything tin's slot-aware mode needs.
+func (c Capabilities) SlotAware() bool { return c.MultiSlot && c.PayFence }
+
+// AttemptEvidenceReq is the body of POST machine/attempt-evidence/{id}.
+type AttemptEvidenceReq struct {
+	// Kind is EvidenceVerified (only the holder of the attempt's pay grant: attemptId
+	// + payToken) or EvidenceObserved (anything else).
+	Kind          string `json:"kind"`
+	KtmbBookingNo string `json:"ktmbBookingNo,omitempty"`
+	KtmbTicketNo  string `json:"ktmbTicketNo,omitempty"`
+	// Time is the ticket's train (HH:mm:ss)
+	Time string `json:"time,omitempty"`
+	// Source says who saw it (buyer-complete, recoverer-scan, ...); logging only
+	Source string `json:"source,omitempty"`
+}
+
+// AttemptEvidenceRes is one record of GET machine/attempt-evidence/{id}.
+type AttemptEvidenceRes struct {
+	Kind          string `json:"kind"`
+	AttemptId     string `json:"attemptId,omitempty"`
+	KtmbBookingNo string `json:"ktmbBookingNo,omitempty"`
+	KtmbTicketNo  string `json:"ktmbTicketNo,omitempty"`
+	Time          string `json:"time,omitempty"`
+}
+
+// DecodeAttemptEvidence reads the answer of GET machine/attempt-evidence: a JSON
+// array of records, or an object wrapping one under "evidence" / "items".
+func DecodeAttemptEvidence(body []byte) ([]AttemptEvidenceRes, error) {
+	var list []AttemptEvidenceRes
+	if err := json.Unmarshal(body, &list); err == nil {
+		return list, nil
+	}
+	var wrapped struct {
+		Evidence []AttemptEvidenceRes `json:"evidence"`
+		Items    []AttemptEvidenceRes `json:"items"`
+	}
+	if err := json.Unmarshal(body, &wrapped); err != nil {
+		return nil, err
+	}
+	return append(wrapped.Evidence, wrapped.Items...), nil
+}
+
+// WithSlotAware adds slotAware=true to GET reserve.
+func WithSlotAware() RequestEditorFn {
+	return func(_ context.Context, req *http.Request) error {
+		q := req.URL.Query()
+		q.Set("slotAware", "true")
+		req.URL.RawQuery = q.Encode()
+		return nil
+	}
+}
+
+// WithTime adds time=<hold time> to POST buying. Sends nothing for an empty time.
+func WithTime(t string) RequestEditorFn {
+	return func(_ context.Context, req *http.Request) error {
+		if t == "" {
+			return nil
+		}
+		q := req.URL.Query()
+		q.Set("time", t)
+		req.URL.RawQuery = q.Encode()
+		return nil
+	}
+}
+
+// WithPayToken adds the pay-grant token (paying, pay-not-sent, attempt-evidence).
+func WithPayToken(token string) RequestEditorFn {
+	return func(_ context.Context, req *http.Request) error {
+		if token == "" {
+			return nil
+		}
+		q := req.URL.Query()
+		q.Set("payToken", token)
+		req.URL.RawQuery = q.Encode()
+		return nil
+	}
+}
+
+// machineURL builds ./api/v{version}/Booking/machine/{segments...}
+func (c *Client) machineURL(version string, segments ...string) (string, error) {
+	serverURL, err := url.Parse(c.Server)
+	if err != nil {
+		return "", err
+	}
+	parts := make([]string, 0, len(segments))
+	for _, s := range segments {
+		parts = append(parts, url.PathEscape(s))
+	}
+	u, err := serverURL.Parse(fmt.Sprintf("./api/v%s/Booking/machine/%s", url.PathEscape(version), strings.Join(parts, "/")))
+	if err != nil {
+		return "", err
+	}
+	return u.String(), nil
+}
+
+func (c *Client) machineDo(ctx context.Context, method, target string, body io.Reader, eds []RequestEditorFn) (*http.Response, error) {
+	req, err := http.NewRequest(method, target, body)
+	if err != nil {
+		return nil, err
+	}
+	if body != nil {
+		req.Header.Add("Content-Type", "application/json")
+	}
+	return c.doMachine(ctx, req, nil, eds)
+}
+
+// GetApiVVersionBookingMachineCapabilities is GET Booking/machine/capabilities.
+func (c *Client) GetApiVVersionBookingMachineCapabilities(ctx context.Context, version string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	u, err := c.machineURL(version, "capabilities")
+	if err != nil {
+		return nil, err
+	}
+	return c.machineDo(ctx, http.MethodGet, u, nil, reqEditors)
+}
+
+// PostApiVVersionBookingMachinePayingId is POST Booking/machine/paying/{id}
+// ?attemptId=&payToken= (pay fence grant; 2xx only on the initial write).
+func (c *Client) PostApiVVersionBookingMachinePayingId(ctx context.Context, version string, id openapi_types.UUID, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	u, err := c.machineURL(version, "paying", id.String())
+	if err != nil {
+		return nil, err
+	}
+	return c.machineDo(ctx, http.MethodPost, u, nil, reqEditors)
+}
+
+// PostApiVVersionBookingMachinePayNotSentId is POST Booking/machine/pay-not-sent/{id}
+// ?attemptId=&payToken= (token-bound abort of a feature row's pay attempt).
+func (c *Client) PostApiVVersionBookingMachinePayNotSentId(ctx context.Context, version string, id openapi_types.UUID, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	u, err := c.machineURL(version, "pay-not-sent", id.String())
+	if err != nil {
+		return nil, err
+	}
+	return c.machineDo(ctx, http.MethodPost, u, nil, reqEditors)
+}
+
+// PostApiVVersionBookingMachineAttemptEvidenceId is POST Booking/machine/attempt-evidence/{id}
+// ?attemptId=[&payToken=] with an AttemptEvidenceReq body.
+func (c *Client) PostApiVVersionBookingMachineAttemptEvidenceId(ctx context.Context, version string, id openapi_types.UUID, body AttemptEvidenceReq, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	u, err := c.machineURL(version, "attempt-evidence", id.String())
+	if err != nil {
+		return nil, err
+	}
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	return c.machineDo(ctx, http.MethodPost, u, strings.NewReader(string(buf)), reqEditors)
+}
+
+// GetApiVVersionBookingMachineAttemptEvidenceId is GET Booking/machine/attempt-evidence/{id}
+// ?attemptId= (zinc's evidence records of one attempt).
+func (c *Client) GetApiVVersionBookingMachineAttemptEvidenceId(ctx context.Context, version string, id openapi_types.UUID, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	u, err := c.machineURL(version, "attempt-evidence", id.String())
+	if err != nil {
+		return nil, err
+	}
+	return c.machineDo(ctx, http.MethodGet, u, nil, reqEditors)
+}
+
+// ProblemCode extracts data.code from a zinc Problem Details body ("" when absent)
+func ProblemCode(body []byte) string {
+	var p struct {
+		Data struct {
+			Code string `json:"code"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &p); err != nil {
+		return ""
+	}
+	return p.Data.Code
+}
