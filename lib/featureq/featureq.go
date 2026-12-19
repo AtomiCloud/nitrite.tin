@@ -53,6 +53,10 @@ type Item struct {
 	Attempts int
 	// Member is the stored string; Ack/Nack/Heartbeat address the entry by it
 	Member string
+	// Deadline is the lease expiry exactly as persisted in Redis (whole seconds, computed from the
+	// instant BEFORE the Redis call, so it never exceeds what Redis holds). Claim and every
+	// successful Heartbeat set it; a worker enforces it locally.
+	Deadline time.Time
 }
 
 // Queue is a handle on one feature queue
@@ -110,9 +114,16 @@ func parseMember(m string) (Item, error) {
 	return Item{ID: head[0], BookingID: head[1], AttemptID: attempt, Payload: m[nl+1:], Member: m}, nil
 }
 
+// (a script is not transactional: when the push fails the index count is undone, or a ghost count would
+// make every sweep defer to an item that does not exist)
 var enqueueScript = redis.NewScript(`
-redis.call('HINCRBY', KEYS[2], ARGV[2], 1)
-redis.call('LPUSH', KEYS[1], ARGV[1])
+local n = redis.pcall('HINCRBY', KEYS[2], ARGV[2], 1)
+if type(n) == 'table' then return n end
+local p = redis.pcall('LPUSH', KEYS[1], ARGV[1])
+if type(p) == 'table' then
+  redis.call('HINCRBY', KEYS[2], ARGV[2], -1)
+  return p
+end
 return 1`)
 
 // Enqueue durably adds an item. Never returns before the entry and its index are
@@ -137,7 +148,8 @@ return m`)
 // the queue is empty. The claim lasts lease; Heartbeat extends it.
 func (q *Queue) Claim(ctx context.Context, now time.Time, lease time.Duration) (*Item, error) {
 	token := uuid.NewString()
-	res, err := claimScript.Run(ctx, q.rdb, []string{q.queueKey(), q.processingKey(), q.leasesKey()}, token, now.Add(lease).Unix()).Result()
+	deadline := time.Unix(now.Add(lease).Unix(), 0)
+	res, err := claimScript.Run(ctx, q.rdb, []string{q.queueKey(), q.processingKey(), q.leasesKey()}, token, deadline.Unix()).Result()
 	if errors.Is(err, redis.Nil) || res == nil {
 		return nil, nil
 	}
@@ -154,6 +166,7 @@ func (q *Queue) Claim(ctx context.Context, now time.Time, lease time.Duration) (
 		return nil, perr
 	}
 	it.Token = token
+	it.Deadline = deadline
 	if n, e := q.rdb.HGet(ctx, q.attemptsKey(), it.ID).Int(); e == nil {
 		it.Attempts = n
 	}
@@ -170,7 +183,11 @@ return 1`)
 // Heartbeat extends the claim; false means the lease is no longer this worker's
 // (it expired and was reclaimed): the worker must stop acting on the item.
 func (q *Queue) Heartbeat(ctx context.Context, it *Item, now time.Time, lease time.Duration) (bool, error) {
-	got, err := heartbeatScript.Run(ctx, q.rdb, []string{q.processingKey(), q.leasesKey()}, it.Member, it.Token, now.Add(lease).Unix()).Int()
+	deadline := time.Unix(now.Add(lease).Unix(), 0)
+	got, err := heartbeatScript.Run(ctx, q.rdb, []string{q.processingKey(), q.leasesKey()}, it.Member, it.Token, deadline.Unix()).Int()
+	if err == nil && got == 1 {
+		it.Deadline = deadline
+	}
 	return got == 1, err
 }
 
@@ -357,8 +374,13 @@ func (it Item) String() string {
 var enqueueIfAbsentScript = redis.NewScript(`
 local n = redis.call('HGET', KEYS[2], ARGV[2])
 if n and tonumber(n) > 0 then return 0 end
-redis.call('HINCRBY', KEYS[2], ARGV[2], 1)
-redis.call('LPUSH', KEYS[1], ARGV[1])
+local c = redis.pcall('HINCRBY', KEYS[2], ARGV[2], 1)
+if type(c) == 'table' then return c end
+local p = redis.pcall('LPUSH', KEYS[1], ARGV[1])
+if type(p) == 'table' then
+  redis.call('HINCRBY', KEYS[2], ARGV[2], -1)
+  return p
+end
 return 1`)
 
 // EnqueueIfAbsent adds the item only when no item for the same booking+attempt is queued or claimed,

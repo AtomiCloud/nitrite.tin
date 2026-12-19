@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1066,5 +1067,123 @@ func TestReconstructDtoCopiesTheFeatureIdentity(t *testing.T) {
 		if !ReconstructDto(b).Feature {
 			t.Errorf("%s: a feature row must stay a feature row", name)
 		}
+	}
+}
+
+// ---------------------------------------------------------------- round 3
+
+func holderStub(t *testing.T) *fstub {
+	s := fencedStub()
+	other := "Completed"
+	bn := "KB1"
+	s.slot = []zinc.BookingPrincipalRes{{Id: *uuidOf(t, "99999999-2222-4333-8444-555555555555"), Status: &other, BookingNo: &bn}}
+	return s
+}
+
+// a ticket first discovered on the FINAL retry is never parked-and-acked: the updated payload is dead-lettered
+func TestTicketDiscoveredOnTheFinalRetryIsDeadLetteredNeverAcked(t *testing.T) {
+	s := holderStub(t)
+	s.failEvPost = 1000
+	e := newFenv(t, s)
+	e.c.scanFn = func(context.Context, time.Time, string, string) ([]foundTicket, error) {
+		return []foundTicket{{BookingNo: "KB1", TicketNo: "KT1"}}, nil
+	}
+	e.c.config.FeatureMaxAttempts = 1 // the very first failing pass is the final one
+	e.enqueue(t, featDto())           // no numbers yet
+	_, _ = e.c.DrainFeature(context.Background())
+	dead, _ := e.c.featureQueue().Dead(context.Background())
+	if len(dead) != 1 {
+		t.Fatalf("must be dead-lettered, not acked: %+v", dead)
+	}
+	dd, _ := e.c.encr.DecryptAny(dead[0].Payload)
+	if dd.BookingNo != "KB1" || dd.TicketNo != "KT1" {
+		t.Fatalf("the dead letter carries the discovered numbers: %+v", dd)
+	}
+	if len(s.parked) != 0 {
+		t.Fatalf("no park may stand in for the lost numbers: %v", s.parked)
+	}
+}
+
+// an OBSERVED discovery drops the grant token and is never promoted to verified evidence on a retry
+func TestObservedEvidenceNeverBecomesVerified(t *testing.T) {
+	s := holderStub(t)
+	s.failEvPost = 1 // the first write fails, the retry succeeds
+	e := newFenv(t, s)
+	e.c.scanFn = func(context.Context, time.Time, string, string) ([]foundTicket, error) {
+		return []foundTicket{{BookingNo: "KB1", TicketNo: "KT1"}}, nil
+	}
+	dto := featDto()
+	dto.PayToken = "tok-held"
+	e.enqueue(t, dto)
+	_, _ = e.c.DrainFeature(context.Background())
+	it, _ := e.c.featureQueue().Claim(context.Background(), time.Now(), time.Minute)
+	got, _ := e.c.encr.DecryptAny(it.Payload)
+	if got.PayToken != "" || got.EvidenceKind != zinc.EvidenceObserved {
+		t.Fatalf("an observation keeps no token: %+v", got)
+	}
+	_, _ = e.c.featureQueue().Nack(context.Background(), it, false, 3)
+	_, _ = e.c.DrainFeature(context.Background())
+	for i, p := range s.evPosts {
+		if p.Kind != zinc.EvidenceObserved || strings.Contains(s.evQuery[i], "payToken") {
+			t.Fatalf("every write of this item is observed and tokenless: %+v %v", s.evPosts, s.evQuery)
+		}
+	}
+	if len(s.forms) != 0 {
+		t.Fatalf("an observed ticket never completes the row: %v", s.forms)
+	}
+}
+
+// the persisted kind is honoured even if a token is still on the payload (older items)
+func TestPersistedObservedKindBlocksVerifiedWrites(t *testing.T) {
+	s := fencedStub()
+	e := newFenv(t, s)
+	dto := featDto()
+	dto.BookingNo, dto.TicketNo, dto.PayToken, dto.EvidenceKind = "KB1", "KT1", "tok", zinc.EvidenceObserved
+	if _, err := e.c.processItem(context.Background(), dto); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.evPosts) != 1 || s.evPosts[0].Kind != zinc.EvidenceObserved || strings.Contains(s.evQuery[0], "payToken") || len(s.forms) != 0 {
+		t.Fatalf("%+v %v %v", s.evPosts, s.evQuery, s.forms)
+	}
+	// and late proof on a terminal row of the same attempt
+	s2 := &fstub{status: "Completed", attemptID: featAttempt, feature: true, payStarted: true}
+	e2 := newFenv(t, s2)
+	if _, err := e2.c.processItem(context.Background(), dto); err != nil {
+		t.Fatal(err)
+	}
+	if len(s2.evPosts) != 1 || s2.evPosts[0].Kind != zinc.EvidenceObserved || strings.Contains(s2.evQuery[0], "payToken") {
+		t.Fatalf("late proof honours the kind: %+v %v", s2.evPosts, s2.evQuery)
+	}
+}
+
+// the bulk expiry: a feature-index failure never blocks ordinary expiry when slotAware is off, and skips
+// only that tick when it is on; more ids than zinc accepts also skips the tick
+func TestBulkExpiryIndexFailureAndLimits(t *testing.T) {
+	s := fencedStub()
+	e := newFenv(t, s)
+	e.rc.Set(context.Background(), "recover-feature:index", "broken", 0) // HGETALL fails
+	e.c.slotAware = false
+	if err := e.c.ExpireRecovery(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.expireQuery) != 1 || s.expireQuery[0] != "" {
+		t.Fatalf("slotAware off: ordinary expiry runs, no exclude param: %q", s.expireQuery)
+	}
+	e.c.slotAware = true
+	if err := e.c.ExpireRecovery(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.expireQuery) != 1 {
+		t.Fatalf("slotAware on and exclusions unknown: skip the tick: %q", s.expireQuery)
+	}
+	e.rc.Del(context.Background(), "recover-feature:index")
+	for i := 0; i < maxExpireExclude+1; i++ {
+		e.rc.HSet(context.Background(), "recover-feature:index", fmt.Sprintf("b%04d|a", i), 1)
+	}
+	if err := e.c.ExpireRecovery(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.expireQuery) != 1 {
+		t.Fatalf("more than 500 excluded ids: skip the tick: %q", s.expireQuery)
 	}
 }

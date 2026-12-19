@@ -126,3 +126,19 @@ func Claim(ctx context.Context, r redis.Cmdable, queue, member string, now time.
 	got, err := claimScript.Run(ctx, r, []string{queue}, member, now.Unix(), now.Add(lease).Unix()).Int()
 	return got == 1, err
 }
+
+var replaceScript = redis.NewScript(`
+local s = redis.call('ZSCORE', KEYS[1], ARGV[1])
+if not s then return 0 end
+redis.call('ZADD', KEYS[1], s, ARGV[2])
+redis.call('ZREM', KEYS[1], ARGV[1])
+return 1`)
+
+// Replace swaps an outbox member for an enriched one (same due time) in one step: a buyer that
+// learned something it must not lose (the ticket numbers KTMB Complete returned) stores it in its
+// own pay intent when every other durable place failed. False = the member was no longer there
+// (a drain promoted it, or it was cleared): nothing changed.
+func Replace(ctx context.Context, r redis.Cmdable, queue, oldMember, newMember string) (bool, error) {
+	got, err := replaceScript.Run(ctx, r, []string{queue}, oldMember, newMember).Int()
+	return got == 1, err
+}

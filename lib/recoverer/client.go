@@ -54,6 +54,10 @@ type Client struct {
 	// walletLow overrides the KTMB wallet-low hold check (tests only); nil =
 	// read the shared flag (lib/walletlow) from main redis
 	walletLow func(ctx context.Context) bool
+	// slotAware mirrors buyer.slotAware: feature rows can exist, so the bulk expiry must know which
+	// bookings carry a feature item before it runs. Off = a feature-index failure never blocks the
+	// ordinary expiry.
+	slotAware bool
 	// featureQ overrides the feature recover queue (tests only); nil = built from stateRedis
 	featureQ *featureq.Queue
 	// scanFn overrides the KTMB ticket scan (tests only); nil = real KTMB
@@ -294,8 +298,17 @@ func (c *Client) ExpireRecovery(ctx context.Context) error {
 	// per-booking exclusion: a booking with a feature recover item queued or claimed is never ended
 	// here (zinc leaves the listed ids alone: ?exclude=<id,id>); nothing queued = the call is unchanged
 	exclude, err := c.featureBookings(ctx)
-	if err != nil {
-		c.logger.Error().Ctx(ctx).Err(err).Msg("Could not read the feature queue: deferring the bulk recovery expiry to the next tick")
+	switch {
+	case err != nil && c.slotAware:
+		// feature rows can exist and the exclusions are unknown: skip THIS tick only
+		c.logger.Error().Ctx(ctx).Err(err).Str("alert", "feature_expiry_skipped").Msg("Could not read the feature queue index: skipping the bulk recovery expiry this tick")
+		return nil
+	case err != nil:
+		// slotAware is off: ordinary expiry must not depend on the feature index
+		c.logger.Warn().Ctx(ctx).Err(err).Msg("Could not read the feature queue index (slotAware is off): expiring without exclusions")
+		exclude = nil
+	case len(exclude) > maxExpireExclude:
+		c.logger.Error().Ctx(ctx).Str("alert", "feature_expiry_skipped").Int("excluded", len(exclude)).Msg("More feature bookings than zinc accepts in one exclude list: skipping the bulk recovery expiry this tick")
 		return nil
 	}
 	if c.holdForWallet(ctx) {
@@ -473,3 +486,9 @@ func (c *Client) holdForWallet(ctx context.Context) bool {
 	}
 	return low
 }
+
+// maxExpireExclude is how many booking ids zinc accepts in one ?exclude= (more is a 400)
+const maxExpireExclude = 500
+
+// SetSlotAware mirrors buyer.slotAware (cmds wires it)
+func (c *Client) SetSlotAware(on bool) { c.slotAware = on }

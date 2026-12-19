@@ -1348,14 +1348,16 @@ func TestNoDurableRecordMeansNoPrintAndTheIntentStays(t *testing.T) {
 	w.rows = []srow{featureRow("01")}
 	w.evidenceStatus = 500
 	w.rc.Set(context.Background(), "recover-feature", "not-a-list", 0) // the feature queue cannot take the item
+	w.onEvent = func(e string) {                                       // and the pay intent vanishes: nothing is left to hold the numbers
+		if strings.Contains(e, "attempt-evidence") {
+			w.rc.Del(context.Background(), payintent.DefaultQueue)
+		}
+	}
 	if err := w.buy(w.client(slotCfg())); err != nil {
 		t.Logf("buy: %v", err)
 	}
 	if w.count("ktmb:PrintTicketPdf") != 0 {
 		t.Fatalf("the ticket must not be printed without a durable record: %s", w.log())
-	}
-	if w.intents() != 1 {
-		t.Fatalf("the pay intent must stay: %d", w.intents())
 	}
 	if w.cancels() != 0 || w.count("pay-not-sent") != 0 {
 		t.Fatalf("a paid seat is never released: %s", w.log())
@@ -1370,5 +1372,37 @@ func TestOrdinaryPayKeepsTheDefaultRedirectBehaviour(t *testing.T) {
 	_ = w.buy(w.client(slotCfg()))
 	if w.count("ktmb:UpdatePayment2") == 0 {
 		t.Fatalf("an ordinary row's Pay is byte-identical to before (redirects followed): %s", w.log())
+	}
+}
+
+// zinc evidence AND the feature queue fail: the pay intent itself carries booking + ticket numbers,
+// train, verified kind and the grant token; a drain then promotes the intent as a strong item
+func TestNumbersLiveInThePayIntentWhenEvidenceAndQueueFail(t *testing.T) {
+	w := newSWorld(t)
+	w.rows = []srow{featureRow("01")}
+	w.evidenceStatus = 500
+	w.completeStatus = 500
+	w.rc.Set(context.Background(), "recover-feature", "not-a-list", 0)
+	if err := w.buy(w.client(slotCfg())); err != nil {
+		t.Logf("buy: %v", err)
+	}
+	members, _ := w.rc.ZRange(context.Background(), payintent.DefaultQueue, 0, -1).Result()
+	if len(members) != 1 {
+		t.Fatalf("the intent must stay: %v", members)
+	}
+	var dto lib.RecoverDto
+	if err := json.Unmarshal([]byte(members[0]), &dto); err != nil {
+		t.Fatal(err)
+	}
+	if dto.BookingNo != "KB1" || dto.TicketNo != "KT1" || dto.Time != holdTime || dto.PayToken != w.payTok[0] ||
+		dto.EvidenceKind != zinc.EvidenceVerified || !dto.EvidencePending || !dto.Feature {
+		t.Fatalf("the intent must carry everything recovery needs: %+v", dto)
+	}
+	w.rc.Del(context.Background(), "recover-feature")
+	w.advance(payIntentLease + time.Hour)
+	w.client(slotCfg()).drainPayIntents(context.Background())
+	_, got := w.featureItem()
+	if got.BookingNo != "KB1" || got.TicketNo != "KT1" || got.PayToken != w.payTok[0] {
+		t.Fatalf("%+v", got)
 	}
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/AtomiCloud/nitrite.tin/lib"
 	"github.com/AtomiCloud/nitrite.tin/lib/attempt"
 	"github.com/AtomiCloud/nitrite.tin/lib/featureq"
+	"github.com/AtomiCloud/nitrite.tin/lib/payintent"
 	"github.com/AtomiCloud/nitrite.tin/lib/safelog"
 	"github.com/AtomiCloud/nitrite.tin/lib/zinc"
 	openapi_types "github.com/deepmap/oapi-codegen/pkg/types"
@@ -36,6 +37,10 @@ func (e recoverExtra) apply(dto *lib.RecoverDto) {
 	dto.Feature = true
 	dto.PayToken = e.PayToken
 	dto.EvidencePending = e.EvidencePending
+	if e.EvidencePending {
+		// these numbers are the buyer's own post-Complete ones: the only kind that may become verified
+		dto.EvidenceKind = zinc.EvidenceVerified
+	}
 }
 
 func extraOf(ex []recoverExtra) recoverExtra {
@@ -279,4 +284,30 @@ func (c *Client) queueEvidencePending(ctx context.Context, id openapi_types.UUID
 		return err
 	}
 	return c.routeRecover(ctx, nil, enc, dto)
+}
+
+// keepNumbersInIntent is the last durable place for a paid ticket's numbers: the buyer's own pay
+// intent (the encrypted outbox member) is replaced by one that carries BOTH booking and ticket numbers,
+// the train, the verified kind and the grant token. Used when zinc did not commit the evidence and the
+// feature queue could not take the item either; a drain promotes the intent and recovery consumes it.
+func (c *Client) keepNumbersInIntent(ctx context.Context, in *payIntent, id openapi_types.UUID, direction, date, t string, p Passenger,
+	bookingNo, ticketNo, attemptID string, fx *featureState) error {
+	if in == nil || !c.payIntentsEnabled() {
+		return errors.New("no pay intent to hold the ticket numbers")
+	}
+	dto := c.recoverRecord(id, direction, date, t, p, bookingNo, ticketNo, attemptID, true, in.at,
+		recoverExtra{Feature: true, PayToken: fx.payToken, EvidencePending: true})
+	enc, err := c.recoverEncr.EncryptAny(dto)
+	if err != nil {
+		return err
+	}
+	ok, err := payintent.Replace(ctx, c.stateRedis.Client, c.payIntentQueue(), in.member, enc)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errors.New("the pay intent is no longer there")
+	}
+	in.member = enc
+	return nil
 }

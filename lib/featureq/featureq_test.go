@@ -206,3 +206,67 @@ func TestFIFOOrder(t *testing.T) {
 		t.Fatalf("order: %s %s", a.BookingID, b.BookingID)
 	}
 }
+
+// a failed push must not leave a ghost index count (every sweep would defer to an item that is not there)
+func TestFailedEnqueueLeavesNoGhostIndex(t *testing.T) {
+	q, r := newQ(t)
+	ctx := context.Background()
+	r.Set(ctx, "recover-feature", "not-a-list", 0) // the push fails
+	if err := q.Enqueue(ctx, "b1", "a1", "p"); err == nil {
+		t.Fatal("the push must fail")
+	}
+	if ok, err := q.EnqueueIfAbsent(ctx, "b1", "a1", "p"); err == nil || ok {
+		t.Fatalf("the push must fail: %v %v", ok, err)
+	}
+	if has, _ := q.Has(ctx, "b1", "a1"); has {
+		t.Fatal("no item was queued: Has must be false")
+	}
+	if ids, _ := q.Bookings(ctx); len(ids) != 0 {
+		t.Fatalf("no ghost booking: %v", ids)
+	}
+}
+
+// the claim deadline is the persisted Redis score, computed before the call; a heartbeat moves both
+func TestClaimDeadlineMatchesRedis(t *testing.T) {
+	q, r := newQ(t)
+	ctx, now := context.Background(), time.Now()
+	_ = q.Enqueue(ctx, "b1", "a1", "p")
+	it, _ := q.Claim(ctx, now, 90*time.Second)
+	score, _ := r.ZScore(ctx, "recover-feature:processing", it.Member).Result()
+	if int64(score) != it.Deadline.Unix() || it.Deadline.After(now.Add(90*time.Second)) {
+		t.Fatalf("deadline %v vs redis %v", it.Deadline, score)
+	}
+	later := now.Add(30 * time.Second)
+	if ok, _ := q.Heartbeat(ctx, it, later, 90*time.Second); !ok {
+		t.Fatal("heartbeat")
+	}
+	score, _ = r.ZScore(ctx, "recover-feature:processing", it.Member).Result()
+	if int64(score) != it.Deadline.Unix() || it.Deadline.Unix() < later.Add(90*time.Second).Unix()-1 {
+		t.Fatalf("deadline %v vs redis %v", it.Deadline, score)
+	}
+}
+
+func TestUpdatePayloadKeepsTheLeaseAndNeedsTheToken(t *testing.T) {
+	q, _ := newQ(t)
+	ctx, now := context.Background(), time.Now()
+	_ = q.Enqueue(ctx, "b1", "a1", "old")
+	it, _ := q.Claim(ctx, now, time.Minute)
+	stale := *it
+	stale.Token = "someone-else"
+	if ok, _ := q.UpdatePayload(ctx, &stale, "x"); ok {
+		t.Fatal("a wrong token must not update")
+	}
+	if ok, err := q.UpdatePayload(ctx, it, "new"); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if ok, _ := q.Heartbeat(ctx, it, now, time.Minute); !ok {
+		t.Fatal("the lease survives a payload update")
+	}
+	if res, _ := q.Nack(ctx, it, false, 3); res != NackRequeued {
+		t.Fatal(res)
+	}
+	again, _ := q.Claim(ctx, now, time.Minute)
+	if again == nil || again.Payload != "new" || again.ID != it.ID {
+		t.Fatalf("%+v", again)
+	}
+}

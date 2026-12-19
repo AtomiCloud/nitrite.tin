@@ -378,7 +378,13 @@ func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingD
 			},
 			AfterComplete: func(hctx context.Context, bookingNo, ticketNo string) error {
 				return c.recordEvidenceNow(hctx, data.Id, attemptID, fx, bookingNo, ticketNo, t, func(dctx context.Context) error {
-					return c.queueEvidencePending(dctx, data.Id, direction, date, t, p, bookingNo, ticketNo, attemptID, fx)
+					qerr := c.queueEvidencePending(dctx, data.Id, direction, date, t, p, bookingNo, ticketNo, attemptID, fx)
+					if qerr == nil {
+						return nil
+					}
+					// the queue could not take it either: the pay intent itself carries the numbers
+					c.logger.Error().Ctx(dctx).Err(qerr).Str("bookingId", data.Id.String()).Msg("Feature queue could not take the ticket numbers, storing them in the pay intent")
+					return c.keepNumbersInIntent(dctx, intent, data.Id, direction, date, t, p, bookingNo, ticketNo, attemptID, fx)
 				})
 			},
 		}

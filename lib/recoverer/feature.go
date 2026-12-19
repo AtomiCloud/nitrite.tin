@@ -162,7 +162,7 @@ func (c *Client) lateProof(ctx context.Context, l zerolog.Logger, dto lib.Recove
 		return nil
 	}
 	kind, token := zinc.EvidenceObserved, ""
-	if dto.PayToken != "" && mb != nil && mb.PaymentAttemptId != nil && mb.PaymentAttemptId.String() == dto.AttemptId {
+	if dto.PayToken != "" && dto.EvidenceKind != zinc.EvidenceObserved && mb != nil && mb.PaymentAttemptId != nil && mb.PaymentAttemptId.String() == dto.AttemptId {
 		kind, token = zinc.EvidenceVerified, dto.PayToken
 	}
 	if err := c.postEvidence(ctx, dto.BookingId, dto.AttemptId, token, kind, dto.BookingNo, dto.TicketNo, trainOf(dto, mb), "recoverer-late-proof"); err != nil {
@@ -198,7 +198,7 @@ func (c *Client) processFenced(ctx context.Context, l zerolog.Logger, dto lib.Re
 	// 2. an item that carries the numbers KTMB Complete returned PLUS the grant token came from the
 	//    grant holder (the buyer); zinc has no verified record yet (the buyer's write failed, or it
 	//    parked before it): any worker writes it now
-	if verified == nil && dto.BookingNo != "" && dto.TicketNo != "" && dto.PayToken != "" {
+	if verified == nil && dto.BookingNo != "" && dto.TicketNo != "" && dto.PayToken != "" && dto.EvidenceKind != zinc.EvidenceObserved {
 		if err := c.postEvidence(ctx, dto.BookingId, dto.AttemptId, dto.PayToken, zinc.EvidenceVerified, dto.BookingNo, dto.TicketNo, train, "recoverer-evidence-pending"); err != nil {
 			return err
 		}
@@ -411,7 +411,7 @@ func (c *Client) workFeatureItem(ctx context.Context, q *featureq.Queue, it *fea
 		cancelLease()
 	}
 	// the local expiry: re-armed by every successful heartbeat
-	expiry := time.AfterFunc(lease, func() { lose("the lease expired before a heartbeat extended it") })
+	expiry := time.AfterFunc(time.Until(it.Deadline), func() { lose("the lease expired before a heartbeat extended it") })
 	defer expiry.Stop()
 
 	var mu sync.Mutex // serialises heartbeat with payload updates (both address the entry by it.Member)
@@ -432,6 +432,7 @@ func (c *Client) workFeatureItem(ctx context.Context, q *featureq.Queue, it *fea
 			case <-t.C:
 				mu.Lock()
 				ok, err := q.Heartbeat(hbCtx, it, time.Now(), lease)
+				deadline := it.Deadline
 				mu.Unlock()
 				switch {
 				case err != nil:
@@ -441,13 +442,15 @@ func (c *Client) workFeatureItem(ctx context.Context, q *featureq.Queue, it *fea
 					lose("it was reclaimed by another worker")
 					return
 				default:
-					expiry.Reset(lease)
+					// the persisted deadline, not "now + lease" measured after the reply
+					expiry.Reset(time.Until(deadline))
 				}
 			}
 		}
 	}()
 	defer func() { stop(); <-hbDone }()
 
+	var latest lib.RecoverDto // the item as last stored: numbers discovered in THIS pass included
 	persist := func(pctx context.Context, d lib.RecoverDto) error {
 		enc, err := c.encr.EncryptAny(d)
 		if err != nil {
@@ -458,6 +461,9 @@ func (c *Client) workFeatureItem(ctx context.Context, q *featureq.Queue, it *fea
 		ok, err := q.UpdatePayload(pctx, it, enc)
 		if err != nil {
 			return err
+		}
+		if ok {
+			latest = d
 		}
 		if !ok {
 			lose("the payload update found the lease gone")
@@ -495,12 +501,22 @@ func (c *Client) workFeatureItem(ctx context.Context, q *featureq.Queue, it *fea
 		return
 	}
 	c.logger.Error().Ctx(ctx).Err(perr).Str("bookingId", it.BookingID).Msg("Failed to process feature recover item")
-	if it.Attempts+1 >= budget && derr == nil && dto.BookingNo == "" && dto.TicketNo == "" && resolved.BookingNo == "" && resolved.TicketNo == "" {
+	if it.Attempts+1 >= budget && derr == nil && dto.BookingNo == "" && dto.TicketNo == "" && resolved.BookingNo == "" && resolved.TicketNo == "" && latest.BookingNo == "" && latest.TicketNo == "" {
 		// (an item that carries ticket identifiers is never acknowledged on a park: zinc may hold no
 		// evidence of them, so it goes to the dead-letter list WITH its encrypted payload instead)
 		// last attempt: the robot's own safe end is parking the row for a human. It runs on the lease
 		// context under the same heartbeat, so a lost lease cancels it.
 		resolved.Attempts = it.Attempts + 1
+		// ownership is re-proven right before the final zinc write (a heartbeat is a token-checked call)
+		mu.Lock()
+		own, herr := q.Heartbeat(ctx, it, time.Now(), lease)
+		deadline := it.Deadline
+		mu.Unlock()
+		if herr != nil || !own {
+			lose("ownership could not be proven before finalisation")
+			return
+		}
+		expiry.Reset(time.Until(deadline))
 		if c.parkExhausted(leaseCtx, resolved) && !lost.Load() {
 			_, _ = q.Ack(ctx, it)
 			return
@@ -538,7 +554,11 @@ func (c *Client) persistDiscovered(ctx context.Context, dto lib.RecoverDto, trai
 		return dto
 	}
 	dto.BookingNo, dto.TicketNo, dto.Time, dto.EvidenceKind = bookingNo, ticketNo, train, kind
-	if token != "" {
+	if kind == zinc.EvidenceObserved {
+		// an observation is never proof: the grant token must not travel with it, or a retry could
+		// promote it to verified evidence
+		dto.PayToken = ""
+	} else if token != "" {
 		dto.PayToken = token
 	}
 	if fn, ok := ctx.Value(persistKey{}).(func(context.Context, lib.RecoverDto) error); ok && fn != nil {
