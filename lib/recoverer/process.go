@@ -112,6 +112,7 @@ func (c *Client) processInto(ctx context.Context, dto lib.RecoverDto, out *lib.R
 	if feature && mb == nil {
 		return fmt.Errorf("feature recover item: the machine booking could not be read, retrying")
 	}
+	c.clearClassifyRetries(dto) // classification succeeded
 	if feature {
 		dto.Feature = true
 	}

@@ -442,6 +442,13 @@ func (c *Client) DrainFeature(ctx context.Context) (map[string]bool, error) {
 		c.logger.Error().Ctx(ctx).Err(err).Msg("Failed to reclaim expired feature claims")
 	}
 	for _, d := range dead {
+		if c.isSuperseded(d.ID) {
+			// its enriched copy lives elsewhere: no misleading alert, and the original leaves the dead letters
+			if err := q.RemoveDead(ctx, d); err == nil {
+				c.clearSuperseded(d.ID)
+			}
+			continue
+		}
 		c.alertDeadLetter(ctx, d, "its worker died too many times")
 	}
 	length, err := q.Len(ctx)
@@ -475,6 +482,14 @@ func (c *Client) alertDeadLetter(ctx context.Context, it featureq.Item, why stri
 // (including on a Redis error) or another worker reclaimed it, the lease context is cancelled at
 // once and no further zinc write happens for the item.
 func (c *Client) workFeatureItem(ctx context.Context, q *featureq.Queue, it *featureq.Item, budget int) {
+	if c.isSuperseded(it.ID) {
+		// the enriched copy of this entry is already durably stored: acknowledge the numberless original
+		if ok, err := q.Ack(ctx, it); err == nil && ok {
+			c.clearSuperseded(it.ID)
+			c.logger.Info().Ctx(ctx).Str("bookingId", it.BookingID).Msg("Dropped a superseded feature item (its enriched copy is stored)")
+		}
+		return
+	}
 	lease := c.featureLease()
 	leaseCtx, cancelLease := context.WithCancel(ctx)
 	defer cancelLease()
@@ -581,6 +596,7 @@ func (c *Client) workFeatureItem(ctx context.Context, q *featureq.Queue, it *fea
 	}
 	var classify *classifyRetryError
 	if errors.As(perr, &classify) {
+		c.noteClassifyRetry(ctx, lib.RecoverDto{BookingId: it.BookingID, AttemptId: it.AttemptID})
 		c.logger.Warn().Ctx(ctx).Err(perr).Str("bookingId", it.BookingID).Msg("Feature item needs a classification retry: no attempt spent")
 		mu.Lock()
 		_, _ = q.Nack(ctx, it, false, budget)
@@ -639,7 +655,10 @@ func (c *Client) workFeatureItem(ctx context.Context, q *featureq.Queue, it *fea
 			}
 			if !stored && !lost.Load() {
 				dd.Feature = true
-				c.requeueFeatureDurably(ctx, dd)
+				if c.requeueFeatureDurably(ctx, dd) {
+					// the enriched copy is stored: the numberless original is superseded (acked on its next sighting)
+					c.markSuperseded(it.ID)
+				}
 			}
 		}
 		return

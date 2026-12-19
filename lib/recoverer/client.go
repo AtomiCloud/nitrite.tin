@@ -63,8 +63,10 @@ type Client struct {
 	slotAware bool
 	// pendingFeature holds items whose requeue failed EVERYWHERE (queue and outbox share Redis): kept in
 	// memory with what their pass discovered and retried on the next tick
-	pendingMu      sync.Mutex
-	pendingFeature map[string]lib.RecoverDto
+	pendingMu       sync.Mutex
+	pendingFeature  map[string]lib.RecoverDto
+	superseded      map[string]bool
+	classifyRetries map[string]*classifyState
 	// failPersist makes every feature item payload update fail (tests only)
 	failPersist bool
 	// featureQ overrides the feature recover queue (tests only); nil = built from stateRedis
@@ -390,6 +392,7 @@ func (c *Client) requeueAfter(ctx context.Context, dto lib.RecoverDto, err error
 	}
 	var classify *classifyRetryError
 	if errors.As(err, &classify) {
+		c.noteClassifyRetry(ctx, dto)
 		c.logger.Warn().Ctx(ctx).Err(err).Str("bookingId", dto.BookingId).Msg("Classification needs a retry, the item keeps its identifiers and spends no attempt")
 		c.requeueItem(ctx, dto, false)
 		return
@@ -519,11 +522,11 @@ func (c *Client) SetSlotAware(on bool) { c.slotAware = on }
 // requeueFeatureDurably keeps an item (and what its pass discovered) alive: the enqueue is retried and,
 // when the feature queue stays unavailable, the encrypted item goes to the pay-intent outbox (a buyer's
 // drain promotes it). Only when both fail is it left to the next sweep, with a loud alert.
-func (c *Client) requeueFeatureDurably(ctx context.Context, dto lib.RecoverDto) {
+func (c *Client) requeueFeatureDurably(ctx context.Context, dto lib.RecoverDto) (durable bool) {
 	var err error
 	for i := 0; i < recoverRequeueRetries; i++ {
 		if err = c.enqueueFeature(ctx, dto); err == nil {
-			return
+			return true
 		}
 		time.Sleep(time.Duration(i+1) * 50 * time.Millisecond)
 	}
@@ -532,7 +535,7 @@ func (c *Client) requeueFeatureDurably(ctx context.Context, dto lib.RecoverDto) 
 		if enc, eerr := c.encr.EncryptAny(dto); eerr == nil {
 			if zerr := c.stateRedis.Client.ZAdd(ctx, payintent.DefaultQueue, redis.Z{Score: float64(time.Now().Unix()), Member: enc}).Err(); zerr == nil {
 				c.logger.Warn().Ctx(ctx).Err(err).Str("bookingId", dto.BookingId).Msg("The feature queue is unavailable: the item was parked in the pay-intent outbox")
-				return
+				return true
 			}
 		}
 	}
@@ -542,6 +545,69 @@ func (c *Client) requeueFeatureDurably(ctx context.Context, dto lib.RecoverDto) 
 		c.pendingFeature = map[string]lib.RecoverDto{}
 	}
 	c.pendingFeature[dto.BookingId+"|"+dto.AttemptId] = dto
+	c.pendingMu.Unlock()
+	return false
+}
+
+// markSuperseded remembers that a claimed entry's enriched copy is durably stored elsewhere: when the
+// original resurfaces (reclaim after Redis recovers) it is acknowledged instead of worked or alerted.
+func (c *Client) markSuperseded(id string) {
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
+	if c.superseded == nil {
+		c.superseded = map[string]bool{}
+	}
+	c.superseded[id] = true
+}
+
+func (c *Client) isSuperseded(id string) bool {
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
+	return c.superseded[id]
+}
+
+func (c *Client) clearSuperseded(id string) {
+	c.pendingMu.Lock()
+	delete(c.superseded, id)
+	c.pendingMu.Unlock()
+}
+
+const (
+	classifyStuckRetries = 10
+	classifyStuckAfter   = 30 * time.Minute
+)
+
+type classifyState struct {
+	n     int
+	since time.Time
+}
+
+// noteClassifyRetry counts consecutive classification retries of one booking+attempt and raises the
+// feature_classify_stuck alert (still without parking) after N retries or T minutes, then every N more.
+func (c *Client) noteClassifyRetry(ctx context.Context, dto lib.RecoverDto) {
+	k := dto.BookingId + "|" + dto.AttemptId
+	c.pendingMu.Lock()
+	if c.classifyRetries == nil {
+		c.classifyRetries = map[string]*classifyState{}
+	}
+	st := c.classifyRetries[k]
+	if st == nil {
+		st = &classifyState{since: time.Now()}
+		c.classifyRetries[k] = st
+	}
+	st.n++
+	n, since := st.n, st.since
+	c.pendingMu.Unlock()
+	if n%classifyStuckRetries == 0 || (n > 1 && time.Since(since) >= classifyStuckAfter && n%classifyStuckRetries == 1) {
+		c.logger.Error().Ctx(ctx).Str("alert", "feature_classify_stuck").Str("bookingId", dto.BookingId).Str("attemptId", dto.AttemptId).
+			Int("retries", n).Dur("for", time.Since(since)).
+			Msg("ALERT: the booking cannot be classified (machine read and attempt record keep failing); retrying forever without parking, a human should look")
+	}
+}
+
+func (c *Client) clearClassifyRetries(dto lib.RecoverDto) {
+	c.pendingMu.Lock()
+	delete(c.classifyRetries, dto.BookingId+"|"+dto.AttemptId)
 	c.pendingMu.Unlock()
 }
 

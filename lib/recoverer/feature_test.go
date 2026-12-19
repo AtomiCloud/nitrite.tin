@@ -1675,3 +1675,72 @@ func TestUnclassifiableItemSpendsNoAttemptAndIsNeverParkedAtTheCap(t *testing.T)
 		t.Fatalf("the item is back on the queue with its identifiers: %d", n)
 	}
 }
+
+// ---------------------------------------------------------------- round 9
+
+// the hand-back fallback stored an enriched copy: when Redis recovers and the numberless original
+// resurfaces it is acknowledged (not worked, not dead-lettered, no alert)
+func TestSupersededOriginalIsAckedAfterTheCopyIsStored(t *testing.T) {
+	e, s := linkedLiveEnv(t)
+	s.failEvPost = 1
+	e.c.failPersist = true
+	e.rc.Set(context.Background(), "recover-feature:dead", "broken", 0) // Nack fails, enqueue still works
+	var logs strings.Builder
+	l := zerolog.New(&logs)
+	e.c.logger = &l
+	e.c.config.FeatureMaxAttempts = 1
+	e.enqueue(t, featDto())
+	_, _ = e.c.DrainFeature(context.Background())
+	// Redis recovers; the dead worker's claim expires
+	e.rc.Del(context.Background(), "recover-feature:dead")
+	for _, k := range e.rc.ZRangeWithScores(context.Background(), "recover-feature:processing", 0, -1).Val() {
+		e.rc.ZAdd(context.Background(), "recover-feature:processing", redis.Z{Score: 1, Member: k.Member})
+	}
+	e.c.failPersist = false
+	_, _ = e.c.DrainFeature(context.Background())
+	_, _ = e.c.DrainFeature(context.Background())
+	q := e.c.featureQueue()
+	if dead, _ := q.Dead(context.Background()); len(dead) != 0 {
+		t.Fatalf("the superseded original must not sit in the dead letters: %+v", dead)
+	}
+	if strings.Contains(logs.String(), "feature_recover_dead_letter") {
+		t.Fatalf("no misleading dead-letter alert: %s", logs.String())
+	}
+	if has, _ := q.Has(context.Background(), testBookingId, featAttempt); has {
+		t.Fatal("both the copy and the original are settled")
+	}
+	if len(s.forms) != 1 {
+		t.Fatalf("the enriched copy completed the booking once: %v", s.forms)
+	}
+}
+
+// a booking that can never be classified alerts feature_classify_stuck after N retries, still never parks
+func TestClassifyStuckAlertsWithoutParking(t *testing.T) {
+	s := &fstub{status: "Recovering", attemptID: featAttempt}
+	s.machineMiss = true
+	e := newFenv(t, s)
+	e.rc.Set(context.Background(), "attempt:"+testBookingId, "broken", 0)
+	e.c.slotAware = true
+	e.c.config.QueueName = "recover"
+	var logs strings.Builder
+	l := zerolog.New(&logs)
+	e.c.logger = &l
+	dto := featDto()
+	dto.Feature, dto.Uncertain = false, false
+	dto.BookingNo, dto.TicketNo = "KB1", "KT1"
+	for i := 0; i < classifyStuckRetries-1; i++ {
+		resolved, err := e.c.processItem(context.Background(), dto)
+		e.c.requeueAfter(context.Background(), resolved, err, "x")
+	}
+	if strings.Contains(logs.String(), "feature_classify_stuck") {
+		t.Fatal("not yet")
+	}
+	resolved, err := e.c.processItem(context.Background(), dto)
+	e.c.requeueAfter(context.Background(), resolved, err, "x")
+	if !strings.Contains(logs.String(), "feature_classify_stuck") {
+		t.Fatalf("the stuck alert must fire at %d retries", classifyStuckRetries)
+	}
+	if len(s.parked) != 0 {
+		t.Fatalf("still never parked: %v", s.parked)
+	}
+}

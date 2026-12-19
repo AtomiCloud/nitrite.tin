@@ -491,3 +491,8 @@ func (q *Queue) Bookings(ctx context.Context) ([]string, error) {
 	sort.Strings(out)
 	return out, nil
 }
+
+// RemoveDead deletes one dead-lettered entry (a superseded original whose enriched copy is stored).
+func (q *Queue) RemoveDead(ctx context.Context, it Item) error {
+	return q.rdb.LRem(ctx, q.DeadKey(), 1, it.Member).Err()
+}
