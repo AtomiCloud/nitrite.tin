@@ -10,6 +10,7 @@ package zinc
 // report multiSlot and payFence, except IsFeatureRow (a pure read of a booking).
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -297,17 +298,26 @@ func ValidateGrant(body []byte, attemptId, payToken string) error {
 	return nil
 }
 
-// WithExclude adds exclude=<id,id,...> to POST Booking/recovery/expire: bookings that have a feature
-// recover item queued or claimed in tin and must not be ended by the bulk expiry this tick. Sends
-// nothing for an empty list, so the call stays byte-identical to before when no such item exists.
+// WithExclude sends {"exclude":["<id>",...]} as the JSON BODY of POST Booking/recovery-expire: bookings
+// with a feature recover item queued or claimed in tin, which the bulk expiry must leave alone. Never a
+// query parameter (zinc answers 400 for both), never chunked (each call would expose the other chunks),
+// and nothing at all (no body, no content type) for an empty list, so the call stays byte-identical to
+// before when no such item exists.
 func WithExclude(ids []string) RequestEditorFn {
 	return func(_ context.Context, req *http.Request) error {
 		if len(ids) == 0 {
 			return nil
 		}
-		q := req.URL.Query()
-		q.Set("exclude", strings.Join(ids, ","))
-		req.URL.RawQuery = q.Encode()
+		buf, err := json.Marshal(struct {
+			Exclude []string `json:"exclude"`
+		}{ids})
+		if err != nil {
+			return err
+		}
+		req.Body = io.NopCloser(bytes.NewReader(buf))
+		req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(buf)), nil }
+		req.ContentLength = int64(len(buf))
+		req.Header.Set("Content-Type", "application/json")
 		return nil
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -50,6 +51,8 @@ type fstub struct {
 	slot              []zinc.BookingPrincipalRes // search results (other bookings of the slot)
 	machineMiss       bool
 	expireQuery       []string
+	expireBody        []string
+	expireCT          []string
 	fenceOnRecovering bool // the fence is granted the moment the row moves to Recovering
 
 	calls    []string
@@ -136,8 +139,11 @@ func (s *fstub) handler() http.Handler {
 			}
 			_ = json.NewEncoder(w).Encode(res)
 		case r.Method == http.MethodPost && strings.HasPrefix(p, "/recovery-expire"):
+			raw, _ := io.ReadAll(r.Body)
 			s.mu.Lock()
 			s.expireQuery = append(s.expireQuery, r.URL.RawQuery)
+			s.expireBody = append(s.expireBody, string(raw))
+			s.expireCT = append(s.expireCT, r.Header.Get("Content-Type"))
 			s.mu.Unlock()
 			_, _ = w.Write([]byte(`[]`))
 		case r.Method == http.MethodPost && strings.HasPrefix(p, "/recovering/"):
@@ -922,8 +928,8 @@ func TestBulkExpiryExcludesFeatureBookings(t *testing.T) {
 	if err := e.c.ExpireRecovery(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(s.expireQuery) != 1 || s.expireQuery[0] != "" {
-		t.Fatalf("nothing queued: the call is unchanged: %q", s.expireQuery)
+	if len(s.expireQuery) != 1 || s.expireQuery[0] != "" || s.expireBody[0] != "" || s.expireCT[0] != "" {
+		t.Fatalf("nothing queued: the call is unchanged (no query, no body): %q %q %q", s.expireQuery, s.expireBody, s.expireCT)
 	}
 	e.enqueue(t, featDto()) // queued
 	other := featDto()
@@ -935,9 +941,23 @@ func TestBulkExpiryExcludesFeatureBookings(t *testing.T) {
 	if err := e.c.ExpireRecovery(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	got := s.expireQuery[1]
-	if !strings.Contains(got, "exclude=") || !strings.Contains(got, testBookingId) || !strings.Contains(got, "22222222-3333-4444-8555-666666666666") {
-		t.Fatalf("both bookings must be excluded: %q", got)
+	if s.expireQuery[1] != "" {
+		t.Fatalf("never body and query together: %q", s.expireQuery[1])
+	}
+	if s.expireCT[1] != "application/json" {
+		t.Fatalf("content type: %q", s.expireCT[1])
+	}
+	var body struct {
+		Exclude []string `json:"exclude"`
+	}
+	if err := json.Unmarshal([]byte(s.expireBody[1]), &body); err != nil {
+		t.Fatal(err, s.expireBody[1])
+	}
+	if len(body.Exclude) != 2 || body.Exclude[0] != "22222222-3333-4444-8555-666666666666" || body.Exclude[1] != testBookingId {
+		t.Fatalf("both bookings, sorted, in ONE call: %v", body.Exclude)
+	}
+	if s.expireBody[1] != `{"exclude":["22222222-3333-4444-8555-666666666666","`+testBookingId+`"]}` {
+		t.Fatalf("exact body shape: %s", s.expireBody[1])
 	}
 }
 
