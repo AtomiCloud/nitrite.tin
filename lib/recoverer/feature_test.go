@@ -1,0 +1,771 @@
+package recoverer
+
+// Multi-slot / party ("feature") recovery (docs/plans/multi-slot-booking.md §4.4, §5, §10):
+// a fenced feature row is never recycled or marked duplicate; it ends with attempt-bound
+// evidence or manual intervention, and zinc's evidence is written before any terminal drop.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/AtomiCloud/nitrite.tin/lib"
+	"github.com/AtomiCloud/nitrite.tin/lib/attempt"
+	"github.com/AtomiCloud/nitrite.tin/lib/otelredis"
+	"github.com/AtomiCloud/nitrite.tin/lib/zinc"
+	"github.com/AtomiCloud/nitrite.tin/system/config"
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
+	"github.com/rs/zerolog"
+)
+
+const (
+	featAttempt = "11111111-2222-4333-8444-555555555555"
+	futureDate  = "01-01-2030"
+	featTrain   = "08:30:00"
+)
+
+// fstub is a fake zinc for one feature booking
+type fstub struct {
+	t  *testing.T
+	mu sync.Mutex
+
+	status      string // booking status
+	attemptID   string // the live attempt
+	payStarted  bool
+	feature     bool
+	bookingNo   string // admin read booking number
+	evidence    []zinc.AttemptEvidenceRes
+	evidencePut int // status of POST evidence (0 = 200)
+	failEvPost  int // first n evidence POSTs answer 500
+	manualCode  int
+	completeSt  int
+	slot        []zinc.BookingPrincipalRes // search results (other bookings of the slot)
+	machineMiss bool
+
+	calls    []string
+	evPosts  []zinc.AttemptEvidenceReq
+	evQuery  []string
+	forms    []map[string]string
+	parked   []string
+	expected []string
+}
+
+func (s *fstub) rec(e string) {
+	s.mu.Lock()
+	s.calls = append(s.calls, e)
+	s.mu.Unlock()
+}
+
+func (s *fstub) count(sub string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, c := range s.calls {
+		if strings.Contains(c, sub) {
+			n++
+		}
+	}
+	return n
+}
+
+func (s *fstub) handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := strings.TrimPrefix(r.URL.Path, "/api/v1.0/Booking")
+		s.rec(r.Method + " " + p)
+		switch {
+		case r.Method == http.MethodGet && strings.HasPrefix(p, "/machine/attempt-evidence/"):
+			_ = json.NewEncoder(w).Encode(s.evidence)
+		case r.Method == http.MethodPost && strings.HasPrefix(p, "/machine/attempt-evidence/"):
+			var body zinc.AttemptEvidenceReq
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			s.mu.Lock()
+			s.evPosts = append(s.evPosts, body)
+			s.evQuery = append(s.evQuery, r.URL.RawQuery)
+			fail := s.failEvPost > 0
+			if fail {
+				s.failEvPost--
+			}
+			st := s.evidencePut
+			s.mu.Unlock()
+			if fail {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			if st != 0 {
+				w.WriteHeader(st)
+				return
+			}
+			_, _ = w.Write([]byte(`{}`))
+		case r.Method == http.MethodGet && strings.HasPrefix(p, "/machine/booking/"):
+			if s.machineMiss {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			st, tm := s.status, featTrain
+			body := zinc.BookingPrincipalRes{Status: &st, Time: &tm}
+			if s.attemptID != "" {
+				body.PaymentAttemptId = uuidOf(s.t, s.attemptID)
+			}
+			if s.feature {
+				body.SlotOptions = &[]string{"08:30:00", "09:00:00"}
+				body.AcceptedTimes = &[]string{"08:30:00", "09:00:00"}
+			}
+			if s.payStarted {
+				at := time.Now().Add(-2 * time.Hour)
+				body.PayStartedAt = &at
+			}
+			_ = json.NewEncoder(w).Encode(body)
+		case r.Method == http.MethodGet && p == "":
+			_ = json.NewEncoder(w).Encode(append([]zinc.BookingPrincipalRes{}, s.slot...))
+		case r.Method == http.MethodGet && strings.HasPrefix(p, "/"):
+			st := s.status
+			bn := s.bookingNo
+			res := zinc.BookingRes{Principal: zinc.BookingPrincipalRes{Status: &st}}
+			if bn != "" {
+				res.Principal.BookingNo = &bn
+			}
+			_ = json.NewEncoder(w).Encode(res)
+		case r.Method == http.MethodPost && strings.HasPrefix(p, "/recovering/"):
+			_, _ = w.Write([]byte(`{}`))
+		case r.Method == http.MethodPost && strings.HasPrefix(p, "/manual-intervention/"):
+			s.mu.Lock()
+			s.parked = append(s.parked, p)
+			s.expected = append(s.expected, r.URL.Query().Get("expectedStatus"))
+			code := s.manualCode
+			s.mu.Unlock()
+			if code != 0 {
+				w.WriteHeader(code)
+				return
+			}
+			_, _ = w.Write([]byte(`{}`))
+		case r.Method == http.MethodPost && strings.HasPrefix(p, "/machine/complete/"):
+			_ = r.ParseMultipartForm(1 << 20)
+			form := map[string]string{"query": r.URL.RawQuery}
+			for k := range r.MultipartForm.Value {
+				form[k] = r.FormValue(k)
+			}
+			s.mu.Lock()
+			s.forms = append(s.forms, form)
+			st := s.completeSt
+			s.mu.Unlock()
+			if st != 0 {
+				w.WriteHeader(st)
+				return
+			}
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			// recover-revert, duplicate, ... are NEVER expected for a fenced feature row
+			s.t.Errorf("unexpected zinc call %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	})
+}
+
+type fenv struct {
+	c  *Client
+	s  *fstub
+	rc *redis.Client
+}
+
+func newFenv(t *testing.T, s *fstub) *fenv {
+	t.Helper()
+	s.t = t
+	srv := httptest.NewServer(s.handler())
+	t.Cleanup(srv.Close)
+	zc, err := zinc.NewClient(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mr := miniredis.RunT(t)
+	rc := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	l := zerolog.Nop()
+	c := &Client{
+		zinc: zc, logger: &l, loc: sgLoc(t), encr: jsonEnc{},
+		stateRedis: &otelredis.OtelRedis{Client: rc},
+		config:     config.RecovererConfig{MaxAttempts: 3, UncertainGraceMinutes: 60, FeatureLeaseSeconds: 60},
+	}
+	c.scanFn = func(context.Context, time.Time, string, string) ([]foundTicket, error) {
+		t.Errorf("the KTMB scan must not run in this case")
+		return nil, errors.New("unexpected scan")
+	}
+	c.printTicket = printer(map[string]string{"KB1": livePDF, "KB-OTHER": livePDF})
+	return &fenv{c: c, s: s, rc: rc}
+}
+
+func fencedStub() *fstub {
+	return &fstub{status: "Recovering", attemptID: featAttempt, payStarted: true, feature: true}
+}
+
+func featDto() lib.RecoverDto {
+	return lib.RecoverDto{
+		BookingId: testBookingId, Direction: "WToJ", Date: futureDate, Time: featTrain, PassportNumber: "E1234567X",
+		AttemptId: featAttempt, Feature: true, Uncertain: true, UncertainAt: time.Now().Add(-3 * time.Hour).UTC().Format(time.RFC3339),
+	}
+}
+
+func (e *fenv) neverCycle(t *testing.T) {
+	t.Helper()
+	if e.s.count("recover-revert") != 0 || e.s.count("/duplicate/") != 0 {
+		t.Fatalf("a fenced feature row must never be recycled or marked duplicate: %v", e.s.calls)
+	}
+}
+
+// ---------------------------------------------------------------- fenced rows
+
+// tin crashed before parking the ticket, but zinc holds a verified record: complete from it, no scan
+func TestFencedCompletesFromZincsVerifiedEvidence(t *testing.T) {
+	s := fencedStub()
+	s.evidence = []zinc.AttemptEvidenceRes{{Kind: zinc.EvidenceObserved, KtmbBookingNo: "KB-OTHER", KtmbTicketNo: "KT9"},
+		{Kind: zinc.EvidenceVerified, KtmbBookingNo: "KB1", KtmbTicketNo: "KT1", Time: featTrain}}
+	e := newFenv(t, s)
+	if _, err := e.c.processItem(context.Background(), featDto()); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.forms) != 1 || s.forms[0]["attemptId"] != featAttempt || s.forms[0]["time"] != featTrain || s.forms[0]["payToken"] != "" {
+		t.Fatalf("complete with the item's attempt and the train, never the grant token: %v", s.forms)
+	}
+	if !strings.Contains(s.forms[0]["query"], "bookingNo=KB1") || !strings.Contains(s.forms[0]["query"], "ticketNo=KT1") {
+		t.Errorf("the verified record's numbers, not the observed one: %v", s.forms[0]["query"])
+	}
+	e.neverCycle(t)
+	if len(s.parked) != 0 {
+		t.Errorf("completed, not parked")
+	}
+}
+
+// the buyer's evidence write failed: the item carries train + numbers + token; the recoverer writes
+// the verified evidence (as the grant holder) and completes
+func TestFencedEvidencePendingItemWritesEvidenceThenCompletes(t *testing.T) {
+	s := fencedStub()
+	e := newFenv(t, s)
+	dto := featDto()
+	dto.BookingNo, dto.TicketNo, dto.PayToken, dto.EvidencePending = "KB1", "KT1", "tok-1", true
+	if _, err := e.c.processItem(context.Background(), dto); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.evPosts) != 1 || s.evPosts[0].Kind != zinc.EvidenceVerified || s.evPosts[0].KtmbBookingNo != "KB1" || s.evPosts[0].Time != featTrain {
+		t.Fatalf("verified evidence first: %+v", s.evPosts)
+	}
+	if !strings.Contains(s.evQuery[0], "attemptId="+featAttempt) || !strings.Contains(s.evQuery[0], "payToken=tok-1") {
+		t.Errorf("as the grant holder: %v", s.evQuery)
+	}
+	if len(s.forms) != 1 || s.forms[0]["attemptId"] != featAttempt {
+		t.Fatalf("then complete: %v", s.forms)
+	}
+	// the write fails: nothing completes, the item is retried
+	s2 := fencedStub()
+	s2.evidencePut = 500
+	e2 := newFenv(t, s2)
+	if _, err := e2.c.processItem(context.Background(), dto); err == nil || len(s2.forms) != 0 {
+		t.Fatalf("a failed evidence write is retried, never completes: err=%v forms=%v", err, s2.forms)
+	}
+}
+
+// numbers WITHOUT the grant token are a Redis-only link: an observation, parked
+func TestFencedNumbersWithoutTokenAreObservedAndParked(t *testing.T) {
+	s := fencedStub()
+	e := newFenv(t, s)
+	dto := featDto()
+	dto.BookingNo, dto.TicketNo = "KB1", "KT1"
+	if _, err := e.c.processItem(context.Background(), dto); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.evPosts) != 1 || s.evPosts[0].Kind != zinc.EvidenceObserved || strings.Contains(s.evQuery[0], "payToken") {
+		t.Fatalf("observed evidence, no token: %+v %v", s.evPosts, s.evQuery)
+	}
+	if len(s.forms) != 0 || len(s.parked) != 1 || s.expected[0] != "Recovering" {
+		t.Fatalf("parked, never completed: forms=%v parked=%v %v", s.forms, s.parked, s.expected)
+	}
+	e.neverCycle(t)
+	// the evidence must be durable BEFORE the park
+	idxEv, idxPark := indexOfCall(s, "POST /machine/attempt-evidence/"), indexOfCall(s, "POST /manual-intervention/")
+	if idxEv < 0 || idxPark < 0 || idxEv > idxPark {
+		t.Errorf("evidence first, then park: %v", s.calls)
+	}
+}
+
+func indexOfCall(s *fstub, sub string) int {
+	for i, c := range s.calls {
+		if strings.Contains(c, sub) {
+			return i
+		}
+	}
+	return -1
+}
+
+// found ticket + the buyer's own link for THIS attempt + the attempt's grant token: positive ownership
+func TestFencedFoundTicketWithPositiveOwnershipCompletes(t *testing.T) {
+	s := fencedStub()
+	e := newFenv(t, s)
+	_ = attempt.MarkBooked(context.Background(), e.rc, testBookingId, featAttempt, "KB1")
+	_ = attempt.MarkPayToken(context.Background(), e.rc, testBookingId, featAttempt, "tok-9")
+	e.c.scanFn = func(context.Context, time.Time, string, string) ([]foundTicket, error) {
+		return []foundTicket{{BookingNo: "KB1", TicketNo: "KT1"}}, nil
+	}
+	if _, err := e.c.processItem(context.Background(), featDto()); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.evPosts) != 1 || s.evPosts[0].Kind != zinc.EvidenceVerified || !strings.Contains(s.evQuery[0], "payToken=tok-9") {
+		t.Fatalf("verified evidence with the buyer's token: %+v %v", s.evPosts, s.evQuery)
+	}
+	if len(s.forms) != 1 || s.forms[0]["attemptId"] != featAttempt || s.forms[0]["time"] != featTrain {
+		t.Fatalf("completed with the item's attempt id: %v", s.forms)
+	}
+	e.neverCycle(t)
+}
+
+// a link WITHOUT the grant token does not count (Redis-only booking-number link)
+func TestFencedFoundTicketWithLinkButNoTokenIsParked(t *testing.T) {
+	s := fencedStub()
+	e := newFenv(t, s)
+	_ = attempt.MarkBooked(context.Background(), e.rc, testBookingId, featAttempt, "KB1")
+	e.c.scanFn = func(context.Context, time.Time, string, string) ([]foundTicket, error) {
+		return []foundTicket{{BookingNo: "KB1", TicketNo: "KT1"}}, nil
+	}
+	if _, err := e.c.processItem(context.Background(), featDto()); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.forms) != 0 || len(s.parked) != 1 || len(s.evPosts) != 1 || s.evPosts[0].Kind != zinc.EvidenceObserved {
+		t.Fatalf("observed + parked: forms=%v parked=%v ev=%+v", s.forms, s.parked, s.evPosts)
+	}
+	e.neverCycle(t)
+}
+
+// a passport-and-train match with no link at all is not enough
+func TestFencedFoundTicketWithoutAnyLinkIsParked(t *testing.T) {
+	s := fencedStub()
+	e := newFenv(t, s)
+	e.c.scanFn = func(context.Context, time.Time, string, string) ([]foundTicket, error) {
+		return []foundTicket{{BookingNo: "KB1", TicketNo: "KT1"}}, nil
+	}
+	if _, err := e.c.processItem(context.Background(), featDto()); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.forms) != 0 || len(s.parked) != 1 {
+		t.Fatalf("%v %v", s.forms, s.parked)
+	}
+	e.neverCycle(t)
+}
+
+// the ticket on our account is recorded on ANOTHER booking: observed + manual intervention
+func TestFencedTicketOnAnotherBookingIsParkedNeverDuplicated(t *testing.T) {
+	s := fencedStub()
+	other := "Completed"
+	bn := "KB1"
+	s.slot = []zinc.BookingPrincipalRes{{Id: *uuidOf(t, "99999999-2222-4333-8444-555555555555"), Status: &other, BookingNo: &bn}}
+	e := newFenv(t, s)
+	_ = attempt.MarkBooked(context.Background(), e.rc, testBookingId, featAttempt, "KB1")
+	_ = attempt.MarkPayToken(context.Background(), e.rc, testBookingId, featAttempt, "tok")
+	e.c.scanFn = func(context.Context, time.Time, string, string) ([]foundTicket, error) {
+		return []foundTicket{{BookingNo: "KB1", TicketNo: "KT1"}}, nil
+	}
+	if _, err := e.c.processItem(context.Background(), featDto()); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.forms) != 0 || len(s.parked) != 1 || len(s.evPosts) != 1 || s.evPosts[0].Kind != zinc.EvidenceObserved {
+		t.Fatalf("forms=%v parked=%v ev=%+v", s.forms, s.parked, s.evPosts)
+	}
+	e.neverCycle(t) // markDuplicate is what ordinary rows get here
+}
+
+// a miss inside the grace waits; a miss after it parks. Never recycle, never duplicate.
+func TestFencedMissWaitsOutTheGraceThenParks(t *testing.T) {
+	s := fencedStub()
+	e := newFenv(t, s)
+	e.c.scanFn = func(context.Context, time.Time, string, string) ([]foundTicket, error) { return nil, nil }
+	// the item claims a fresh uncertainty, but zinc says the fence began 2 hours ago (grace 60 min):
+	// the earlier time wins, so the miss parks instead of waiting
+	fresh := featDto()
+	fresh.UncertainAt = time.Now().UTC().Format(time.RFC3339)
+	if _, err := e.c.processItem(context.Background(), fresh); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.parked) != 1 || s.expected[0] != "Recovering" {
+		t.Fatalf("parked=%v %v", s.parked, s.expected)
+	}
+	e.neverCycle(t)
+
+	// inside the grace (the fence is 2h old, the grace 24h): the item waits
+	s2 := fencedStub()
+	e2 := newFenv(t, s2)
+	e2.c.scanFn = func(context.Context, time.Time, string, string) ([]foundTicket, error) { return nil, nil }
+	e2.c.config.UncertainGraceMinutes = 24 * 60 // longer than the 2h-old fence
+	var wait *uncertainWaitError
+	_, err := e2.c.processItem(context.Background(), featDto())
+	if !errors.As(err, &wait) || len(s2.parked) != 0 {
+		t.Fatalf("inside the grace the item waits: err=%v parked=%v", err, s2.parked)
+	}
+	e2.neverCycle(t)
+}
+
+// an inconclusive scan retries; it never parks, recycles or completes
+func TestFencedInconclusiveScanRetries(t *testing.T) {
+	s := fencedStub()
+	e := newFenv(t, s)
+	e.c.scanFn = func(context.Context, time.Time, string, string) ([]foundTicket, error) {
+		return nil, errors.New("blank list")
+	}
+	if _, err := e.c.processItem(context.Background(), featDto()); err == nil {
+		t.Fatal("must retry")
+	}
+	if len(s.parked) != 0 || len(s.forms) != 0 {
+		t.Fatalf("%v %v", s.parked, s.forms)
+	}
+	e.neverCycle(t)
+}
+
+// a departed train cannot be scanned: a human decides
+func TestFencedDepartedTrainParks(t *testing.T) {
+	s := fencedStub()
+	e := newFenv(t, s)
+	dto := featDto()
+	dto.Date = "01-01-2020"
+	if _, err := e.c.processItem(context.Background(), dto); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.parked) != 1 {
+		t.Fatalf("%v", s.parked)
+	}
+	e.neverCycle(t)
+}
+
+// a fenced row still in Buying (the buyer died after Pay) is driven to Recovering first
+func TestFencedBuyingRowIsMovedToRecoveringThenParked(t *testing.T) {
+	s := fencedStub()
+	s.status = "Buying"
+	e := newFenv(t, s)
+	e.c.scanFn = func(context.Context, time.Time, string, string) ([]foundTicket, error) { return nil, nil }
+	e.c.config.UncertainGraceMinutes = 1
+	if _, err := e.c.processItem(context.Background(), featDto()); err != nil {
+		t.Fatal(err)
+	}
+	if s.count("POST /recovering/") != 1 || len(s.parked) != 1 {
+		t.Fatalf("%v", s.calls)
+	}
+	e.neverCycle(t)
+}
+
+// ---------------------------------------------------------------- unfenced + ordinary
+
+// an UNFENCED feature row follows today's rules (no Pay reached KTMB)
+func TestUnfencedFeatureRowKeepsTheLegacyPath(t *testing.T) {
+	s := &fstub{status: "Recovering", attemptID: featAttempt, feature: true, payStarted: false}
+	mux := s.handler()
+	var recycled int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "recover-revert") {
+			recycled++
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		mux.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	s.t = t
+	e := newFenv(t, s)
+	zc, _ := zinc.NewClient(srv.URL)
+	e.c.zinc = zc
+	e.c.scanFn = func(context.Context, time.Time, string, string) ([]foundTicket, error) { return nil, nil }
+	dto := featDto()
+	dto.Uncertain, dto.UncertainAt = false, ""
+	_ = attempt.MarkNoPay(context.Background(), e.rc, testBookingId, featAttempt)
+	if _, err := e.c.processItem(context.Background(), dto); err != nil {
+		t.Fatal(err)
+	}
+	if recycled != 1 {
+		t.Fatalf("an unfenced row recycles as today: recycled=%d %v", recycled, s.calls)
+	}
+}
+
+// an ordinary row never touches the evidence endpoints
+func TestOrdinaryRowNeverTouchesEvidence(t *testing.T) {
+	s := &fstub{status: "Completed", attemptID: featAttempt}
+	e := newFenv(t, s)
+	dto := featDto()
+	dto.Feature = false
+	dto.BookingNo, dto.TicketNo = "KB1", "KT1"
+	if _, err := e.c.processItem(context.Background(), dto); err != nil {
+		t.Fatal(err)
+	}
+	if s.count("attempt-evidence") != 0 {
+		t.Fatalf("ordinary rows: unchanged: %v", s.calls)
+	}
+}
+
+// ---------------------------------------------------------------- late proof before a terminal drop
+
+func TestTerminalFeatureRowRecordsEvidenceBeforeTheDrop(t *testing.T) {
+	for _, st := range []string{"Completed", "Terminated", "Refunded", "RequireManualIntervention", "Cancelled"} {
+		s := &fstub{status: st, attemptID: featAttempt, feature: true, payStarted: true}
+		e := newFenv(t, s)
+		dto := featDto()
+		dto.BookingNo, dto.TicketNo, dto.PayToken = "KB1", "KT1", "tok"
+		if _, err := e.c.processItem(context.Background(), dto); err != nil {
+			t.Fatalf("%s: %v", st, err)
+		}
+		if len(s.evPosts) != 1 || s.evPosts[0].KtmbBookingNo != "KB1" || s.evPosts[0].Kind != zinc.EvidenceVerified {
+			t.Fatalf("%s: the grant holder's late proof is recorded first: %+v", st, s.evPosts)
+		}
+		if len(s.parked) != 0 || len(s.forms) != 0 {
+			t.Fatalf("%s: nothing else moves: %v %v", st, s.parked, s.forms)
+		}
+	}
+}
+
+// if the evidence cannot be recorded the item is NOT dropped
+func TestTerminalFeatureRowKeepsTheItemWhenEvidenceFails(t *testing.T) {
+	s := &fstub{status: "Completed", attemptID: featAttempt, feature: true, payStarted: true, evidencePut: 500}
+	e := newFenv(t, s)
+	dto := featDto()
+	dto.BookingNo, dto.TicketNo = "KB1", "KT1"
+	if _, err := e.c.processItem(context.Background(), dto); err == nil {
+		t.Fatal("the item must be retried, not dropped, while zinc does not hold its evidence")
+	}
+	// numbers-free items have nothing to record
+	s2 := &fstub{status: "Completed", attemptID: featAttempt, feature: true, payStarted: true}
+	e2 := newFenv(t, s2)
+	if _, err := e2.c.processItem(context.Background(), featDto()); err != nil || len(s2.evPosts) != 0 {
+		t.Fatalf("err=%v ev=%v", err, s2.evPosts)
+	}
+}
+
+// a ticket of an OLDER attempt: recorded as observed (its token cannot be the live grant), then dropped
+func TestStaleAttemptFeatureItemRecordsObservedEvidence(t *testing.T) {
+	s := &fstub{status: "Recovering", attemptID: "99999999-2222-4333-8444-555555555555", feature: true, payStarted: true}
+	e := newFenv(t, s)
+	dto := featDto()
+	dto.BookingNo, dto.TicketNo, dto.PayToken = "KB1", "KT1", "old-tok"
+	if _, err := e.c.processItem(context.Background(), dto); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.evPosts) != 1 || s.evPosts[0].Kind != zinc.EvidenceObserved || strings.Contains(s.evQuery[0], "payToken") ||
+		!strings.Contains(s.evQuery[0], "attemptId="+featAttempt) {
+		t.Fatalf("%+v %v", s.evPosts, s.evQuery)
+	}
+	if len(s.forms) != 0 || len(s.parked) != 0 {
+		t.Fatalf("a late ticket never moves the live attempt: %v %v", s.forms, s.parked)
+	}
+}
+
+// an item flagged feature whose booking cannot be read is retried, never handled blind
+func TestFeatureItemWithUnreadableMachineBookingRetries(t *testing.T) {
+	s := fencedStub()
+	s.machineMiss = true
+	e := newFenv(t, s)
+	if _, err := e.c.processItem(context.Background(), featDto()); err == nil {
+		t.Fatal("must retry")
+	}
+	if len(s.parked)+len(s.forms) != 0 {
+		t.Fatal("nothing may move")
+	}
+}
+
+// ---------------------------------------------------------------- the leased queue
+
+func (e *fenv) enqueue(t *testing.T, dto lib.RecoverDto) {
+	t.Helper()
+	if err := e.c.enqueueFeature(context.Background(), dto); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDrainFeatureAcksOnlyAfterZincCommitted(t *testing.T) {
+	s := fencedStub()
+	e := newFenv(t, s)
+	e.c.scanFn = func(context.Context, time.Time, string, string) ([]foundTicket, error) { return nil, nil }
+	e.c.config.UncertainGraceMinutes = 1 // the 2h-old fence is past it: a miss parks
+	e.enqueue(t, featDto())
+	q := e.c.featureQueue()
+	handled, err := e.c.DrainFeature(context.Background())
+	if err != nil || !handled[testBookingId] {
+		t.Fatalf("err=%v handled=%v", err, handled)
+	}
+	if len(s.parked) != 1 {
+		t.Fatalf("zinc committed the transition: %v", s.parked)
+	}
+	if has, _ := q.Has(context.Background(), testBookingId, featAttempt); has {
+		t.Fatal("acked once zinc committed")
+	}
+	if n, _ := q.Len(context.Background()); n != 0 {
+		t.Fatal("queue empty")
+	}
+}
+
+// zinc refuses: the item stays (nack), counts an attempt; nothing is lost
+func TestDrainFeatureKeepsTheItemWhenZincFails(t *testing.T) {
+	s := fencedStub()
+	s.manualCode = 500
+	e := newFenv(t, s)
+	e.c.scanFn = func(context.Context, time.Time, string, string) ([]foundTicket, error) { return nil, nil }
+	e.c.config.UncertainGraceMinutes = 1
+	e.c.config.FeatureMaxAttempts = 10
+	e.enqueue(t, featDto())
+	if _, err := e.c.DrainFeature(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	q := e.c.featureQueue()
+	if has, _ := q.Has(context.Background(), testBookingId, featAttempt); !has {
+		t.Fatal("not acknowledged: zinc did not commit")
+	}
+	it, _ := q.Claim(context.Background(), time.Now(), time.Minute)
+	if it == nil || it.Attempts != 1 {
+		t.Fatalf("one failed attempt counted: %+v", it)
+	}
+}
+
+// waiting out the grace costs nothing
+func TestDrainFeatureWaitCostsNoAttempt(t *testing.T) {
+	s := fencedStub()
+	e := newFenv(t, s)
+	e.c.scanFn = func(context.Context, time.Time, string, string) ([]foundTicket, error) { return nil, nil }
+	e.c.config.UncertainGraceMinutes = 24 * 60
+	e.enqueue(t, featDto())
+	for i := 0; i < 4; i++ {
+		_, _ = e.c.DrainFeature(context.Background())
+	}
+	it, _ := e.c.featureQueue().Claim(context.Background(), time.Now(), time.Minute)
+	if it == nil || it.Attempts != 0 || len(s.parked) != 0 {
+		t.Fatalf("%+v parked=%v", it, s.parked)
+	}
+}
+
+// a worker that died between claim and the zinc commit loses nothing: another worker reclaims
+func TestDrainFeatureReclaimsADeadWorkersClaim(t *testing.T) {
+	s := fencedStub()
+	e := newFenv(t, s)
+	e.c.scanFn = func(context.Context, time.Time, string, string) ([]foundTicket, error) { return nil, nil }
+	e.c.config.UncertainGraceMinutes = 1
+	e.enqueue(t, featDto())
+	q := e.c.featureQueue()
+	// worker A claims an hour ago and dies
+	if it, err := q.Claim(context.Background(), time.Now().Add(-time.Hour), time.Minute); err != nil || it == nil {
+		t.Fatalf("%v %v", it, err)
+	}
+	if n, _ := q.Len(context.Background()); n != 0 {
+		t.Fatal("claimed")
+	}
+	if _, err := e.c.DrainFeature(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.parked) != 1 {
+		t.Fatalf("the reclaimed item must be processed: %v", s.calls)
+	}
+	if has, _ := q.Has(context.Background(), testBookingId, featAttempt); has {
+		t.Fatal("and acknowledged")
+	}
+}
+
+// retry exhaustion: the robot's own safe end is parking; when even that fails the item is dead-lettered
+func TestDrainFeatureDeadLettersAfterTheRetryBudget(t *testing.T) {
+	s := fencedStub()
+	s.manualCode = 500 // zinc never accepts the park
+	var logs strings.Builder
+	e := newFenv(t, s)
+	l := zerolog.New(&logs)
+	e.c.logger = &l
+	e.c.scanFn = func(context.Context, time.Time, string, string) ([]foundTicket, error) { return nil, nil }
+	e.c.config.UncertainGraceMinutes = 1
+	e.c.config.FeatureMaxAttempts = 2
+	e.enqueue(t, featDto())
+	for i := 0; i < 3; i++ {
+		_, _ = e.c.DrainFeature(context.Background())
+	}
+	q := e.c.featureQueue()
+	dead, _ := q.Dead(context.Background())
+	if len(dead) != 1 || dead[0].BookingID != testBookingId {
+		t.Fatalf("dead-lettered after the budget: %+v", dead)
+	}
+	if !strings.Contains(logs.String(), "feature_recover_dead_letter") {
+		t.Errorf("an alert must be raised: %s", logs.String())
+	}
+	if has, _ := q.Has(context.Background(), testBookingId, featAttempt); has {
+		t.Error("a dead letter no longer blocks the sweeps")
+	}
+}
+
+// the last attempt parks the row for a human when zinc allows it (no dead letter then)
+func TestDrainFeatureLastAttemptParksInsteadOfDeadLettering(t *testing.T) {
+	s := fencedStub()
+	e := newFenv(t, s)
+	calls := 0
+	e.c.scanFn = func(context.Context, time.Time, string, string) ([]foundTicket, error) {
+		calls++
+		return nil, errors.New("blank list") // keeps failing
+	}
+	e.c.config.FeatureMaxAttempts = 2
+	e.enqueue(t, featDto())
+	for i := 0; i < 3; i++ {
+		_, _ = e.c.DrainFeature(context.Background())
+	}
+	if len(s.parked) != 1 {
+		t.Fatalf("the exhausted item parks the row for manual intervention: %v %v", s.parked, s.calls)
+	}
+	if dead, _ := e.c.featureQueue().Dead(context.Background()); len(dead) != 0 {
+		t.Fatalf("parked, not dead-lettered: %+v", dead)
+	}
+	e.neverCycle(t)
+}
+
+// the sweep defers to a queued or claimed feature item of the same booking
+func TestSweepDefersToQueuedFeatureItems(t *testing.T) {
+	st := "Recovering"
+	s := fencedStub()
+	s.slot = []zinc.BookingPrincipalRes{{Id: *uuidOf(t, testBookingId), Status: &st, PaymentAttemptId: uuidOf(t, featAttempt)}}
+	e := newFenv(t, s)
+	// the list endpoint (GET /Booking) answers the Recovering list for this stub
+	e.c.config.StuckBuyingMinutes = 15
+	e.enqueue(t, featDto())
+	if err := e.c.Sweep(context.Background(), map[string]bool{}); err != nil {
+		t.Fatal(err)
+	}
+	if s.count("/machine/booking/") != 0 || s.count("/machine/attempt-evidence/") != 0 {
+		t.Fatalf("the sweep must leave a queued item alone: %v", s.calls)
+	}
+	// once the item is gone the sweep processes the row itself
+	it, _ := e.c.featureQueue().Claim(context.Background(), time.Now(), time.Minute)
+	_, _ = e.c.featureQueue().Ack(context.Background(), it)
+	e.c.scanFn = func(context.Context, time.Time, string, string) ([]foundTicket, error) { return nil, nil }
+	e.c.config.UncertainGraceMinutes = 1
+	if err := e.c.Sweep(context.Background(), map[string]bool{}); err != nil {
+		t.Fatal(err)
+	}
+	if s.count("/machine/booking/") == 0 {
+		t.Fatalf("the sweep takes over once nothing is queued: %v", s.calls)
+	}
+}
+
+// an item that fails in the sweep is requeued on the FEATURE queue, not the plain one
+func TestRequeueRoutesFeatureItemsToTheFeatureQueue(t *testing.T) {
+	s := fencedStub()
+	e := newFenv(t, s)
+	e.c.requeueItem(context.Background(), featDto(), false)
+	if has, _ := e.c.featureQueue().Has(context.Background(), testBookingId, featAttempt); !has {
+		t.Fatal("feature queue")
+	}
+	if n, _ := e.rc.LLen(context.Background(), "recover").Result(); n != 0 {
+		t.Fatalf("plain queue must stay empty: %d", n)
+	}
+}
+
+// numbers + the grant token from the buyer, zinc holds no verified record (it parked after a complete
+// outage, evidence flag unset): the recoverer still records it as the grant holder before completing
+func TestFencedItemWithNumbersAndTokenWritesTheMissingEvidence(t *testing.T) {
+	s := fencedStub()
+	e := newFenv(t, s)
+	dto := featDto()
+	dto.BookingNo, dto.TicketNo, dto.PayToken = "KB1", "KT1", "tok-2"
+	if _, err := e.c.processItem(context.Background(), dto); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.evPosts) != 1 || s.evPosts[0].Kind != zinc.EvidenceVerified || len(s.forms) != 1 {
+		t.Fatalf("ev=%+v forms=%v", s.evPosts, s.forms)
+	}
+	e.neverCycle(t)
+}
