@@ -131,8 +131,12 @@ func excludeIds(ids []string) zinc.RequestEditorFn {
 }
 
 // getReserve asks zinc for the next pending booking of the slot; found=false on 404
-func (c *Client) getReserve(ctx context.Context, direction, date, t string, offered []string) (data zinc.BookingPrincipalRes, found bool, err error) {
+func (c *Client) getReserve(ctx context.Context, direction, date, t string, offered []string, slotAware bool) (data zinc.BookingPrincipalRes, found bool, err error) {
 	var editors []zinc.RequestEditorFn
+	if slotAware {
+		// slot-aware mode only: zinc then also offers multi-slot / party bookings
+		editors = append(editors, zinc.WithSlotAware())
+	}
 	if c.buyerCfg.PassOfferedIds && len(offered) > 0 {
 		editors = append(editors, excludeIds(offered))
 	}
@@ -173,10 +177,32 @@ func problemCode(body string) string {
 	return p.Data.Code
 }
 
-// handoffResult classifies a buying answer: only the three exact status+code
-// pairs hand the seat on; everything else is "other"
+// handoffResult classifies a buying answer for an ORDINARY row: only the three
+// exact status+code pairs hand the seat on; everything else is "other"
 func handoffResult(status int, body string) (string, bool) {
+	return handoffResultFor(status, body, false)
+}
+
+// handoffResultFor is handoffResult; for a feature row (multi-slot / party booking)
+// five more 409 codes hand the seat on, because nothing moved at zinc and the seat
+// can still serve the next booking (plan §5). An ordinary row keeps today's generic
+// refusal for them: tin releases the seat.
+func handoffResultFor(status int, body string, feature bool) (string, bool) {
 	code := problemCode(body)
+	if feature && status == http.StatusConflict {
+		switch code {
+		case zinc.CodeBookingNotPending:
+			return "not_pending", true
+		case zinc.CodeSlotNotAcceptable:
+			return "slot_not_acceptable", true
+		case zinc.CodePartyPinned:
+			return "party_pinned", true
+		case zinc.CodeSlotRequired:
+			return "slot_required", true
+		case zinc.CodePassengerBusy:
+			return "passenger_busy", true
+		}
+	}
 	switch {
 	case status == http.StatusPaymentRequired && code == codeCardDeclined:
 		return "declined", true
@@ -205,8 +231,10 @@ func attemptIdOf(body string) *openapi_types.UUID {
 
 // postBuying marks the booking Buying. For a card booking zinc authorises the
 // card here: 402 card_declined, 409 card_auth_unknown / stale.
-func (c *Client) postBuying(ctx context.Context, id openapi_types.UUID) (status int, body string, err error) {
-	resp, err := c.zinc.PostApiVVersionBookingBuyingId(ctx, "1.0", id)
+func (c *Client) postBuying(ctx context.Context, id openapi_types.UUID, holdTime string) (status int, body string, err error) {
+	// holdTime is non-empty for a feature row only: its buying names the train (ordinary
+	// rows send today's call, unchanged)
+	resp, err := c.zinc.PostApiVVersionBookingBuyingId(ctx, "1.0", id, zinc.WithTime(holdTime))
 	if err != nil {
 		c.logger.Error().Err(err).Msg("Failed to get buying id")
 		return 0, "", err
@@ -263,6 +291,8 @@ func (c *Client) reofferBlocked(reservedAt string, deadline time.Time) string {
 func (c *Client) offerSeat(ctx context.Context, popTime time.Time, reservedAt, direction, date, t, userData, bookingData string) (data zinc.BookingPrincipalRes, ok bool, err error) {
 	tokens := ktmbTokens{UserData: userData, BookingData: bookingData}
 	release := func(why string) { c.cleanupSeat(ctx, why, tokens, tokens) }
+	// the mode is read once per seat: a flip mid-offer never changes how this seat is handled
+	slotAware := c.slotAwareOn(ctx)
 	deadline := popTime.Add(c.offerBudget())
 	offered := []string{}
 	seen := map[openapi_types.UUID]bool{}
@@ -276,7 +306,7 @@ func (c *Client) offerSeat(ctx context.Context, popTime time.Time, reservedAt, d
 			}
 		}
 		gctx, gcancel := c.callCtx(ctx, deadline, reoffer)
-		data, found, e := c.getReserve(gctx, direction, date, t, offered)
+		data, found, e := c.getReserve(gctx, direction, date, t, offered, slotAware)
 		gcancel()
 		if e != nil {
 			release("reserve lookup failed")
@@ -298,6 +328,29 @@ func (c *Client) offerSeat(ctx context.Context, popTime time.Time, reservedAt, d
 		}
 		seen[data.Id] = true
 		offered = append(offered, data.Id.String())
+		feature := zinc.IsFeatureRow(data)
+		if feature && !slotAware {
+			// fail closed: without slot-aware mode (flag off, or zinc does not report multiSlot
+			// AND payFence) a multi-slot / party booking is never bought, whatever zinc returned
+			c.logger.Warn().Ctx(ctx).Str("bookingId", data.Id.String()).Msg("zinc offered a multi-slot / party booking but slot-aware mode is off, releasing the seat")
+			c.recordOffer(ctx, "feature_blocked")
+			c.recordOffersPerSeat(ctx, offer)
+			release("feature booking while slot-aware mode is off")
+			return data, false, nil
+		}
+
+		if feature && !acceptsTime(acceptedOf(data), t) {
+			// the accepted-time guard: never claim a booking that does not accept this train. The
+			// mismatch is logged and the seat is handed on (nothing moved at zinc yet).
+			c.logger.Warn().Ctx(ctx).Str("bookingId", data.Id.String()).Str("time", t).Msg("Multi-slot booking does not list this train in acceptedTimes, handing the seat on")
+			c.recordOffer(ctx, "slot_mismatch")
+			if offer+1 >= c.maxOffers() {
+				c.recordOffersPerSeat(ctx, offer+1)
+				release("offers exhausted")
+				return data, false, nil
+			}
+			continue
+		}
 
 		// the lookup may have been slow: re-check right before the authorisation
 		if reoffer {
@@ -308,7 +361,11 @@ func (c *Client) offerSeat(ctx context.Context, popTime time.Time, reservedAt, d
 			}
 		}
 		bctx, bcancel := c.callCtx(ctx, deadline, reoffer)
-		status, body, e := c.postBuying(bctx, data.Id)
+		buyTime := ""
+		if feature {
+			buyTime = t // a feature row's buying names the train of this hold
+		}
+		status, body, e := c.postBuying(bctx, data.Id, buyTime)
 		bcancel()
 		if e != nil {
 			c.recordOffer(ctx, "error")
@@ -321,7 +378,7 @@ func (c *Client) offerSeat(ctx context.Context, popTime time.Time, reservedAt, d
 			c.recordOffersPerSeat(ctx, offer+1)
 			return data, true, nil
 		}
-		result, handoff := handoffResult(status, body)
+		result, handoff := handoffResultFor(status, body, feature)
 		c.recordOffer(ctx, result)
 		if !handoff {
 			c.recordOffersPerSeat(ctx, offer+1)

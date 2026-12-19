@@ -1,0 +1,261 @@
+package buyer
+
+// Multi-slot / party ("feature") booking support in the buyer:
+// docs/plans/multi-slot-booking.md in nitrite.zinc (§4.3, §4.4, §5). Everything in
+// this file is reached only for a feature row bought in slot-aware mode; an
+// ordinary row never touches it, so its calls stay byte-identical to before.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+
+	"github.com/AtomiCloud/nitrite.tin/lib"
+	"github.com/AtomiCloud/nitrite.tin/lib/attempt"
+	"github.com/AtomiCloud/nitrite.tin/lib/featureq"
+	"github.com/AtomiCloud/nitrite.tin/lib/safelog"
+	"github.com/AtomiCloud/nitrite.tin/lib/zinc"
+	openapi_types "github.com/deepmap/oapi-codegen/pkg/types"
+	"go.opentelemetry.io/otel/trace"
+)
+
+// recoverExtra carries the feature-row fields of a recover record
+type recoverExtra struct {
+	Feature         bool
+	PayToken        string
+	EvidencePending bool
+}
+
+// apply copies the extra fields onto the record (no-op for an ordinary row)
+func (e recoverExtra) apply(dto *lib.RecoverDto) {
+	if !e.Feature {
+		return
+	}
+	dto.Feature = true
+	dto.PayToken = e.PayToken
+	dto.EvidencePending = e.EvidencePending
+}
+
+func extraOf(ex []recoverExtra) recoverExtra {
+	if len(ex) == 0 {
+		return recoverExtra{}
+	}
+	return ex[0]
+}
+
+// featureState is what one buy() invocation knows about a feature row
+type featureState struct {
+	// payToken is this invocation's pay-grant token (one per Pay invocation)
+	payToken string
+	// evidenceOK is true once zinc committed the verified evidence of this attempt
+	evidenceOK bool
+}
+
+func (c *Client) featureQueue() *featureq.Queue {
+	if c.featureQ != nil {
+		return c.featureQ
+	}
+	if c.stateRedis == nil || c.stateRedis.Client == nil {
+		return nil
+	}
+	return featureq.New(c.stateRedis.Client, c.recovererCfg.FeatureQueueName)
+}
+
+// routeRecover durably queues an encrypted recover record: a feature item goes to the
+// leased feature queue (routing fields in clear next to the payload), anything else to
+// the plain recover queue exactly as before. Retried like the plain push.
+func (c *Client) routeRecover(ctx context.Context, tracer trace.Tracer, enc string, dto lib.RecoverDto) error {
+	if !dto.Feature {
+		return c.pushRecover(ctx, tracer, enc)
+	}
+	q := c.featureQueue()
+	if q == nil {
+		return errors.New("no durable store for the feature recover queue")
+	}
+	return retryBackoff(c.buyerCfg.ParkRetries, func(attempt int) error {
+		err := q.Enqueue(ctx, dto.BookingId, dto.AttemptId, enc)
+		if err != nil {
+			c.logger.Error().Ctx(ctx).Err(err).Int("attempt", attempt).Msg("Failed to enqueue the feature recover item")
+		}
+		return err
+	})
+}
+
+// savePayToken persists the pay-grant token with the attempt record BEFORE the grant
+// is asked for, so a recoverer that later finds the ticket linked to this attempt
+// knows the buyer held the grant. No durable store = nothing to persist.
+func (c *Client) savePayToken(ctx context.Context, bookingId, attemptID, payToken string) error {
+	if c.stateRedis == nil || c.stateRedis.Client == nil {
+		return nil
+	}
+	sctx, cancel := detached(ctx, parkTimeout)
+	defer cancel()
+	return attempt.MarkPayToken(sctx, c.stateRedis.Client, bookingId, attemptID, payToken)
+}
+
+// grantPayFence asks zinc for the pay fence: ONE call, never retried. Only a 2xx lets
+// the buyer Pay; any other answer, an error or a lost answer means "do not Pay".
+func (c *Client) grantPayFence(ctx context.Context, id openapi_types.UUID, attemptID, payToken string) error {
+	gctx, cancel := context.WithTimeout(ctx, c.zincCallTimeout())
+	defer cancel()
+	resp, err := c.zinc.PostApiVVersionBookingMachinePayingId(gctx, "1.0", id, zinc.WithAttemptId(attemptID), zinc.WithPayToken(payToken))
+	if err != nil {
+		return fmt.Errorf("pay fence not granted (no answer): %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode/100 != 2 {
+		c.logger.Warn().Ctx(ctx).Int("status", resp.StatusCode).Str("code", zinc.ProblemCode(body)).Str("bookingId", id.String()).Msg("zinc refused the pay fence, not paying")
+		return fmt.Errorf("pay fence refused: status %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// payNotSent tells zinc this Pay invocation was never sent: it clears the fence (if the
+// grant landed) and moves the row to Pending with the usual revert settlement. It is
+// token-bound, so a delayed call can never re-open a row that moved on. 200 and 409
+// (stale: it moved on already) are final; a lost answer is retried a few times.
+func (c *Client) payNotSent(ctx context.Context, id openapi_types.UUID, attemptID, payToken string) {
+	rctx, cancel := detached(ctx, revertAttemptTimeout)
+	defer cancel()
+	err := retryBackoffCtx(rctx, 3, func(int) error {
+		actx, acancel := context.WithTimeout(rctx, c.zincCallTimeout())
+		defer acancel()
+		resp, e := c.zinc.PostApiVVersionBookingMachinePayNotSentId(actx, "1.0", id, zinc.WithAttemptId(attemptID), zinc.WithPayToken(payToken))
+		if e != nil {
+			return e
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		switch {
+		case resp.StatusCode == http.StatusOK:
+			return nil
+		case resp.StatusCode == http.StatusConflict:
+			// stale: the row is not on this attempt/token any more (ended, completed, another attempt)
+			c.logger.Warn().Ctx(ctx).Str("bookingId", id.String()).Str("code", zinc.ProblemCode(body)).Msg("pay-not-sent refused as stale: nothing to undo")
+			return nil
+		}
+		return fmt.Errorf("pay-not-sent: status %d: %s", resp.StatusCode, safelog.Body(body))
+	})
+	if err != nil {
+		// the row stays Buying: unfenced, the helium reverter recycles it after 5 minutes;
+		// fenced, the recoverer parks it for a human. Never a second Pay.
+		c.logger.Error().Ctx(ctx).Err(err).Str("bookingId", id.String()).Msg("Failed to report pay-not-sent (helium recycles an unfenced row after 5 min, a fenced one goes to the recoverer)")
+		return
+	}
+	c.logger.Info().Ctx(ctx).Str("bookingId", id.String()).Msg("Feature booking reported pay-not-sent, back to Pending")
+}
+
+// abortFeature ends a feature attempt that never reached KTMB Pay: the seat is released
+// and zinc is told with the same token. It never errors.
+func (c *Client) abortFeature(ctx context.Context, why string, id openapi_types.UUID, attemptID string, fx *featureState, latest, original ktmbTokens) {
+	c.markNoPay(ctx, id.String(), attemptID)
+	c.cleanupSeat(ctx, why, latest, original)
+	c.payNotSent(ctx, id, attemptID, fx.payToken)
+}
+
+// writeVerifiedEvidence writes the grant holder's `verified` evidence (attemptId +
+// payToken) for the ticket KTMB just issued. A non-2xx or lost answer is an error.
+func (c *Client) writeVerifiedEvidence(ctx context.Context, id openapi_types.UUID, attemptID, payToken, bookingNo, ticketNo, train string) error {
+	ectx, cancel := context.WithTimeout(ctx, c.zincCallTimeout())
+	defer cancel()
+	resp, err := c.zinc.PostApiVVersionBookingMachineAttemptEvidenceId(ectx, "1.0", id, zinc.AttemptEvidenceReq{
+		Kind: zinc.EvidenceVerified, KtmbBookingNo: bookingNo, KtmbTicketNo: ticketNo, Time: train, Source: "buyer-complete",
+	}, zinc.WithAttemptId(attemptID), zinc.WithPayToken(payToken))
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode/100 != 2 {
+		return fmt.Errorf("attempt-evidence: status %d: %s", resp.StatusCode, safelog.Body(body))
+	}
+	return nil
+}
+
+// recordEvidenceNow is the AfterComplete hook: right after KTMB Complete returned the
+// booking and ticket numbers (before printing) the verified evidence is written, with
+// one retry, so a crash during printing or reporting can never lose the ticket.
+func (c *Client) recordEvidenceNow(ctx context.Context, id openapi_types.UUID, attemptID string, fx *featureState, bookingNo, ticketNo, train string) {
+	ectx, cancel := detached(ctx, parkTimeout)
+	defer cancel()
+	err := retryBackoffCtx(ectx, 2, func(int) error {
+		return c.writeVerifiedEvidence(ectx, id, attemptID, fx.payToken, bookingNo, ticketNo, train)
+	})
+	if err != nil {
+		c.logger.Error().Ctx(ctx).Err(err).Str("bookingId", id.String()).Str("bookingNo", bookingNo).Msg("Could not write the verified evidence yet (the numbers go into the recover item)")
+		return
+	}
+	fx.evidenceOK = true
+	c.logger.Info().Ctx(ctx).Str("bookingId", id.String()).Str("bookingNo", bookingNo).Msg("Verified evidence recorded in zinc")
+}
+
+// errCompleteStale: zinc answered a feature row's complete with 409 stale. It is NOT
+// success (the attempt is not the booking's live one, or the row moved on)
+var errCompleteStale = errors.New("complete refused as stale for a feature booking")
+
+// completeExtra is the feature-row part of a complete
+type completeExtra struct {
+	Feature  bool
+	PayToken string
+	Train    string
+}
+
+// finishFeature reports the ticket of a feature row to zinc and settles the pay intent.
+// A complete answered 409 stale is not success: the verified evidence must be committed
+// (it normally is already) and the intent is kept until it is; failing that, the numbers,
+// train and grant token go into the encrypted recover item so any worker retries the write.
+func (c *Client) finishFeature(ctx context.Context, id openapi_types.UUID, direction, date, t string, p Passenger,
+	purchase PurchaseResult, userData, bookingData, attemptID string, fx *featureState, intent *payIntent) error {
+	c.markBooked(ctx, id.String(), attemptID, purchase.BookingNo)
+	err := c.completeWithZinc(ctx, id, purchase.BookingNo, purchase.TicketNo, purchase.KtmbAmount, purchase.KtmbCurrency, purchase.PDF, attemptID,
+		completeExtra{Feature: true, PayToken: fx.payToken, Train: t})
+	if err == nil {
+		c.finishPayIntent(ctx, intent, id)
+		return nil
+	}
+	if errors.Is(err, errCompleteStale) {
+		c.logger.Error().Ctx(ctx).Str("alert", "feature_complete_stale").Str("bookingId", id.String()).Str("attemptId", attemptID).Str("bookingNo", purchase.BookingNo).
+			Msg("ALERT: zinc refused the complete of a paid feature booking as stale; not success, recording verified evidence")
+		if !fx.evidenceOK {
+			ectx, cancel := detached(ctx, parkTimeout)
+			e := retryBackoffCtx(ectx, c.buyerCfg.ParkRetries, func(int) error {
+				return c.writeVerifiedEvidence(ectx, id, attemptID, fx.payToken, purchase.BookingNo, purchase.TicketNo, t)
+			})
+			cancel()
+			fx.evidenceOK = e == nil
+		}
+		if fx.evidenceOK {
+			c.finishPayIntent(ctx, intent, id)
+			return nil
+		}
+	} else {
+		c.logger.Error().Ctx(ctx).Err(err).Str("bookingNo", purchase.BookingNo).Str("ticketNo", purchase.TicketNo).Msg("Failed to report completed ticket to zinc, parking booking for recovery")
+	}
+	pctx, pcancel := detached(ctx, parkTimeout)
+	defer pcancel()
+	perr := c.park(pctx, id, direction, date, t, p, purchase.BookingNo, purchase.TicketNo, userData, bookingData, false, attemptID, false,
+		recoverExtra{Feature: true, PayToken: fx.payToken, EvidencePending: !fx.evidenceOK})
+	if perr == nil {
+		c.finishPayIntent(pctx, intent, id)
+	}
+	return perr
+}
+
+// deferToFeatureQueue says whether the pay-intent drain must leave this intent alone: an
+// item for the same booking+attempt is queued, claimed or reclaimable in the feature queue
+func (c *Client) deferToFeatureQueue(ctx context.Context, dto lib.RecoverDto) bool {
+	q := c.featureQueue()
+	if q == nil {
+		return false
+	}
+	has, err := q.Has(ctx, dto.BookingId, dto.AttemptId)
+	if err != nil {
+		// cannot tell: do not promote a duplicate now, the next drain asks again
+		c.logger.Warn().Err(err).Str("bookingId", dto.BookingId).Msg("Could not check the feature queue, deferring the pay intent")
+		return true
+	}
+	return has
+}

@@ -46,6 +46,14 @@ type BuyHooks struct {
 	// aborts the purchase as a pre-payment failure (the seat is released): it is
 	// where the caller makes its durable "Pay is about to run" records.
 	BeforePay func(ctx context.Context) error
+	// AfterComplete runs right after KTMB Complete answered with booking and ticket
+	// numbers and BEFORE the ticket is printed (multi-slot feature rows: it writes the
+	// verified evidence). It cannot fail the purchase.
+	AfterComplete func(ctx context.Context, bookingNo, ticketNo string)
+	// Feature marks a multi-slot / party booking: ANY Pay failure (including a known
+	// revertPatterns refusal) is uncertain and never releases the seat, because once the
+	// pay fence was granted the row is never re-opened for another train.
+	Feature bool
 }
 
 func (c *Buyer) Buy(ctx context.Context, userData, bookingData string, p Passenger, direction, date, t string, hooks ...BuyHooks) (PurchaseResult, error) {
@@ -141,6 +149,10 @@ func (c *Buyer) Buy(ctx context.Context, userData, bookingData string, p Passeng
 		return PurchaseResult{}, e
 	}
 
+	feature := false
+	for _, h := range hooks {
+		feature = feature || h.Feature
+	}
 	for _, h := range hooks {
 		if h.BeforePay == nil {
 			continue
@@ -158,7 +170,7 @@ func (c *Buyer) Buy(ctx context.Context, userData, bookingData string, p Passeng
 		return PurchaseResult{}, &UncertainError{Stage: "pay", Cause: err}
 	}
 	if !pay.Status {
-		if matchesConflict(c.revertPatterns, pay.Messages) {
+		if !feature && matchesConflict(c.revertPatterns, pay.Messages) {
 			e := &RevertError{Messages: pay.Messages, UserData: ud2, BookingData: bd2}
 			c.logger.Warn().Err(e).Strs("errors", safelog.Messages(pay.Messages)).Str("date", date).Str("time", t).Str("dir", direction).Msg("Transient pay failure with no ticket bought (revertable)")
 			return PurchaseResult{}, e
@@ -198,6 +210,12 @@ func (c *Buyer) Buy(ctx context.Context, userData, bookingData string, p Passeng
 		e := &PurchasedError{BookingNo: bookingNo, TicketNo: ticketNo, Cause: idErr}
 		c.logger.Error().Err(idErr).Str("bookingNo", bookingNo).Msg("Purchase succeeded but complete response is malformed, parking for recovery")
 		return PurchaseResult{}, e
+	}
+
+	for _, h := range hooks {
+		if h.AfterComplete != nil {
+			h.AfterComplete(ctx, bookingNo, ticketNo)
+		}
 	}
 
 	ticket, err := c.ktmb.PrintTicketContext(ctx, complete.Data.UserData, bookingNo, ticketNo)
