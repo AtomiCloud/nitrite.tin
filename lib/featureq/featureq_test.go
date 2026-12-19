@@ -270,3 +270,58 @@ func TestUpdatePayloadKeepsTheLeaseAndNeedsTheToken(t *testing.T) {
 		t.Fatalf("%+v", again)
 	}
 }
+
+// a WRONGTYPE on ANY destination key must remove nothing: the entry (the only encrypted copy of a paid
+// ticket's numbers) stays exactly where it was and the index is untouched
+func TestWrongTypeNeverErasesTheSourceEntry(t *testing.T) {
+	ctx := context.Background()
+	for _, broken := range []string{"recover-feature:processing", "recover-feature:leases"} {
+		q, r := newQ(t)
+		_ = q.Enqueue(ctx, "b1", "a1", "secret-numbers")
+		r.Set(ctx, broken, "x", 0)
+		if it, err := q.Claim(ctx, time.Now(), time.Minute); err == nil || it != nil {
+			t.Fatalf("%s: claim must fail: %v %v", broken, it, err)
+		}
+		if n, _ := q.Len(ctx); n != 1 {
+			t.Fatalf("%s: the queued entry must survive a failed claim: %d", broken, n)
+		}
+		if has, _ := q.Has(ctx, "b1", "a1"); !has {
+			t.Fatalf("%s: index must survive", broken)
+		}
+	}
+	// a claimed entry survives a failed nack (dead-letter key broken) and a failed ack (attempts broken)
+	q, r := newQ(t)
+	_ = q.Enqueue(ctx, "b1", "a1", "secret-numbers")
+	it, err := q.Claim(ctx, time.Now(), time.Minute)
+	if err != nil || it == nil {
+		t.Fatal(err)
+	}
+	r.Set(ctx, "recover-feature:dead", "x", 0)
+	if _, err := q.Nack(ctx, it, true, 1); err == nil { // budget 1 => dead-letter
+		t.Fatal("nack must fail")
+	}
+	if n, _ := r.ZCard(ctx, "recover-feature:processing").Result(); n != 1 {
+		t.Fatalf("the claimed entry must stay in processing: %d", n)
+	}
+	r.Set(ctx, "recover-feature:attempts", "x", 0)
+	if ok, err := q.Ack(ctx, it); err == nil || ok {
+		t.Fatalf("ack must fail: %v %v", ok, err)
+	}
+	if n, _ := r.ZCard(ctx, "recover-feature:processing").Result(); n != 1 {
+		t.Fatalf("the claimed entry must stay after a failed ack: %d", n)
+	}
+	if has, _ := q.Has(ctx, "b1", "a1"); !has {
+		t.Fatal("index must survive")
+	}
+	// reclaim with a broken dead-letter key removes nothing
+	q2, r2 := newQ(t)
+	_ = q2.Enqueue(ctx, "b2", "a2", "secret-numbers")
+	_, _ = q2.Claim(ctx, time.Now().Add(-time.Hour), time.Second)
+	r2.Set(ctx, "recover-feature:dead", "x", 0)
+	if _, err := q2.Reclaim(ctx, time.Now(), 1, 10); err == nil {
+		t.Fatal("reclaim must fail")
+	}
+	if n, _ := r2.ZCard(ctx, "recover-feature:processing").Result(); n != 1 {
+		t.Fatalf("the expired claim must stay: %d", n)
+	}
+}

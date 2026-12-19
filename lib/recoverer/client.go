@@ -307,6 +307,10 @@ func (c *Client) ExpireRecovery(ctx context.Context) error {
 		// slotAware is off: ordinary expiry must not depend on the feature index
 		c.logger.Warn().Ctx(ctx).Err(err).Msg("Could not read the feature queue index (slotAware is off): expiring without exclusions")
 		exclude = nil
+	case len(exclude) > maxExpireExclude && !c.slotAware:
+		// slotAware is off: ordinary expiry always runs (feature items should not exist at all)
+		c.logger.Error().Ctx(ctx).Int("excluded", len(exclude)).Msg("More feature bookings than zinc accepts in one exclude list while slotAware is off: expiring without exclusions")
+		exclude = nil
 	case len(exclude) > maxExpireExclude:
 		c.logger.Error().Ctx(ctx).Str("alert", "feature_expiry_skipped").Int("excluded", len(exclude)).Msg("More feature bookings than zinc accepts in one exclude list: skipping the bulk recovery expiry this tick")
 		return nil

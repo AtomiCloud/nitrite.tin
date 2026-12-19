@@ -117,9 +117,17 @@ func verifiedEvidence(recs []zinc.AttemptEvidenceRes) *zinc.AttemptEvidenceRes {
 // the grant (attemptId + payToken), anything else is `observed`. Append-only, no
 // status guard, so it is always safe to send first.
 func (c *Client) postEvidence(ctx context.Context, bookingId, attemptId, payToken, kind, bookingNo, ticketNo, train, source string) error {
+	_, err := c.postEvidenceKind(ctx, bookingId, attemptId, payToken, kind, bookingNo, ticketNo, train, source)
+	return err
+}
+
+// postEvidenceKind is postEvidence that also returns the kind zinc RECORDED. A 2xx for a `verified`
+// request can still come back `observed` (contested ownership): only the returned kind counts, and a
+// missing one is never read as verified.
+func (c *Client) postEvidenceKind(ctx context.Context, bookingId, attemptId, payToken, kind, bookingNo, ticketNo, train, source string) (string, error) {
 	id, err := uuid.Parse(bookingId)
 	if err != nil {
-		return err
+		return "", err
 	}
 	editors := []zinc.RequestEditorFn{zinc.WithAttemptId(attemptId)}
 	if kind == zinc.EvidenceVerified {
@@ -129,15 +137,17 @@ func (c *Client) postEvidence(ctx context.Context, bookingId, attemptId, payToke
 		Kind: kind, KtmbBookingNo: bookingNo, KtmbTicketNo: ticketNo, Time: train, Source: source,
 	}, editors...)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode/100 != 2 {
-		return fmt.Errorf("failed to record attempt evidence: status %d: %s", resp.StatusCode, safelog.Body(body))
+		return "", fmt.Errorf("failed to record attempt evidence: status %d: %s", resp.StatusCode, safelog.Body(body))
 	}
-	c.logger.Info().Ctx(ctx).Str("bookingId", bookingId).Str("kind", kind).Str("source", source).Msg("Attempt evidence recorded in zinc")
-	return nil
+	var res zinc.AttemptEvidenceRes
+	_ = json.Unmarshal(body, &res)
+	c.logger.Info().Ctx(ctx).Str("bookingId", bookingId).Str("asked", kind).Str("recorded", res.Kind).Str("source", source).Msg("Attempt evidence recorded in zinc")
+	return res.Kind, nil
 }
 
 // trainOf is the attempt's train: for the current attempt zinc's attempt time wins over the item's
@@ -199,8 +209,14 @@ func (c *Client) processFenced(ctx context.Context, l zerolog.Logger, dto lib.Re
 	//    grant holder (the buyer); zinc has no verified record yet (the buyer's write failed, or it
 	//    parked before it): any worker writes it now
 	if verified == nil && dto.BookingNo != "" && dto.TicketNo != "" && dto.PayToken != "" && dto.EvidenceKind != zinc.EvidenceObserved {
-		if err := c.postEvidence(ctx, dto.BookingId, dto.AttemptId, dto.PayToken, zinc.EvidenceVerified, dto.BookingNo, dto.TicketNo, train, "recoverer-evidence-pending"); err != nil {
+		got, err := c.postEvidenceKind(ctx, dto.BookingId, dto.AttemptId, dto.PayToken, zinc.EvidenceVerified, dto.BookingNo, dto.TicketNo, train, "recoverer-evidence-pending")
+		if err != nil {
 			return err
+		}
+		if got != zinc.EvidenceVerified {
+			// zinc recorded an OBSERVATION (contested ownership): never completed, a human decides
+			l.Error().Str("recordedKind", got).Msg("zinc did not record the evidence as verified: parking for manual intervention, never completing")
+			return c.parkItem(ctx, dto, "Recovering")
 		}
 		verified = &zinc.AttemptEvidenceRes{Kind: zinc.EvidenceVerified, KtmbBookingNo: dto.BookingNo, KtmbTicketNo: dto.TicketNo}
 	}
@@ -249,6 +265,7 @@ func (c *Client) processFenced(ctx context.Context, l zerolog.Logger, dto lib.Re
 	if token == "" {
 		token = c.attemptToken(ctx, dto)
 	}
+	c.noteDiscovered(ctx, dto, train, matches[0].BookingNo, matches[0].TicketNo)
 	slot, serr := c.slotBookings(ctx, dto)
 	if serr != nil {
 		return serr
@@ -279,8 +296,13 @@ func (c *Client) processFenced(ctx context.Context, l zerolog.Logger, dto lib.Re
 		}
 		l.Info().Str("ktmbBookingNo", m.BookingNo).Msg("Ticket on our KTMB account is linked to this attempt and the buyer held its grant: recording verified evidence and completing")
 		dto = c.persistDiscovered(ctx, dto, train, m.BookingNo, m.TicketNo, token, zinc.EvidenceVerified)
-		if e := c.postEvidence(ctx, dto.BookingId, dto.AttemptId, token, zinc.EvidenceVerified, m.BookingNo, m.TicketNo, train, "recoverer-scan"); e != nil {
+		got, e := c.postEvidenceKind(ctx, dto.BookingId, dto.AttemptId, token, zinc.EvidenceVerified, m.BookingNo, m.TicketNo, train, "recoverer-scan")
+		if e != nil {
 			return e
+		}
+		if got != zinc.EvidenceVerified {
+			l.Error().Str("recordedKind", got).Msg("zinc did not record the evidence as verified: parking for manual intervention, never completing")
+			return c.parkItem(ctx, dto, "Recovering")
 		}
 		return c.completeBooking(ctx, dto.BookingId, m.BookingNo, m.TicketNo, dto.AttemptId, pdf, train)
 	}
@@ -450,7 +472,7 @@ func (c *Client) workFeatureItem(ctx context.Context, q *featureq.Queue, it *fea
 	}()
 	defer func() { stop(); <-hbDone }()
 
-	var latest lib.RecoverDto // the item as last stored: numbers discovered in THIS pass included
+	disc := &discovery{} // numbers discovered in THIS pass, from the moment a scan matched
 	persist := func(pctx context.Context, d lib.RecoverDto) error {
 		enc, err := c.encr.EncryptAny(d)
 		if err != nil {
@@ -461,9 +483,6 @@ func (c *Client) workFeatureItem(ctx context.Context, q *featureq.Queue, it *fea
 		ok, err := q.UpdatePayload(pctx, it, enc)
 		if err != nil {
 			return err
-		}
-		if ok {
-			latest = d
 		}
 		if !ok {
 			lose("the payload update found the lease gone")
@@ -480,7 +499,7 @@ func (c *Client) workFeatureItem(ctx context.Context, q *featureq.Queue, it *fea
 		perr = derr
 	} else {
 		c.logger.Info().Ctx(ctx).Str("bookingId", dto.BookingId).Int("attempts", it.Attempts).Msg("Processing feature recover item")
-		resolved, perr = c.processItem(withPersister(leaseCtx, persist), dto)
+		resolved, perr = c.processItem(context.WithValue(withPersister(leaseCtx, persist), discoveryKey{}, disc), dto)
 	}
 	if lost.Load() {
 		// its new owner finishes the item: no ack, no nack, no zinc write from here
@@ -501,7 +520,7 @@ func (c *Client) workFeatureItem(ctx context.Context, q *featureq.Queue, it *fea
 		return
 	}
 	c.logger.Error().Ctx(ctx).Err(perr).Str("bookingId", it.BookingID).Msg("Failed to process feature recover item")
-	if it.Attempts+1 >= budget && derr == nil && dto.BookingNo == "" && dto.TicketNo == "" && resolved.BookingNo == "" && resolved.TicketNo == "" && latest.BookingNo == "" && latest.TicketNo == "" {
+	if it.Attempts+1 >= budget && derr == nil && dto.BookingNo == "" && dto.TicketNo == "" && resolved.BookingNo == "" && resolved.TicketNo == "" && !disc.has() {
 		// (an item that carries ticket identifiers is never acknowledged on a park: zinc may hold no
 		// evidence of them, so it goes to the dead-letter list WITH its encrypted payload instead)
 		// last attempt: the robot's own safe end is parking the row for a human. It runs on the lease
@@ -525,6 +544,16 @@ func (c *Client) workFeatureItem(ctx context.Context, q *featureq.Queue, it *fea
 			return
 		}
 	}
+	// numbers found in this pass whose store failed are stored again NOW (still under the lease), so
+	// the requeued item and any dead letter carry them
+	if dd, set, stored := disc.get(); set && !stored {
+		if serr := persist(leaseCtx, dd); serr != nil {
+			c.logger.Error().Ctx(ctx).Err(serr).Str("bookingId", it.BookingID).Str("alert", "feature_numbers_unstored").Msg("ALERT: discovered ticket numbers could not be stored in the feature item")
+		}
+	}
+	if lost.Load() {
+		return
+	}
 	mu.Lock()
 	res, err := q.Nack(ctx, it, true, budget)
 	mu.Unlock()
@@ -538,6 +567,44 @@ func (c *Client) workFeatureItem(ctx context.Context, q *featureq.Queue, it *fea
 }
 
 type persistKey struct{}
+type discoveryKey struct{}
+
+// discovery is what a pass learned about the item's ticket numbers, kept IN MEMORY from the moment a
+// scan matched, whatever happens next (a failed lookup, a failed payload update): the finaliser reads it,
+// retries the store, and never acknowledges an item whose numbers are not durably recorded.
+type discovery struct {
+	mu     sync.Mutex
+	dto    lib.RecoverDto
+	set    bool
+	stored bool
+}
+
+func (d *discovery) note(dto lib.RecoverDto, stored bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.dto, d.set, d.stored = dto, true, stored
+}
+
+func (d *discovery) get() (lib.RecoverDto, bool, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.dto, d.set, d.stored
+}
+
+func discoveryOf(ctx context.Context) *discovery {
+	d, _ := ctx.Value(discoveryKey{}).(*discovery)
+	return d
+}
+
+// noteDiscovered records a scan match in memory (kind observed, no token) before anything can fail
+func (c *Client) noteDiscovered(ctx context.Context, dto lib.RecoverDto, train, bookingNo, ticketNo string) {
+	if d := discoveryOf(ctx); d != nil {
+		dto.BookingNo, dto.TicketNo, dto.Time, dto.EvidenceKind, dto.PayToken = bookingNo, ticketNo, train, zinc.EvidenceObserved, ""
+		if _, set, _ := d.get(); !set {
+			d.note(dto, false)
+		}
+	}
+}
 
 // withPersister gives processing a way to durably store what it discovers about the item (ticket
 // numbers found by a scan) in the claimed queue entry itself
@@ -561,9 +628,15 @@ func (c *Client) persistDiscovered(ctx context.Context, dto lib.RecoverDto, trai
 	} else if token != "" {
 		dto.PayToken = token
 	}
+	d := discoveryOf(ctx)
+	if d != nil {
+		d.note(dto, false) // in memory first
+	}
 	if fn, ok := ctx.Value(persistKey{}).(func(context.Context, lib.RecoverDto) error); ok && fn != nil {
 		if err := fn(ctx, dto); err != nil {
 			c.logger.Error().Ctx(ctx).Err(err).Str("bookingId", dto.BookingId).Msg("Could not store the discovered ticket numbers in the feature item")
+		} else if d != nil {
+			d.note(dto, true)
 		}
 	}
 	return dto
@@ -576,4 +649,9 @@ func (c *Client) featureBookings(ctx context.Context) ([]string, error) {
 		return nil, nil
 	}
 	return q.Bookings(ctx)
+}
+
+func (d *discovery) has() bool {
+	dto, set, _ := d.get()
+	return set && (dto.BookingNo != "" || dto.TicketNo != "")
 }

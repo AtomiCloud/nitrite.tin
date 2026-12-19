@@ -7,6 +7,7 @@ package buyer
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +20,7 @@ import (
 	"github.com/AtomiCloud/nitrite.tin/lib/safelog"
 	"github.com/AtomiCloud/nitrite.tin/lib/zinc"
 	openapi_types "github.com/deepmap/oapi-codegen/pkg/types"
+	"github.com/redis/go-redis/v9"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -184,6 +186,12 @@ func (c *Client) writeVerifiedEvidence(ctx context.Context, id openapi_types.UUI
 	if resp.StatusCode/100 != 2 {
 		return fmt.Errorf("attempt-evidence: status %d: %s", resp.StatusCode, safelog.Body(body))
 	}
+	// the RETURNED kind counts: zinc may record an observation for a contested ownership. That is not
+	// committed verified evidence, so the numbers still go to the durable recover item.
+	var res zinc.AttemptEvidenceRes
+	if json.Unmarshal(body, &res) == nil && res.Kind != "" && res.Kind != zinc.EvidenceVerified {
+		return fmt.Errorf("attempt-evidence: zinc recorded %q, not verified", res.Kind)
+	}
 	return nil
 }
 
@@ -208,7 +216,7 @@ func (c *Client) recordEvidenceNow(ctx context.Context, id openapi_types.UUID, a
 		dctx, dcancel := detached(ctx, parkTimeout)
 		defer dcancel()
 		if derr := durable(dctx); derr != nil {
-			c.logger.Error().Ctx(ctx).Err(derr).Str("bookingId", id.String()).Msg("Could not queue the evidence-pending recover item either; the pay intent still holds the attempt")
+			c.logger.Error().Ctx(ctx).Err(derr).Str("alert", "feature_numbers_not_durable").Str("bookingId", id.String()).Str("bookingNo", bookingNo).Msg("ALERT: a paid ticket's numbers have NO durable record (zinc evidence, feature queue and pay intent all failed): not printing, parking")
 			return fmt.Errorf("no durable record of the ticket numbers: %w", derr)
 		}
 		fx.evidenceQueued = true
@@ -286,28 +294,43 @@ func (c *Client) queueEvidencePending(ctx context.Context, id openapi_types.UUID
 	return c.routeRecover(ctx, nil, enc, dto)
 }
 
-// keepNumbersInIntent is the last durable place for a paid ticket's numbers: the buyer's own pay
-// intent (the encrypted outbox member) is replaced by one that carries BOTH booking and ticket numbers,
-// the train, the verified kind and the grant token. Used when zinc did not commit the evidence and the
-// feature queue could not take the item either; a drain promotes the intent and recovery consumes it.
+// keepNumbersInIntent is the last durable place for a paid ticket's numbers: a pay-intent outbox record
+// carrying BOTH booking and ticket numbers, the train, the verified kind and the grant token. It first
+// swaps the buyer's own numberless intent for it; when that intent is already gone (another buyer's drain
+// promoted and deleted it) it UPSERTS the proof-bearing record as a fresh, immediately due outbox entry.
+// Its own detached write deadline: the evidence retries before it may have used the shared one. A drain
+// promotes it and recovery consumes it. The returned intent is the one to finish later.
 func (c *Client) keepNumbersInIntent(ctx context.Context, in *payIntent, id openapi_types.UUID, direction, date, t string, p Passenger,
-	bookingNo, ticketNo, attemptID string, fx *featureState) error {
-	if in == nil || !c.payIntentsEnabled() {
-		return errors.New("no pay intent to hold the ticket numbers")
+	bookingNo, ticketNo, attemptID string, fx *featureState) (*payIntent, error) {
+	if !c.payIntentsEnabled() {
+		return in, errors.New("no durable store to hold the ticket numbers")
 	}
-	dto := c.recoverRecord(id, direction, date, t, p, bookingNo, ticketNo, attemptID, true, in.at,
+	at := c.now()
+	if in != nil {
+		at = in.at
+	}
+	dto := c.recoverRecord(id, direction, date, t, p, bookingNo, ticketNo, attemptID, true, at,
 		recoverExtra{Feature: true, PayToken: fx.payToken, EvidencePending: true})
 	enc, err := c.recoverEncr.EncryptAny(dto)
 	if err != nil {
-		return err
+		return in, err
 	}
-	ok, err := payintent.Replace(ctx, c.stateRedis.Client, c.payIntentQueue(), in.member, enc)
-	if err != nil {
-		return err
+	wctx, cancel := detached(ctx, cleanupWriteTimeout*2)
+	defer cancel()
+	if in != nil {
+		ok, err := payintent.Replace(wctx, c.stateRedis.Client, c.payIntentQueue(), in.member, enc)
+		if err != nil {
+			return in, err
+		}
+		if ok {
+			in.member = enc
+			return in, nil
+		}
+		c.logger.Warn().Ctx(ctx).Str("bookingId", id.String()).Msg("The pay intent is gone (another buyer promoted it): upserting a proof-bearing record")
 	}
-	if !ok {
-		return errors.New("the pay intent is no longer there")
+	// due now: a drain (this or another buyer's) promotes it to the strong queue as soon as it can
+	if err := c.stateRedis.Client.ZAdd(wctx, c.payIntentQueue(), redis.Z{Score: float64(c.now().Unix()), Member: enc}).Err(); err != nil {
+		return in, err
 	}
-	in.member = enc
-	return nil
+	return &payIntent{member: enc, attemptID: attemptID, at: at}, nil
 }

@@ -51,6 +51,7 @@ type fstub struct {
 	slot              []zinc.BookingPrincipalRes // search results (other bookings of the slot)
 	machineMiss       bool
 	expireQuery       []string
+	evidenceRecorded  string // the kind zinc answers for every evidence write ('' = echo)
 	expireBody        []string
 	expireCT          []string
 	fenceOnRecovering bool // the fence is granted the moment the row moves to Recovering
@@ -108,7 +109,13 @@ func (s *fstub) handler() http.Handler {
 				w.WriteHeader(st)
 				return
 			}
-			_, _ = w.Write([]byte(`{}`))
+			k := body.Kind // zinc records what was asked, unless the test says it recorded something else
+			s.mu.Lock()
+			if s.evidenceRecorded != "" {
+				k = s.evidenceRecorded
+			}
+			s.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]string{"kind": k})
 		case r.Method == http.MethodGet && strings.HasPrefix(p, "/machine/booking/"):
 			if s.machineMiss {
 				w.WriteHeader(http.StatusInternalServerError)
@@ -1205,5 +1212,82 @@ func TestBulkExpiryIndexFailureAndLimits(t *testing.T) {
 	}
 	if len(s.expireQuery) != 1 {
 		t.Fatalf("more than 500 excluded ids: skip the tick: %q", s.expireQuery)
+	}
+}
+
+// zinc answers 2xx but RECORDS an observation (contested ownership): never complete, park
+func TestObservedAnswerToAVerifiedWriteParksNeverCompletes(t *testing.T) {
+	s := fencedStub()
+	s.evidenceRecorded = zinc.EvidenceObserved
+	e := newFenv(t, s)
+	dto := featDto()
+	dto.BookingNo, dto.TicketNo, dto.PayToken = "KB1", "KT1", "tok"
+	if _, err := e.c.processItem(context.Background(), dto); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.forms) != 0 || len(s.parked) != 1 {
+		t.Fatalf("park, never complete: forms=%v parked=%v", s.forms, s.parked)
+	}
+	// and a missing kind in the answer is never read as verified either
+	s2 := fencedStub()
+	s2.evidenceRecorded = "none"
+	e2 := newFenv(t, s2)
+	if _, err := e2.c.processItem(context.Background(), dto); err != nil {
+		t.Fatal(err)
+	}
+	if len(s2.forms) != 0 {
+		t.Fatalf("an unknown kind must not complete: %v", s2.forms)
+	}
+	e.neverCycle(t)
+}
+
+// the scan matched but the slot lookup then FAILS, and the item update FAILS too: the numbers still
+// reach the finaliser in memory; nothing is parked and acked, the item is handed back / dead-lettered
+func TestDiscoveryWithFailedLookupAndFailedUpdateIsNeverAcked(t *testing.T) {
+	s := fencedStub() // its list endpoint (the slot lookup) answers fine; break it below
+	e := newFenv(t, s)
+	e.c.scanFn = func(context.Context, time.Time, string, string) ([]foundTicket, error) {
+		return []foundTicket{{BookingNo: "KB1", TicketNo: "KT1"}}, nil
+	}
+	e.c.config.FeatureMaxAttempts = 1 // the failing pass is the final one
+	e.enqueue(t, featDto())
+	// break the slot lookup: the zinc list answers 500
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasSuffix(strings.TrimSuffix(r.URL.Path, "/"), "/Booking") {
+			w.WriteHeader(500)
+			return
+		}
+		s.handler().ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	e.c.zinc, _ = zinc.NewClient(srv.URL)
+	_, _ = e.c.DrainFeature(context.Background())
+	if len(s.parked) != 0 {
+		t.Fatalf("never parked-and-acked: %v", s.parked)
+	}
+	q := e.c.featureQueue()
+	dead, _ := q.Dead(context.Background())
+	if len(dead) != 1 {
+		t.Fatalf("dead-lettered: %+v", dead)
+	}
+	dd, _ := e.c.encr.DecryptAny(dead[0].Payload)
+	if dd.BookingNo != "KB1" || dd.TicketNo != "KT1" {
+		t.Fatalf("the dead letter carries the numbers found before the lookup failed: %+v", dd)
+	}
+}
+
+// slotAware off: a >500 feature backlog never stalls ordinary expiry
+func TestBulkExpiryRunsWithAHugeBacklogWhenSlotAwareIsOff(t *testing.T) {
+	s := fencedStub()
+	e := newFenv(t, s)
+	for i := 0; i <= maxExpireExclude; i++ {
+		e.rc.HSet(context.Background(), "recover-feature:index", fmt.Sprintf("b%04d|a", i), 1)
+	}
+	e.c.slotAware = false
+	if err := e.c.ExpireRecovery(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.expireBody) != 1 || s.expireBody[0] != "" {
+		t.Fatalf("ordinary expiry runs without exclusions: %q", s.expireBody)
 	}
 }

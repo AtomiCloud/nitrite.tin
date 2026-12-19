@@ -116,14 +116,21 @@ func parseMember(m string) (Item, error) {
 
 // (a script is not transactional: when the push fails the index count is undone, or a ghost count would
 // make every sweep defer to an item that does not exist)
-var enqueueScript = redis.NewScript(`
-local n = redis.pcall('HINCRBY', KEYS[2], ARGV[2], 1)
-if type(n) == 'table' then return n end
-local p = redis.pcall('LPUSH', KEYS[1], ARGV[1])
-if type(p) == 'table' then
-  redis.call('HINCRBY', KEYS[2], ARGV[2], -1)
-  return p
+// luaPrelude: every script validates the TYPE of every key it touches BEFORE any write and fails with
+// WRONGTYPE otherwise, so an error can never come after the source entry was already removed (the only
+// encrypted copy of a paid ticket's numbers). Scripts then write the destination first and remove the
+// source last, so nothing fallible sits between "removed" and "stored".
+const luaPrelude = `
+local function need(k, t)
+  local x = redis.call('TYPE', k)['ok']
+  return x == 'none' or x == t
 end
+`
+
+var enqueueScript = redis.NewScript(luaPrelude + `
+if not (need(KEYS[1], 'list') and need(KEYS[2], 'hash')) then return redis.error_reply('WRONGTYPE feature queue key') end
+redis.call('LPUSH', KEYS[1], ARGV[1])
+redis.call('HINCRBY', KEYS[2], ARGV[2], 1)
 return 1`)
 
 // Enqueue durably adds an item. Never returns before the entry and its index are
@@ -136,12 +143,14 @@ func (q *Queue) Enqueue(ctx context.Context, bookingID, attemptID, payload strin
 	return enqueueScript.Run(ctx, q.rdb, []string{q.queueKey(), q.indexKey()}, m, indexField(bookingID, attemptID)).Err()
 }
 
-var claimScript = redis.NewScript(`
-local m = redis.call('RPOP', KEYS[1])
+var claimScript = redis.NewScript(luaPrelude + `
+if not (need(KEYS[1], 'list') and need(KEYS[2], 'zset') and need(KEYS[3], 'hash')) then return redis.error_reply('WRONGTYPE feature queue key') end
+local m = redis.call('LINDEX', KEYS[1], -1)
 if not m then return false end
 local id = string.match(m, '^(%S+) ')
 redis.call('ZADD', KEYS[2], ARGV[2], m)
 redis.call('HSET', KEYS[3], id, ARGV[1])
+redis.call('RPOP', KEYS[1])
 return m`)
 
 // Claim takes the oldest queued item under a fresh lease token, or (nil, nil) when
@@ -150,11 +159,11 @@ func (q *Queue) Claim(ctx context.Context, now time.Time, lease time.Duration) (
 	token := uuid.NewString()
 	deadline := time.Unix(now.Add(lease).Unix(), 0)
 	res, err := claimScript.Run(ctx, q.rdb, []string{q.queueKey(), q.processingKey(), q.leasesKey()}, token, deadline.Unix()).Result()
+	if err != nil && !errors.Is(err, redis.Nil) {
+		return nil, err // an error is never an empty queue
+	}
 	if errors.Is(err, redis.Nil) || res == nil {
 		return nil, nil
-	}
-	if err != nil {
-		return nil, err
 	}
 	m, ok := res.(string)
 	if !ok {
@@ -173,7 +182,8 @@ func (q *Queue) Claim(ctx context.Context, now time.Time, lease time.Duration) (
 	return &it, nil
 }
 
-var heartbeatScript = redis.NewScript(`
+var heartbeatScript = redis.NewScript(luaPrelude + `
+if not (need(KEYS[1], 'zset') and need(KEYS[2], 'hash')) then return redis.error_reply('WRONGTYPE feature queue key') end
 local id = string.match(ARGV[1], '^(%S+) ')
 if redis.call('HGET', KEYS[2], id) ~= ARGV[2] then return 0 end
 if not redis.call('ZSCORE', KEYS[1], ARGV[1]) then return 0 end
@@ -191,7 +201,8 @@ func (q *Queue) Heartbeat(ctx context.Context, it *Item, now time.Time, lease ti
 	return got == 1, err
 }
 
-var ackScript = redis.NewScript(`
+var ackScript = redis.NewScript(luaPrelude + `
+if not (need(KEYS[1], 'zset') and need(KEYS[2], 'hash') and need(KEYS[3], 'hash') and need(KEYS[4], 'hash')) then return redis.error_reply('WRONGTYPE feature queue key') end
 local id = string.match(ARGV[1], '^(%S+) ')
 if redis.call('HGET', KEYS[2], id) ~= ARGV[2] then return 0 end
 redis.call('ZREM', KEYS[1], ARGV[1])
@@ -222,7 +233,8 @@ const (
 	NackDeadLettered
 )
 
-var nackScript = redis.NewScript(`
+var nackScript = redis.NewScript(luaPrelude + `
+if not (need(KEYS[1], 'list') and need(KEYS[2], 'zset') and need(KEYS[3], 'hash') and need(KEYS[4], 'hash') and need(KEYS[5], 'list') and need(KEYS[6], 'hash')) then return redis.error_reply('WRONGTYPE feature queue key') end
 local id = string.match(ARGV[1], '^(%S+) ')
 if redis.call('HGET', KEYS[3], id) ~= ARGV[2] then return 0 end
 redis.call('ZREM', KEYS[2], ARGV[1])
@@ -263,7 +275,8 @@ func (q *Queue) Nack(ctx context.Context, it *Item, countAttempt bool, budget in
 	return NackLost, nil
 }
 
-var reclaimScript = redis.NewScript(`
+var reclaimScript = redis.NewScript(luaPrelude + `
+if not (need(KEYS[1], 'list') and need(KEYS[2], 'zset') and need(KEYS[3], 'hash') and need(KEYS[4], 'hash') and need(KEYS[5], 'list') and need(KEYS[6], 'hash')) then return redis.error_reply('WRONGTYPE feature queue key') end
 local expired = redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', ARGV[1], 'LIMIT', 0, ARGV[3])
 local dead = {}
 for _, m in ipairs(expired) do
@@ -371,16 +384,12 @@ func (it Item) String() string {
 	return fmt.Sprintf("feature item %s booking %s attempt %s", it.ID, it.BookingID, attemptOrDash(it.AttemptID))
 }
 
-var enqueueIfAbsentScript = redis.NewScript(`
+var enqueueIfAbsentScript = redis.NewScript(luaPrelude + `
+if not (need(KEYS[1], 'list') and need(KEYS[2], 'hash')) then return redis.error_reply('WRONGTYPE feature queue key') end
 local n = redis.call('HGET', KEYS[2], ARGV[2])
 if n and tonumber(n) > 0 then return 0 end
-local c = redis.pcall('HINCRBY', KEYS[2], ARGV[2], 1)
-if type(c) == 'table' then return c end
-local p = redis.pcall('LPUSH', KEYS[1], ARGV[1])
-if type(p) == 'table' then
-  redis.call('HINCRBY', KEYS[2], ARGV[2], -1)
-  return p
-end
+redis.call('LPUSH', KEYS[1], ARGV[1])
+redis.call('HINCRBY', KEYS[2], ARGV[2], 1)
 return 1`)
 
 // EnqueueIfAbsent adds the item only when no item for the same booking+attempt is queued or claimed,
@@ -395,7 +404,8 @@ func (q *Queue) EnqueueIfAbsent(ctx context.Context, bookingID, attemptID, paylo
 	return got == 1, err
 }
 
-var updatePayloadScript = redis.NewScript(`
+var updatePayloadScript = redis.NewScript(luaPrelude + `
+if not (need(KEYS[1], 'zset') and need(KEYS[2], 'hash')) then return redis.error_reply('WRONGTYPE feature queue key') end
 local id = string.match(ARGV[1], '^(%S+) ')
 if redis.call('HGET', KEYS[2], id) ~= ARGV[2] then return 0 end
 local s = redis.call('ZSCORE', KEYS[1], ARGV[1])

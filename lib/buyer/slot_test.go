@@ -75,9 +75,10 @@ type sworld struct {
 	ktmbPayRedirect  bool   // KTMB UpdatePayment answers 307 to a second URL
 	stamps           map[string]time.Time
 	notSentStatus    int
-	evidenceStatus   int // 0 = 200
-	evidenceFailures int // the first n evidence POSTs answer 500
-	completeStatus   int // 0 = 200
+	evidenceStatus   int    // 0 = 200
+	evidenceKind     string // kind the evidence answer reports ("" = echo the request)
+	evidenceFailures int    // the first n evidence POSTs answer 500
+	completeStatus   int    // 0 = 200
 	completeCode     string
 
 	// ktmb scripting
@@ -309,7 +310,11 @@ func (w *sworld) zincHandler() http.Handler {
 				return
 			}
 			rw.Header().Set("Content-Type", "application/json")
-			_, _ = rw.Write([]byte(`{}`))
+			k := "verified"
+			if w.evidenceKind != "" {
+				k = w.evidenceKind
+			}
+			_, _ = rw.Write([]byte(`{"kind":"` + k + `"}`))
 		case r.Method == http.MethodPost && strings.HasPrefix(p, "machine/complete/"):
 			_ = r.ParseMultipartForm(1 << 20)
 			w.mu.Lock()
@@ -1348,9 +1353,10 @@ func TestNoDurableRecordMeansNoPrintAndTheIntentStays(t *testing.T) {
 	w.rows = []srow{featureRow("01")}
 	w.evidenceStatus = 500
 	w.rc.Set(context.Background(), "recover-feature", "not-a-list", 0) // the feature queue cannot take the item
-	w.onEvent = func(e string) {                                       // and the pay intent vanishes: nothing is left to hold the numbers
+	w.onEvent = func(e string) {                                       // and the outbox cannot take a write either: nothing can hold the numbers
 		if strings.Contains(e, "attempt-evidence") {
 			w.rc.Del(context.Background(), payintent.DefaultQueue)
+			w.rc.Set(context.Background(), payintent.DefaultQueue, "broken", 0)
 		}
 	}
 	if err := w.buy(w.client(slotCfg())); err != nil {
@@ -1404,5 +1410,51 @@ func TestNumbersLiveInThePayIntentWhenEvidenceAndQueueFail(t *testing.T) {
 	_, got := w.featureItem()
 	if got.BookingNo != "KB1" || got.TicketNo != "KT1" || got.PayToken != w.payTok[0] {
 		t.Fatalf("%+v", got)
+	}
+}
+
+// another buyer's drain promoted and deleted the numberless intent first: a proof-bearing record is
+// UPSERTED as a fresh, immediately due outbox entry (zinc evidence and the feature queue both failed)
+func TestProofRecordIsUpsertedWhenTheIntentIsGone(t *testing.T) {
+	w := newSWorld(t)
+	w.rows = []srow{featureRow("01")}
+	w.evidenceStatus = 500
+	w.completeStatus = 500
+	w.rc.Set(context.Background(), "recover-feature", "not-a-list", 0)
+	w.onEvent = func(e string) {
+		if strings.Contains(e, "attempt-evidence") {
+			w.rc.Del(context.Background(), payintent.DefaultQueue) // the other buyer's drain took it
+		}
+	}
+	if err := w.buy(w.client(slotCfg())); err != nil {
+		t.Logf("buy: %v", err)
+	}
+	members, _ := w.rc.ZRange(context.Background(), payintent.DefaultQueue, 0, -1).Result()
+	if len(members) != 1 {
+		t.Fatalf("a proof-bearing record must exist: %v", members)
+	}
+	var dto lib.RecoverDto
+	if err := json.Unmarshal([]byte(members[0]), &dto); err != nil {
+		t.Fatal(err)
+	}
+	if dto.BookingNo != "KB1" || dto.TicketNo != "KT1" || dto.PayToken != w.payTok[0] || dto.EvidenceKind != zinc.EvidenceVerified {
+		t.Fatalf("%+v", dto)
+	}
+	if w.count("ktmb:PrintTicketPdf") == 0 {
+		t.Fatalf("with a durable record the ticket is printed: %s", w.log())
+	}
+}
+
+// zinc answers a verified write with an OBSERVED record (contested ownership): not committed verified
+// evidence, so the numbers go to the durable recover item
+func TestObservedAnswerIsNotCommittedEvidence(t *testing.T) {
+	w := newSWorld(t)
+	w.rows = []srow{featureRow("01")}
+	w.evidenceKind = "observed"
+	if err := w.buy(w.client(slotCfg())); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := w.featureQ().Len(context.Background()); n != 1 {
+		t.Fatalf("the numbers must be queued durably: %d %s", n, w.log())
 	}
 }

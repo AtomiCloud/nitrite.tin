@@ -384,7 +384,9 @@ func (c *Client) buy(ctx context.Context, direction, date, t, userData, bookingD
 					}
 					// the queue could not take it either: the pay intent itself carries the numbers
 					c.logger.Error().Ctx(dctx).Err(qerr).Str("bookingId", data.Id.String()).Msg("Feature queue could not take the ticket numbers, storing them in the pay intent")
-					return c.keepNumbersInIntent(dctx, intent, data.Id, direction, date, t, p, bookingNo, ticketNo, attemptID, fx)
+					pi, kerr := c.keepNumbersInIntent(dctx, intent, data.Id, direction, date, t, p, bookingNo, ticketNo, attemptID, fx)
+					intent = pi
+					return kerr
 				})
 			},
 		}
