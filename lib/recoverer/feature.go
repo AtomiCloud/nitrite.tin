@@ -1,0 +1,451 @@
+package recoverer
+
+// Multi-slot / party ("feature") booking recovery: docs/plans/multi-slot-booking.md in
+// nitrite.zinc (§4.4, §5). A feature row whose pay fence was granted (payStartedAt on
+// zinc's machine read) is NEVER re-opened for another train: it ends with a ticket for
+// that attempt (positive, attempt-bound evidence) or a human ends it. So for such a row
+// the recoverer never recycles (recover-revert) and never marks it Duplicate; a miss
+// after the grace, or a ticket it cannot tie to the attempt, parks it for manual
+// intervention. Ordinary rows never reach this file: zinc's machine read carries none
+// of the feature fields for them.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"time"
+
+	"github.com/AtomiCloud/nitrite.tin/lib"
+	"github.com/AtomiCloud/nitrite.tin/lib/attempt"
+	"github.com/AtomiCloud/nitrite.tin/lib/featureq"
+	"github.com/AtomiCloud/nitrite.tin/lib/safelog"
+	"github.com/AtomiCloud/nitrite.tin/lib/zinc"
+	"github.com/google/uuid"
+	"github.com/rs/zerolog"
+)
+
+const (
+	defaultFeatureLease = 120 * time.Second
+	featureClaimBatch   = 50
+)
+
+func (c *Client) featureQueue() *featureq.Queue {
+	if c.featureQ != nil {
+		return c.featureQ
+	}
+	if c.stateRedis == nil || c.stateRedis.Client == nil {
+		return nil
+	}
+	return featureq.New(c.stateRedis.Client, c.config.FeatureQueueName)
+}
+
+func (c *Client) featureLease() time.Duration {
+	if c.config.FeatureLeaseSeconds > 0 {
+		return time.Duration(c.config.FeatureLeaseSeconds) * time.Second
+	}
+	return defaultFeatureLease
+}
+
+// featureBudget is the retry budget of one feature item
+func (c *Client) featureBudget() int {
+	if c.config.FeatureMaxAttempts > 0 {
+		return c.config.FeatureMaxAttempts
+	}
+	if c.config.MaxAttempts > 0 {
+		return c.config.MaxAttempts
+	}
+	return 5
+}
+
+// readMachine is GET Booking/machine/booking/{id}: the source of truth for the live
+// attempt and, for a feature row, payStartedAt. nil when zinc does not answer 200.
+func (c *Client) readMachine(ctx context.Context, bookingId string) (*zinc.BookingPrincipalRes, error) {
+	id, err := uuid.Parse(bookingId)
+	if err != nil || c.zinc == nil {
+		return nil, err
+	}
+	resp, err := c.zinc.GetApiVVersionBookingMachineBookingId(ctx, "1.0", id)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return nil, nil
+	}
+	var p zinc.BookingPrincipalRes
+	if err := json.NewDecoder(resp.Body).Decode(&p); err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
+// getEvidence reads zinc's evidence records of the attempt
+func (c *Client) getEvidence(ctx context.Context, bookingId, attemptId string) ([]zinc.AttemptEvidenceRes, error) {
+	id, err := uuid.Parse(bookingId)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.zinc.GetApiVVersionBookingMachineAttemptEvidenceId(ctx, "1.0", id, zinc.WithAttemptId(attemptId))
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("failed to read attempt evidence: status %d: %s", resp.StatusCode, safelog.Body(body))
+	}
+	return zinc.DecodeAttemptEvidence(body)
+}
+
+// verifiedEvidence is the first `verified` record of the attempt, if any
+func verifiedEvidence(recs []zinc.AttemptEvidenceRes) *zinc.AttemptEvidenceRes {
+	for i := range recs {
+		if recs[i].Kind == zinc.EvidenceVerified && recs[i].KtmbBookingNo != "" && recs[i].KtmbTicketNo != "" {
+			return &recs[i]
+		}
+	}
+	return nil
+}
+
+// postEvidence records what was seen with zinc and waits for its 2xx: `verified` needs
+// the grant (attemptId + payToken), anything else is `observed`. Append-only, no
+// status guard, so it is always safe to send first.
+func (c *Client) postEvidence(ctx context.Context, bookingId, attemptId, payToken, kind, bookingNo, ticketNo, train, source string) error {
+	id, err := uuid.Parse(bookingId)
+	if err != nil {
+		return err
+	}
+	editors := []zinc.RequestEditorFn{zinc.WithAttemptId(attemptId)}
+	if kind == zinc.EvidenceVerified {
+		editors = append(editors, zinc.WithPayToken(payToken))
+	}
+	resp, err := c.zinc.PostApiVVersionBookingMachineAttemptEvidenceId(ctx, "1.0", id, zinc.AttemptEvidenceReq{
+		Kind: kind, KtmbBookingNo: bookingNo, KtmbTicketNo: ticketNo, Time: train, Source: source,
+	}, editors...)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode/100 != 2 {
+		return fmt.Errorf("failed to record attempt evidence: status %d: %s", resp.StatusCode, safelog.Body(body))
+	}
+	c.logger.Info().Ctx(ctx).Str("bookingId", bookingId).Str("kind", kind).Str("source", source).Msg("Attempt evidence recorded in zinc")
+	return nil
+}
+
+// trainOf is the attempt's train: zinc's attempt time wins over the item's
+func trainOf(dto lib.RecoverDto, mb *zinc.BookingPrincipalRes) string {
+	if mb != nil && mb.Time != nil && *mb.Time != "" {
+		return *mb.Time
+	}
+	return dto.Time
+}
+
+// lateProof handles an item whose booking is terminal or on another attempt. Before the
+// usual drop it records what the item carries (booking and ticket numbers) with zinc and
+// waits for the 2xx: a ticket must never vanish with its queue item. The grant holder's
+// own item (current attempt + payToken) is `verified`, anything else `observed`. An item
+// with no numbers has nothing to record.
+func (c *Client) lateProof(ctx context.Context, l zerolog.Logger, dto lib.RecoverDto, mb *zinc.BookingPrincipalRes, why string) error {
+	if dto.BookingNo == "" && dto.TicketNo == "" {
+		l.Warn().Str("attemptId", dto.AttemptId).Msg("Feature recover item carries no ticket numbers and belongs to " + why + ", dropping it")
+		return nil
+	}
+	kind, token := zinc.EvidenceObserved, ""
+	if dto.PayToken != "" && mb != nil && mb.PaymentAttemptId != nil && mb.PaymentAttemptId.String() == dto.AttemptId {
+		kind, token = zinc.EvidenceVerified, dto.PayToken
+	}
+	if err := c.postEvidence(ctx, dto.BookingId, dto.AttemptId, token, kind, dto.BookingNo, dto.TicketNo, trainOf(dto, mb), "recoverer-late-proof"); err != nil {
+		return err // retried: the item is not acknowledged before zinc holds the evidence
+	}
+	l.Warn().Str("attemptId", dto.AttemptId).Str("kind", kind).Msg("Feature recover item belongs to " + why + ", its ticket numbers are recorded as evidence and the item dropped")
+	return nil
+}
+
+// processFenced resolves a feature row whose pay fence was granted and which the robot
+// holds (Recovering). It can only END the row with a ticket (completion with
+// attempt-bound evidence) or park it for a human; it never recycles or refunds.
+func (c *Client) processFenced(ctx context.Context, l zerolog.Logger, dto lib.RecoverDto, mb *zinc.BookingPrincipalRes) error {
+	train := trainOf(dto, mb)
+
+	// the fence is the uncertainty: Pay may have reached KTMB at payStartedAt, whatever Redis remembers
+	dto.Uncertain = true
+	if mb.PayStartedAt != nil {
+		at := mb.PayStartedAt.UTC()
+		if cur, err := time.Parse(time.RFC3339, dto.UncertainAt); err != nil || at.Before(cur) {
+			dto.UncertainAt = at.Format(time.RFC3339)
+		}
+	}
+
+	// 1. zinc's own evidence of this attempt first: a `verified` record is enough to
+	//    complete even when tin crashed before parking the ticket
+	recs, err := c.getEvidence(ctx, dto.BookingId, dto.AttemptId)
+	if err != nil {
+		return err
+	}
+	verified := verifiedEvidence(recs)
+
+	// 2. an item that carries the numbers KTMB Complete returned plus the grant token and
+	//    whose evidence write failed: any worker retries the write
+	if verified == nil && dto.EvidencePending && dto.BookingNo != "" && dto.TicketNo != "" && dto.PayToken != "" {
+		if err := c.postEvidence(ctx, dto.BookingId, dto.AttemptId, dto.PayToken, zinc.EvidenceVerified, dto.BookingNo, dto.TicketNo, train, "recoverer-evidence-pending"); err != nil {
+			return err
+		}
+		verified = &zinc.AttemptEvidenceRes{Kind: zinc.EvidenceVerified, KtmbBookingNo: dto.BookingNo, KtmbTicketNo: dto.TicketNo}
+	}
+	if verified != nil {
+		l.Info().Str("bookingNo", verified.KtmbBookingNo).Msg("Verified evidence for the attempt, completing the feature booking")
+		return c.forceComplete(ctx, dto.BookingId, verified.KtmbBookingNo, verified.KtmbTicketNo, dto.AttemptId, train)
+	}
+
+	// 3. numbers without the grant token: a Redis-only link is an observation, not proof
+	if dto.BookingNo != "" && dto.TicketNo != "" {
+		l.Error().Str("bookingNo", dto.BookingNo).Msg("Fenced feature item carries ticket numbers but no grant token: recording them as observed and parking for manual intervention")
+		return c.observeAndPark(ctx, dto, train, dto.BookingNo, dto.TicketNo)
+	}
+
+	// 4. look on our KTMB account (the upcoming-ticket list cannot verify past departures)
+	target, perr := time.ParseInLocation(zincDateTimeLayout, dto.Date+" "+train, c.loc)
+	if perr != nil {
+		target, perr = time.ParseInLocation(zincDateTimeLayout, dto.Date+" "+dto.Time, c.loc)
+	}
+	if perr != nil {
+		l.Error().Err(perr).Msg("Failed to parse the feature item date/time, parking for manual intervention")
+		return c.parkItem(ctx, dto, "Recovering")
+	}
+	if target.Before(time.Now().In(c.loc)) {
+		l.Warn().Msg("Departure already passed, cannot verify against KTMB, parking the fenced feature booking for manual intervention")
+		return c.parkItem(ctx, dto, "Recovering")
+	}
+	matches, scanErr := c.scanOurAccountAll(ctx, target, dto.Direction, dto.PassportNumber)
+	if len(matches) == 0 {
+		if scanErr != nil {
+			l.Error().Err(scanErr).Msg("KTMB ticket scan inconclusive for a fenced feature booking, will retry")
+			return scanErr
+		}
+		// a definitive miss proves nothing while Pay may still be in flight at KTMB
+		if c.uncertainHold(dto) {
+			l.Warn().Str("uncertainAt", dto.UncertainAt).Msg("Fenced feature booking: no ticket yet and the grace has not passed")
+			return &uncertainWaitError{since: dto.UncertainAt}
+		}
+		l.Error().Msg("Fenced feature booking: no ticket on our KTMB account after the grace, parking for manual intervention (never recycled)")
+		return c.parkItem(ctx, dto, "Recovering")
+	}
+
+	// a ticket whose ownership is positive: the buyer's own booking-number link for THIS
+	// attempt, together with the attempt's grant token
+	token := dto.PayToken
+	if token == "" {
+		token = c.attemptToken(ctx, dto)
+	}
+	slot, serr := c.slotBookings(ctx, dto)
+	if serr != nil {
+		return serr
+	}
+	for _, m := range matches {
+		if holder := holderOf(slot, dto.BookingId, m.BookingNo); holder != nil {
+			l.Error().Str("ktmbBookingNo", m.BookingNo).Str("holderId", holder.Id.String()).
+				Msg("The ticket on our KTMB account is recorded on another booking: recording it as observed and parking for manual intervention")
+			return c.observeAndPark(ctx, dto, train, m.BookingNo, m.TicketNo)
+		}
+	}
+	if scanErr != nil {
+		// matches may be incomplete: acting on a partial view is only safe for parking
+		l.Warn().Err(scanErr).Msg("Fenced feature booking scan was partial, retrying before deciding")
+		return scanErr
+	}
+	for _, m := range matches {
+		if !c.attemptLinked(ctx, dto, m.BookingNo) || token == "" {
+			continue
+		}
+		state, pdf, e := c.ticketState(ctx, m)
+		if e != nil {
+			return e
+		}
+		if state != ticketLive {
+			continue
+		}
+		l.Info().Str("ktmbBookingNo", m.BookingNo).Msg("Ticket on our KTMB account is linked to this attempt and the buyer held its grant: recording verified evidence and completing")
+		if e := c.postEvidence(ctx, dto.BookingId, dto.AttemptId, token, zinc.EvidenceVerified, m.BookingNo, m.TicketNo, train, "recoverer-scan"); e != nil {
+			return e
+		}
+		return c.completeBooking(ctx, dto.BookingId, m.BookingNo, m.TicketNo, dto.AttemptId, pdf, train)
+	}
+	l.Error().Msg("A ticket for this passenger and train exists but nothing ties it to this attempt: recording it as observed and parking for manual intervention")
+	return c.observeAndPark(ctx, dto, train, matches[0].BookingNo, matches[0].TicketNo)
+}
+
+// observeAndPark records a ticket the recoverer saw (kind `observed`: never proof) with
+// zinc, waits for its 2xx, and parks the row for a human. Fence, pin and guard stay.
+func (c *Client) observeAndPark(ctx context.Context, dto lib.RecoverDto, train, bookingNo, ticketNo string) error {
+	if err := c.postEvidence(ctx, dto.BookingId, dto.AttemptId, "", zinc.EvidenceObserved, bookingNo, ticketNo, train, "recoverer-scan"); err != nil {
+		return err
+	}
+	return c.parkItem(ctx, dto, "Recovering")
+}
+
+// attemptLinked: the buyer's own record ties this KTMB booking number to the attempt
+func (c *Client) attemptLinked(ctx context.Context, dto lib.RecoverDto, ktmbBookingNo string) bool {
+	if dto.AttemptId == "" || c.stateRedis == nil || c.stateRedis.Client == nil {
+		return false
+	}
+	rec, ok, err := attempt.Get(ctx, c.stateRedis.Client, dto.BookingId, dto.AttemptId)
+	return err == nil && ok && rec.KtmbBookingNo != "" && rec.KtmbBookingNo == ktmbBookingNo
+}
+
+// attemptToken is the attempt's grant token as the buyer persisted it
+func (c *Client) attemptToken(ctx context.Context, dto lib.RecoverDto) string {
+	if dto.AttemptId == "" || c.stateRedis == nil || c.stateRedis.Client == nil {
+		return ""
+	}
+	rec, ok, err := attempt.Get(ctx, c.stateRedis.Client, dto.BookingId, dto.AttemptId)
+	if err != nil || !ok {
+		return ""
+	}
+	return rec.PayToken
+}
+
+// featureQueued reports whether the feature queue holds (queued, claimed or reclaimable)
+// an item for this booking+attempt: the sweep defers to it. A failed check also defers.
+func (c *Client) featureQueued(ctx context.Context, dto lib.RecoverDto) bool {
+	q := c.featureQueue()
+	if q == nil {
+		return false
+	}
+	has, err := q.Has(ctx, dto.BookingId, dto.AttemptId)
+	if err != nil {
+		c.logger.Warn().Ctx(ctx).Err(err).Str("bookingId", dto.BookingId).Msg("Could not check the feature queue, the sweep defers this booking")
+		return true
+	}
+	return has
+}
+
+// enqueueFeature puts an item (back) on the leased feature queue
+func (c *Client) enqueueFeature(ctx context.Context, dto lib.RecoverDto) error {
+	q := c.featureQueue()
+	if q == nil {
+		return errors.New("no durable store for the feature recover queue")
+	}
+	dto.Feature = true
+	enc, err := c.encr.EncryptAny(dto)
+	if err != nil {
+		return err
+	}
+	return q.Enqueue(ctx, dto.BookingId, dto.AttemptId, enc)
+}
+
+// DrainFeature works the leased feature queue: it reclaims dead workers' expired
+// claims (dead-lettering, with an alert, the ones that spent their budget), then claims
+// each queued item, processes it under a heartbeat and acknowledges it ONLY after zinc
+// committed the outcome (a transition or attempt-evidence). It returns the booking ids
+// it touched so the sweep leaves them alone this cycle.
+func (c *Client) DrainFeature(ctx context.Context) (map[string]bool, error) {
+	handled := map[string]bool{}
+	q := c.featureQueue()
+	if q == nil {
+		return handled, nil
+	}
+	budget := c.featureBudget()
+	dead, err := q.Reclaim(ctx, time.Now(), budget, featureClaimBatch)
+	if err != nil {
+		c.logger.Error().Ctx(ctx).Err(err).Msg("Failed to reclaim expired feature claims")
+	}
+	for _, d := range dead {
+		c.alertDeadLetter(ctx, d, "its worker died too many times")
+	}
+	length, err := q.Len(ctx)
+	if err != nil {
+		return handled, err
+	}
+	for i := int64(0); i < length; i++ {
+		it, err := q.Claim(ctx, time.Now(), c.featureLease())
+		if err != nil {
+			c.logger.Error().Ctx(ctx).Err(err).Msg("Failed to claim a feature recover item")
+			return handled, err
+		}
+		if it == nil {
+			break
+		}
+		handled[it.BookingID] = true
+		c.workFeatureItem(ctx, q, it, budget)
+	}
+	return handled, nil
+}
+
+func (c *Client) alertDeadLetter(ctx context.Context, it featureq.Item, why string) {
+	c.logger.Error().Ctx(ctx).Str("alert", "feature_recover_dead_letter").Str("bookingId", it.BookingID).Str("attemptId", it.AttemptID).
+		Msg("ALERT: a feature recover item spent its retry budget (" + why + ") and moved to the dead-letter list; a human must reconcile it")
+}
+
+// workFeatureItem processes one claimed item under a heartbeat, then acks or nacks it
+func (c *Client) workFeatureItem(ctx context.Context, q *featureq.Queue, it *featureq.Item, budget int) {
+	lease := c.featureLease()
+	hbCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	go func() {
+		every := lease / 3
+		if every <= 0 {
+			every = time.Second
+		}
+		t := time.NewTicker(every)
+		defer t.Stop()
+		for {
+			select {
+			case <-hbCtx.Done():
+				return
+			case <-t.C:
+				ok, err := q.Heartbeat(hbCtx, it, time.Now(), lease)
+				if err == nil && !ok {
+					c.logger.Warn().Str("bookingId", it.BookingID).Msg("Lost the lease of a feature recover item: it was reclaimed")
+					return
+				}
+			}
+		}
+	}()
+
+	dto, derr := c.encr.DecryptAny(it.Payload)
+	var resolved lib.RecoverDto
+	var perr error
+	if derr != nil {
+		c.logger.Error().Ctx(ctx).Err(derr).Str("bookingId", it.BookingID).Msg("Failed to decrypt a feature recover item: retrying, then dead-lettering")
+		perr = derr
+	} else {
+		c.logger.Info().Ctx(ctx).Str("bookingId", dto.BookingId).Int("attempts", it.Attempts).Msg("Processing feature recover item")
+		resolved, perr = c.processItem(ctx, dto)
+	}
+	stop()
+	if perr == nil {
+		if ok, err := q.Ack(ctx, it); err != nil || !ok {
+			c.logger.Warn().Ctx(ctx).Err(err).Bool("owned", ok).Str("bookingId", it.BookingID).Msg("Feature item not acknowledged (the lease was lost): its new owner finishes it")
+		}
+		return
+	}
+	var wait *uncertainWaitError
+	if errors.As(perr, &wait) {
+		c.logger.Info().Ctx(ctx).Str("bookingId", it.BookingID).Msg("Feature item waits out the grace without spending an attempt")
+		_, _ = q.Nack(ctx, it, false, budget)
+		return
+	}
+	c.logger.Error().Ctx(ctx).Err(perr).Str("bookingId", it.BookingID).Msg("Failed to process feature recover item")
+	if it.Attempts+1 >= budget && derr == nil {
+		// last attempt: the robot's own safe end is parking the row for a human
+		resolved.Attempts = it.Attempts + 1
+		if c.parkExhausted(ctx, resolved) {
+			_, _ = q.Ack(ctx, it)
+			return
+		}
+	}
+	res, err := q.Nack(ctx, it, true, budget)
+	if err != nil {
+		c.logger.Error().Ctx(ctx).Err(err).Str("bookingId", it.BookingID).Msg("Failed to hand a feature item back")
+		return
+	}
+	if res == featureq.NackDeadLettered {
+		c.alertDeadLetter(ctx, *it, "it kept failing")
+	}
+}

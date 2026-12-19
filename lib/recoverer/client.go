@@ -12,6 +12,7 @@ import (
 
 	"github.com/AtomiCloud/nitrite.tin/lib"
 	"github.com/AtomiCloud/nitrite.tin/lib/encryptor"
+	"github.com/AtomiCloud/nitrite.tin/lib/featureq"
 	"github.com/AtomiCloud/nitrite.tin/lib/ktmb"
 	"github.com/AtomiCloud/nitrite.tin/lib/otelredis"
 	"github.com/AtomiCloud/nitrite.tin/lib/session"
@@ -53,6 +54,8 @@ type Client struct {
 	// walletLow overrides the KTMB wallet-low hold check (tests only); nil =
 	// read the shared flag (lib/walletlow) from main redis
 	walletLow func(ctx context.Context) bool
+	// featureQ overrides the feature recover queue (tests only); nil = built from stateRedis
+	featureQ *featureq.Queue
 }
 
 func New(k ktmb.Ktmb, s *session.Session, stateRedis, streamRedis *otelredis.OtelRedis,
@@ -136,6 +139,14 @@ func (c *Client) Start(ctx context.Context) error {
 			handled, drainErr := c.Drain(ctx)
 			if drainErr != nil {
 				c.logger.Error().Ctx(ctx).Err(drainErr).Msg("Recoverer drain failed")
+			}
+			// multi-slot / party items live on their own leased queue
+			featureHandled, featureErr := c.DrainFeature(ctx)
+			if featureErr != nil {
+				c.logger.Error().Ctx(ctx).Err(featureErr).Msg("Recoverer feature drain failed")
+			}
+			for id := range featureHandled {
+				handled[id] = true
 			}
 			// recycled bookings that never found a seat must still end (as
 			// Duplicate) once their retry window / departure lead runs out,
@@ -258,7 +269,7 @@ func (c *Client) Sweep(ctx context.Context, skip map[string]bool) error {
 	c.logger.Info().Ctx(ctx).Int("count", len(bookings)).Msg("Sweeping recovering bookings")
 	for _, b := range bookings {
 		dto := ReconstructDto(b)
-		if dto.BookingId == "" || skip[dto.BookingId] || queued[dto.BookingId] {
+		if dto.BookingId == "" || skip[dto.BookingId] || queued[dto.BookingId] || c.featureQueued(ctx, dto) {
 			continue
 		}
 		if resolved, err := c.processItem(ctx, dto); err != nil {
@@ -397,6 +408,12 @@ func (c *Client) requeueItem(ctx context.Context, dto lib.RecoverDto, countAttem
 		}
 	}
 
+	if dto.Feature {
+		if err := c.enqueueFeature(ctx, dto); err != nil {
+			c.logger.Error().Ctx(ctx).Err(err).Str("bookingId", dto.BookingId).Msg("Failed to requeue the feature recover item; it stays Recovering in zinc for the next sweep")
+		}
+		return
+	}
 	enc, err := c.encr.EncryptAny(dto)
 	if err != nil {
 		c.logger.Error().Ctx(ctx).Err(err).Str("bookingId", dto.BookingId).Msg("Failed to encrypt recover dto for requeue")

@@ -67,11 +67,29 @@ func (c *Client) processInto(ctx context.Context, dto lib.RecoverDto, out *lib.R
 	// load the attempt BEFORE any zinc write: an item of an older attempt must
 	// never move a newer live attempt (Buying/Recovering/recycle/complete)
 	if c.staleAttempt(ctx, dto) {
+		if dto.Feature {
+			// a feature item's ticket numbers are recorded with zinc before the drop
+			return c.lateProof(ctx, l, dto, nil, "an older payment attempt than the booking's current one")
+		}
 		return c.dropStale(ctx, l, dto, "an older payment attempt than the booking's current one")
 	}
 	dto = c.withAttempt(ctx, dto)
 	var stale bool
-	if dto, stale = c.withZincAttempt(ctx, dto); stale {
+	var mb *zinc.BookingPrincipalRes
+	dto, stale, mb = c.zincRead(ctx, dto)
+	// a multi-slot / party row is recognised by zinc's machine read (ordinary rows carry
+	// none of the fields); an item that says it is one but cannot be confirmed retries
+	feature := mb != nil && zinc.IsFeatureRow(*mb)
+	if dto.Feature && mb == nil {
+		return fmt.Errorf("feature recover item: the machine booking could not be read, retrying")
+	}
+	if feature {
+		dto.Feature = true
+	}
+	if stale {
+		if feature || dto.Feature {
+			return c.lateProof(ctx, l, dto, mb, "a different live payment attempt than zinc reports")
+		}
 		return c.dropStale(ctx, l, dto, "a different live payment attempt than zinc reports")
 	}
 	*out = dto
@@ -90,6 +108,9 @@ func (c *Client) processInto(ctx context.Context, dto lib.RecoverDto, out *lib.R
 
 	// already resolved elsewhere, or already parked for a human — nothing to do
 	if terminalStatuses[bookStatus] {
+		if feature {
+			return c.lateProof(ctx, l, dto, mb, "a booking in status "+bookStatus)
+		}
 		l.Info().Str("status", bookStatus).Msg("Booking already resolved or parked, dropping recover item")
 		return nil
 	}
@@ -132,6 +153,12 @@ func (c *Client) processInto(ctx context.Context, dto lib.RecoverDto, out *lib.R
 		// e.g. Pending — unexpected for a queued recover item; a human decides
 		l.Warn().Str("status", bookStatus).Msg("Unexpected status for recover item, parking for manual intervention")
 		return c.parkItem(ctx, dto, bookStatus)
+	}
+
+	// a feature row whose pay fence was granted is never re-opened: it ends with a ticket
+	// for this attempt (attempt-bound evidence) or a human ends it
+	if feature && zinc.IsFenced(*mb) {
+		return c.processFenced(ctx, l, dto, mb)
 	}
 
 	// deterministic path: the purchase is known to have succeeded
@@ -476,7 +503,7 @@ func (c *Client) print(ctx context.Context, bookingNo, ticketNo string) ([]byte,
 }
 
 // forceComplete downloads the ticket PDF from KTMB and reports it to zinc
-func (c *Client) forceComplete(ctx context.Context, bookingId, bookingNo, ticketNo, attemptId string) error {
+func (c *Client) forceComplete(ctx context.Context, bookingId, bookingNo, ticketNo, attemptId string, train ...string) error {
 	pdf, err := c.print(ctx, bookingNo, ticketNo)
 	if err != nil {
 		c.logger.Error().Ctx(ctx).Err(err).Str("bookingNo", bookingNo).Msg("Failed to print ticket for force complete")
@@ -490,7 +517,7 @@ func (c *Client) forceComplete(ctx context.Context, bookingId, bookingNo, ticket
 		c.logger.Error().Ctx(ctx).Err(err).Str("bookingNo", bookingNo).Msg("Printed ticket is not a PDF, not completing")
 		return err
 	}
-	return c.completeBooking(ctx, bookingId, bookingNo, ticketNo, attemptId, pdf)
+	return c.completeBooking(ctx, bookingId, bookingNo, ticketNo, attemptId, pdf, train...)
 }
 
 // isPDF reports whether b looks like a PDF document (magic "%PDF-", allowing
@@ -500,7 +527,7 @@ func isPDF(b []byte) bool {
 	return bytes.HasPrefix(b, []byte("%PDF-"))
 }
 
-func (c *Client) completeBooking(ctx context.Context, bookingId, bookingNo, ticketNo, attemptId string, pdf []byte) error {
+func (c *Client) completeBooking(ctx context.Context, bookingId, bookingNo, ticketNo, attemptId string, pdf []byte, train ...string) error {
 	id, err := uuid.Parse(bookingId)
 	if err != nil {
 		return err
@@ -509,6 +536,10 @@ func (c *Client) completeBooking(ctx context.Context, bookingId, bookingNo, tick
 	fields := map[string]string{}
 	if attemptId != "" {
 		fields["attemptId"] = attemptId
+	}
+	// a feature row's completion names the ticket's train (zinc checks it against the accepted times)
+	if len(train) > 0 && train[0] != "" {
+		fields["time"] = train[0]
 	}
 	contentType, rr, err := buyer.CreateForm(map[string]io.Reader{
 		"file": bytes.NewReader(pdf),
@@ -1061,27 +1092,34 @@ func (c *Client) dropStale(ctx context.Context, l zerolog.Logger, dto lib.Recove
 // from zinc), and reports stale when the item names a different attempt. A
 // failing or absent read leaves the item as the durable store described it.
 func (c *Client) withZincAttempt(ctx context.Context, dto lib.RecoverDto) (lib.RecoverDto, bool) {
+	dto, stale, _ := c.zincRead(ctx, dto)
+	return dto, stale
+}
+
+// zincRead is withZincAttempt that also returns the machine read it made (nil when
+// zinc did not answer 200), so a caller sees the multi-slot fields without a second read.
+func (c *Client) zincRead(ctx context.Context, dto lib.RecoverDto) (lib.RecoverDto, bool, *zinc.BookingPrincipalRes) {
 	id, err := uuid.Parse(dto.BookingId)
 	if err != nil || c.zinc == nil {
-		return dto, false
+		return dto, false, nil
 	}
 	resp, err := c.zinc.GetApiVVersionBookingMachineBookingId(ctx, "1.0", id)
 	if err != nil {
 		c.logger.Warn().Err(err).Str("bookingId", dto.BookingId).Msg("zinc machine booking read failed, using the stored attempt")
-		return dto, false
+		return dto, false, nil
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return dto, false
+		return dto, false, nil
 	}
 	var p zinc.BookingPrincipalRes
 	if err := json.NewDecoder(resp.Body).Decode(&p); err != nil {
-		return dto, false
+		return dto, false, nil
 	}
 	if p.PaymentAttemptId != nil {
 		cur := p.PaymentAttemptId.String()
 		if dto.AttemptId != "" && dto.AttemptId != cur {
-			return dto, true
+			return dto, true, &p
 		}
 		dto.AttemptId = cur
 	}
@@ -1098,7 +1136,7 @@ func (c *Client) withZincAttempt(ctx context.Context, dto lib.RecoverDto) (lib.R
 			dto.UncertainAt = c.firstUncertainAt(ctx, dto.BookingId, dto.AttemptId)
 		}
 	}
-	return dto, false
+	return dto, false, &p
 }
 
 // firstUncertainAt is when the booking was first seen uncertain with no better
