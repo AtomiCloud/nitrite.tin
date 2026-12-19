@@ -388,6 +388,12 @@ func (c *Client) requeueAfter(ctx context.Context, dto lib.RecoverDto, err error
 		c.requeueItem(ctx, dto, false)
 		return
 	}
+	var classify *classifyRetryError
+	if errors.As(err, &classify) {
+		c.logger.Warn().Ctx(ctx).Err(err).Str("bookingId", dto.BookingId).Msg("Classification needs a retry, the item keeps its identifiers and spends no attempt")
+		c.requeueItem(ctx, dto, false)
+		return
+	}
 	c.logger.Error().Ctx(ctx).Err(err).Str("bookingId", dto.BookingId).Msg(msg)
 	c.requeue(ctx, dto)
 }

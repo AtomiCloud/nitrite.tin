@@ -241,22 +241,25 @@ func (c *Client) processFenced(ctx context.Context, l zerolog.Logger, dto lib.Re
 	if perr != nil {
 		target, perr = time.ParseInLocation(zincDateTimeLayout, dto.Date+" "+dto.Time, c.loc)
 	}
-	if perr != nil {
-		l.Error().Err(perr).Msg("Failed to parse the feature item date/time, parking for manual intervention")
-		return c.parkItem(ctx, dto, "Recovering")
-	}
 	candidate := dto.EvidenceKind == zinc.EvidenceCandidate && dto.BookingNo != "" && dto.TicketNo != ""
-	if target.Before(time.Now().In(c.loc)) {
-		if candidate {
-			// the scan cannot run any more, but the numbers must not vanish: observed evidence + park
-			l.Warn().Msg("Departure already passed with an unclassified ticket candidate: recording it as observed and parking")
-			dto = c.persistDiscovered(ctx, dto, train, dto.BookingNo, dto.TicketNo, "", zinc.EvidenceObserved)
-			return c.observeAndPark(ctx, dto, train, dto.BookingNo, dto.TicketNo)
+	// after departure (or with an unreadable time) the upcoming-ticket list cannot be scanned, but a SAVED
+	// candidate is still verified BY ID below (attempt link + grant token + printable ticket) and completed
+	// when it proves out; only without a candidate is the row parked
+	var matches []foundTicket
+	var scanErr error
+	if perr != nil || target.Before(time.Now().In(c.loc)) {
+		if !candidate {
+			if perr != nil {
+				l.Error().Err(perr).Msg("Failed to parse the feature item date/time, parking for manual intervention")
+			} else {
+				l.Warn().Msg("Departure already passed, cannot verify against KTMB, parking the fenced feature booking for manual intervention")
+			}
+			return c.parkItem(ctx, dto, "Recovering")
 		}
-		l.Warn().Msg("Departure already passed, cannot verify against KTMB, parking the fenced feature booking for manual intervention")
-		return c.parkItem(ctx, dto, "Recovering")
+		l.Warn().Msg("Departure already passed with a saved ticket candidate: verifying it by id instead of scanning")
+	} else {
+		matches, scanErr = c.scanOurAccountAll(ctx, target, dto.Direction, dto.PassportNumber)
 	}
-	matches, scanErr := c.scanOurAccountAll(ctx, target, dto.Direction, dto.PassportNumber)
 	if candidate {
 		// the candidate a previous pass found is re-evaluated even if this scan no longer lists it
 		seen := false
@@ -567,6 +570,18 @@ func (c *Client) workFeatureItem(ctx context.Context, q *featureq.Queue, it *fea
 	var wait *uncertainWaitError
 	if errors.As(perr, &wait) {
 		c.logger.Info().Ctx(ctx).Str("bookingId", it.BookingID).Msg("Feature item waits out the grace without spending an attempt")
+		enrichedWait := ""
+		if dd, set, _ := disc.get(); set {
+			enrichedWait, _ = c.encr.EncryptAny(dd)
+		}
+		mu.Lock()
+		_, _ = q.NackWith(ctx, it, false, budget, enrichedWait)
+		mu.Unlock()
+		return
+	}
+	var classify *classifyRetryError
+	if errors.As(perr, &classify) {
+		c.logger.Warn().Ctx(ctx).Err(perr).Str("bookingId", it.BookingID).Msg("Feature item needs a classification retry: no attempt spent")
 		mu.Lock()
 		_, _ = q.Nack(ctx, it, false, budget)
 		mu.Unlock()
@@ -615,6 +630,18 @@ func (c *Client) workFeatureItem(ctx context.Context, q *featureq.Queue, it *fea
 	mu.Unlock()
 	if err != nil {
 		c.logger.Error().Ctx(ctx).Err(err).Str("bookingId", it.BookingID).Msg("Failed to hand a feature item back")
+		// what this pass proved must not die with the failed hand-back (a reclaim would dead-letter the
+		// ORIGINAL, numberless entry): retry the token-checked update, then queue / outbox / memory
+		if dd, set, _ := disc.get(); set {
+			stored := false
+			for i := 0; i < 3 && !stored && !lost.Load(); i++ {
+				stored = persist(leaseCtx, dd) == nil
+			}
+			if !stored && !lost.Load() {
+				dd.Feature = true
+				c.requeueFeatureDurably(ctx, dd)
+			}
+		}
 		return
 	}
 	if res == featureq.NackDeadLettered {
@@ -732,3 +759,12 @@ func (c *Client) processTracked(ctx context.Context, dto lib.RecoverDto) (lib.Re
 func verifiableKind(dto lib.RecoverDto) bool {
 	return dto.EvidenceKind == "" || dto.EvidenceKind == zinc.EvidenceVerified
 }
+
+// classifyRetryError: a pass that could not classify the row (no zinc, no attempt record) and must try
+// again WITHOUT spending an attempt: the item keeps its identifiers and is never parked-and-dropped
+type classifyRetryError struct{ cause error }
+
+func (e *classifyRetryError) Error() string {
+	return "classification needs a retry: " + e.cause.Error()
+}
+func (e *classifyRetryError) Unwrap() error { return e.cause }

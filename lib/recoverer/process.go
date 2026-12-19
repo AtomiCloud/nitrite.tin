@@ -71,7 +71,7 @@ func (c *Client) processInto(ctx context.Context, dto lib.RecoverDto, out *lib.R
 	// load the attempt BEFORE any zinc write: an item of an older attempt must
 	// never move a newer live attempt (Buying/Recovering/recycle/complete)
 	if c.staleAttempt(ctx, dto) {
-		if dto.Feature || c.attemptToken(ctx, dto) != "" {
+		if dto.Feature || (c.slotAware && c.attemptToken(ctx, dto) != "") {
 			dto.Feature = true
 			// the Redis pointer is advisory only (a delayed write of an older buyer can move it): proof is
 			// downgraded only after zinc itself says this attempt is not the booking's current one
@@ -98,12 +98,13 @@ func (c *Client) processInto(ctx context.Context, dto lib.RecoverDto, out *lib.R
 	// the buyer's own attempt record (only a feature row ever has a pay token). A reconstructed item
 	// whose machine read fails is never handled by the legacy recycle / duplicate path.
 	feature := (mb != nil && zinc.IsFeatureRow(*mb)) || zinc.IsFeatureRow(booking.Principal) || dto.Feature
-	if !feature {
+	if !feature && c.slotAware {
+		// (with slotAware off no feature row is ever created: the legacy path is untouched)
 		rec, ok, rerr := c.attemptRecord(ctx, dto)
 		switch {
 		case rerr != nil && mb == nil:
-			// neither zinc nor Redis can say what this row is: never guess ordinary
-			return fmt.Errorf("could not tell whether the booking is a feature row (machine read and attempt record failed), retrying: %w", rerr)
+			// neither zinc nor Redis can say what this row is: never guess ordinary, never spend an attempt
+			return &classifyRetryError{cause: fmt.Errorf("could not tell whether the booking is a feature row (machine read and attempt record failed): %w", rerr)}
 		case rerr == nil && ok && rec.PayToken != "":
 			feature = true
 		}

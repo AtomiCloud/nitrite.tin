@@ -860,6 +860,7 @@ func TestReconstructedFeatureItemNeverTakesTheLegacyPathOnAFailedRead(t *testing
 	s := fencedStub()
 	s.machineMiss = true
 	e := newFenv(t, s)
+	e.c.slotAware = true
 	if err := attempt.Save(context.Background(), e.rc, testBookingId, featAttempt, "hold", time.Now()); err != nil {
 		t.Fatal(err)
 	}
@@ -1558,5 +1559,119 @@ func TestFailedRequeueEverywhereIsKeptInMemoryAndRetried(t *testing.T) {
 	}
 	if _, ok := e.c.pendingFor(dto); ok {
 		t.Fatal("no longer pending")
+	}
+}
+
+// ---------------------------------------------------------------- round 8
+
+// scan proved a live linked ticket, then the payload update, the zinc evidence POST AND the Nack all fail:
+// the proof still survives (queue / outbox / memory), the original entry is not the only record
+func TestProofSurvivesWhenUpdateEvidenceAndNackAllFail(t *testing.T) {
+	e, s := linkedLiveEnv(t)
+	s.failEvPost = 1000
+	e.c.failPersist = true
+	e.rc.Set(context.Background(), "recover-feature:dead", "broken", 0) // every Nack fails (dead-letter key unusable)
+	e.enqueue(t, featDto())
+	// the dead key breaks Enqueue? it does not: only Nack/Reclaim validate it
+	_, _ = e.c.DrainFeature(context.Background())
+	// the discovered ticket is held somewhere durable: a NEW queue entry carrying the numbers and the token
+	found := false
+	q := e.c.featureQueue()
+	for i := 0; i < 5; i++ {
+		it, _ := q.Claim(context.Background(), time.Now(), time.Minute)
+		if it == nil {
+			break
+		}
+		if d, _ := e.c.encr.DecryptAny(it.Payload); d.BookingNo == "KB1" && d.TicketNo == "KT1" {
+			found = d.PayToken == "tok-9" && d.EvidenceKind == zinc.EvidenceVerified
+		}
+	}
+	if !found {
+		members, _ := e.rc.ZRange(context.Background(), payintent.DefaultQueue, 0, -1).Result()
+		_, inMem := e.c.pendingFor(lib.RecoverDto{BookingId: testBookingId, AttemptId: featAttempt})
+		if len(members) == 0 && !inMem {
+			t.Fatal("the proven ticket must be kept in the queue, the outbox or memory")
+		}
+	}
+	if len(s.parked) != 0 {
+		t.Fatalf("never parked: %v", s.parked)
+	}
+}
+
+// after departure a saved candidate is still verified BY ID (link + token + printable) and completed
+func TestDepartedCandidateIsVerifiedByIdAndCompleted(t *testing.T) {
+	s := fencedStub()
+	e := newFenv(t, s)
+	_ = attempt.MarkBooked(context.Background(), e.rc, testBookingId, featAttempt, "KB1")
+	_ = attempt.MarkPayToken(context.Background(), e.rc, testBookingId, featAttempt, "tok-9")
+	e.c.scanFn = func(context.Context, time.Time, string, string) ([]foundTicket, error) {
+		t.Error("no scan after departure")
+		return nil, nil
+	}
+	dto := featDto()
+	dto.Date = "01-01-2020" // departed
+	dto.BookingNo, dto.TicketNo, dto.EvidenceKind = "KB1", "KT1", zinc.EvidenceCandidate
+	if _, err := e.c.processItem(context.Background(), dto); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.forms) != 1 || len(s.evPosts) != 1 || s.evPosts[0].Kind != zinc.EvidenceVerified {
+		t.Fatalf("a proven candidate completes verified: %+v %v parked=%v", s.evPosts, s.forms, s.parked)
+	}
+	// an unproven one is recorded observed and parked, never lost
+	s2 := fencedStub()
+	e2 := newFenv(t, s2)
+	e2.c.scanFn = func(context.Context, time.Time, string, string) ([]foundTicket, error) { return nil, nil }
+	if _, err := e2.c.processItem(context.Background(), dto); err != nil {
+		t.Fatal(err)
+	}
+	if len(s2.forms) != 0 || len(s2.parked) != 1 || len(s2.evPosts) != 1 || s2.evPosts[0].Kind != zinc.EvidenceObserved {
+		t.Fatalf("%+v %v %v", s2.evPosts, s2.forms, s2.parked)
+	}
+}
+
+// slotAware off: an ORDINARY card item with its identifiers, machine read failing AND the attempt record
+// unreadable, takes today's legacy path (completes from its identifiers)
+func TestOrdinaryItemWithSlotAwareOffIsUntouchedByTheFeatureChecks(t *testing.T) {
+	s := &fstub{status: "Recovering", attemptID: featAttempt}
+	s.machineMiss = true
+	e := newFenv(t, s)
+	e.rc.Set(context.Background(), "attempt:"+testBookingId, "broken", 0)
+	e.c.slotAware = false
+	dto := featDto()
+	dto.Feature, dto.Uncertain = false, false
+	dto.BookingNo, dto.TicketNo = "KB1", "KT1"
+	_, err := e.c.processItem(context.Background(), dto)
+	var classify *classifyRetryError
+	if errors.As(err, &classify) {
+		t.Fatalf("slotAware off must never reach the classification retry: %v", err)
+	}
+	if s.count("/machine/attempt-evidence/") != 0 {
+		t.Fatalf("an ordinary row never touches evidence: %v", s.calls)
+	}
+}
+
+// slotAware on: the unclassifiable item keeps its identifiers and spends no attempt, however many retries
+func TestUnclassifiableItemSpendsNoAttemptAndIsNeverParkedAtTheCap(t *testing.T) {
+	s := &fstub{status: "Recovering", attemptID: featAttempt}
+	s.machineMiss = true
+	e := newFenv(t, s)
+	e.rc.Set(context.Background(), "attempt:"+testBookingId, "broken", 0)
+	e.c.slotAware = true
+	e.c.config.QueueName = "recover"
+	dto := featDto()
+	dto.Feature, dto.Uncertain = false, false
+	dto.BookingNo, dto.TicketNo = "KB1", "KT1"
+	dto.Attempts = e.c.config.MaxAttempts // already at the cap
+	resolved, err := e.c.processItem(context.Background(), dto)
+	if err == nil {
+		t.Fatal("must retry")
+	}
+	e.c.requeueAfter(context.Background(), resolved, err, "x")
+	if len(s.parked) != 0 {
+		t.Fatalf("never parked at the cap: %v", s.parked)
+	}
+	n, _ := e.rc.LLen(context.Background(), "recover").Result()
+	if n != 1 {
+		t.Fatalf("the item is back on the queue with its identifiers: %d", n)
 	}
 }
