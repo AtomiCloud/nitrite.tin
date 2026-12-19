@@ -81,6 +81,12 @@ buyer:
   maxSeatAgeForCardSeconds: 120
   # every zinc call of the offer loop has this deadline
   zincCallTimeoutSeconds: 15
+  # multi-slot booking (docs/plans/multi-slot-booking.md in nitrite.zinc): false = today's
+  # calls byte for byte. When true tin additionally waits for zinc's
+  # GET Booking/machine/capabilities to report multiSlot and payFence, else it acts
+  # as before and releases the seat of any multi-slot / party booking. Staging turns it on
+  # in the infra PR; prod stays false.
+  slotAware: false
   # seat releases KTMB could not confirm before shutdown are queued here and retried
   pendingReleaseQueue: 'buyer-pending-release'
   # send every already-offered booking id to GET reserve as repeated exclude=<id> params (max 20)
@@ -108,6 +114,11 @@ recoverer:
   drainCron: '@every 5m'
   sweepCron: '@every 1h'
   maxAttempts: 5
+  # multi-slot / party ("feature") recover items: leased queue, reclaim of dead claims,
+  # dead-letter + alert after the retry budget (0 = maxAttempts / 120 s)
+  featureQueueName: 'recover-feature'
+  featureMaxAttempts: 0
+  featureLeaseSeconds: 120
   # admin "check our KTMB account" requests: the stream-cache list zinc pushes
   # to (must equal zinc KtmbCheck:QueueName); answered read-only between ticks
   checkQueueName: 'ktmb-check'

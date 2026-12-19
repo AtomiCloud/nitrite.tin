@@ -60,3 +60,10 @@ Upstream payloads and passenger fields never reach a log line or an error string
 - A cancel that was sent recently is not repeated for `cancelSettle` (3 min) even if KTMB still lists the ticket active: it may still be in flight.
 - KTMB ticket status is read against explicit vocabularies (`terminator.activeStatuses`, `terminator.cancelledStatuses`, exact, case-insensitive). Anything else (pending, unfamiliar, empty) is ambiguous: ALERT and retry, never cancelled and never confirmed.
 - The terminator Deployment uses the `Recreate` strategy (belt and braces; the lease is the real guard). The drain-budget CI gate allows `Recreate` for the terminator only.
+
+## Multi-slot / party ("feature") rows
+
+See `docs/contributor/buyer/features/multi-slot.mdx`. In short: with `buyer.slotAware` on and zinc reporting `multiSlot` + `payFence`,
+five more 409 codes (`booking_not_pending`, `slot_not_acceptable`, `party_pinned`, `slot_required`, `passenger_busy`) hand the seat on
+(feature rows only); the Pay is preceded by `machine/paying` and any failure after it is uncertain; the recover items of such rows live
+on the leased `recover-feature` queue on the STATE cache (never the plain `recover` list).

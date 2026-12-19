@@ -1,0 +1,83 @@
+---
+title: 'Multi-slot booking (buyer and recoverer)'
+description: 'Slot-aware claims, the pay fence and the leased feature recover queue for multi-time and party bookings'
+date: 2026-12-19
+status: draft
+tags: [buyer, recoverer, ktmb, payment, multi-slot]
+concepts:
+  - ../../01-architecture/index.mdx
+related:
+  - ./purchase.mdx
+  - ../../recovery/features/duplicate-passport-recovery.mdx
+surfaces:
+  - ../../cli/surfaces/index.mdx
+---
+
+# Multi-slot booking
+
+Tin's half of nitrite.zinc `docs/plans/multi-slot-booking.md` (§5). A booking can list up to 3 departure times on the same day;
+tin buys whichever frees up first. A **feature row** is a booking that carries `slotOptions` or a `partyId`. Ordinary rows are
+untouched: every zinc call tin makes for them is byte-identical to before (the tests compare the call sequences).
+
+## Switch
+
+`buyer.slotAware` (default **false**, staging turns it on in the infra PR; the prod value stays false). It does nothing by itself:
+
+1. tin reads `GET Booking/machine/capabilities` at start and every 5 minutes;
+2. **slot-aware mode** is on only while zinc reports `multiSlot` **and** `payFence`;
+3. otherwise tin acts as old tin and **releases the seat** for any feature row (fail closed). There is no 404 fallback to "on".
+
+## Claim
+
+- `GET reserve` adds `slotAware=true` (slot-aware mode only).
+- A feature row's `POST buying` adds `time=<hold time>` after asserting the hold time is in `acceptedTimes` (a mismatch is logged and the seat handed on).
+- The attempt id (`paymentAttemptId`, card **and** non-card) is carried on every later call.
+- 409 `booking_not_pending`, `slot_not_acceptable`, `party_pinned`, `slot_required`, `passenger_busy` hand the seat to the next booking
+  (feature rows only; exclude list and the existing budget: 3 offers / 30 s / seat age 120 s). Anything else releases the seat.
+
+## Pay fence (feature rows only)
+
+Rule: once Pay may have reached KTMB, a feature row is never re-opened for another train.
+
+1. A `payToken` (uuid) per Pay invocation is persisted with the attempt record, then `beginPayIntent` writes the durable pay intent.
+2. `POST machine/paying/{id}?attemptId=&payToken=` is called **once** (never retried). Tin pays only on a 2xx.
+3. Any other answer, an error or a lost answer: the intent is withdrawn, KTMB Pay is **not** called, the seat is released and tin calls
+   `POST machine/pay-not-sent/{id}?attemptId=&payToken=` with the same token. Pre-Pay failures of a feature row use the same call
+   instead of the force-revert.
+4. Any Pay failure after the grant, including a `revertPatterns` refusal, is **uncertain**: the seat is never released, the row goes to
+   `recovering` and a recover item is queued. The wallet-low flag is not raised for it.
+5. Right after KTMB Complete returns the booking and ticket numbers (before printing) the buyer writes `verified` evidence with
+   `POST machine/attempt-evidence/{id}?attemptId=&payToken=` (one retry). The buyer's own `complete` carries `payToken` and the train (`time`).
+6. A `complete` answered 409 stale is **not** success: the verified evidence is (re)written and the pay intent is kept until zinc
+   committed it. If it cannot be written, the train, numbers and grant token go into the encrypted recover item (`evidencePending`).
+
+## Recovery
+
+Feature items are routed **at enqueue** (buyer park and pay-intent promotion) to the leased `recover-feature` queue (STATE cache,
+keys under `recoverer.featureQueueName`):
+
+| Key                          | Purpose                                                                                 |
+| ---------------------------- | --------------------------------------------------------------------------------------- |
+| `recover-feature`            | list; entries carry `bookingId` + `attemptId` in clear next to the encrypted payload    |
+| `recover-feature:processing` | sorted set of claimed entries, scored by lease expiry (heartbeat renews it)             |
+| `recover-feature:leases`     | claim lease token per entry; acknowledgement and heartbeat need it                      |
+| `recover-feature:attempts`   | retry counter per entry                                                                 |
+| `recover-feature:index`      | queued/claimed count per booking+attempt; weaker sweeps defer to it                     |
+| `recover-feature:dead`       | entries that spent `recoverer.featureMaxAttempts` (alert `feature_recover_dead_letter`) |
+
+- Any worker reclaims an expired claim atomically (retry, or dead-letter with an alert after the budget).
+- An item is removed **only after zinc committed the outcome** (a transition or `attempt-evidence`) and only with its lease token.
+- The pay-intent drain and the recoverer sweep defer to any queued or claimed item for the same booking+attempt.
+
+For a **fenced** feature row (`payStartedAt` on zinc's machine read) the recoverer never recycles and never marks `Duplicate`:
+
+1. zinc's `verified` evidence for the attempt (`GET machine/attempt-evidence/{id}?attemptId=`) is read first; one is enough to complete.
+2. An `evidencePending` item (numbers + grant token from KTMB Complete) writes the verified evidence, then completes.
+3. A found ticket completes only with positive ownership: the buyer's booking-number link for **this** attempt **and** the attempt's
+   grant token. Anything else is recorded as `observed` evidence and the row is parked (`manual-intervention`).
+4. A miss after the grace (`recoverer.uncertainGraceMinutes`, measured from zinc's `payStartedAt` if earlier) parks the row; inside
+   the grace the item waits without spending an attempt.
+5. Before dropping an item because the booking is terminal or on another attempt, the numbers it carries are recorded with
+   `attempt-evidence` and the item is acknowledged only after zinc's 2xx.
+
+An unfenced feature row follows the ordinary recovery rules (no Pay ever reached KTMB).
