@@ -190,9 +190,10 @@ func (c *Client) processFenced(ctx context.Context, l zerolog.Logger, dto lib.Re
 	}
 	verified := verifiedEvidence(recs)
 
-	// 2. an item that carries the numbers KTMB Complete returned plus the grant token and
-	//    whose evidence write failed: any worker retries the write
-	if verified == nil && dto.EvidencePending && dto.BookingNo != "" && dto.TicketNo != "" && dto.PayToken != "" {
+	// 2. an item that carries the numbers KTMB Complete returned PLUS the grant token came from the
+	//    grant holder (the buyer); zinc has no verified record yet (the buyer's write failed, or it
+	//    parked before it): any worker writes it now
+	if verified == nil && dto.BookingNo != "" && dto.TicketNo != "" && dto.PayToken != "" {
 		if err := c.postEvidence(ctx, dto.BookingId, dto.AttemptId, dto.PayToken, zinc.EvidenceVerified, dto.BookingNo, dto.TicketNo, train, "recoverer-evidence-pending"); err != nil {
 			return err
 		}

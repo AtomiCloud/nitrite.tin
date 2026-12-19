@@ -548,10 +548,10 @@ func (c *Client) completeOnce(ctx context.Context, id openapi_types.UUID, bookin
 
 	if completed.StatusCode != 200 {
 		body, _ := io.ReadAll(completed.Body)
+		if feature && zinc.IsStale(completed.StatusCode, body) {
+			return errCompleteStale // NOT success for a feature row (§4.4)
+		}
 		if zinc.IsStaleAttempt(completed.StatusCode, body) {
-			if feature {
-				return errCompleteStale // NOT success for a feature row (§4.4)
-			}
 			// a newer attempt owns the booking; completing would capture the wrong authorisation
 			c.logger.Warn().Ctx(ctx).Str("bookingId", id.String()).Msg("Complete refused: stale payment attempt, not retrying")
 			return nil

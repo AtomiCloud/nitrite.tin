@@ -482,6 +482,9 @@ func (c *Client) scanOurAccount(ctx context.Context, target time.Time, direction
 
 // scanOurAccountAll is scanOurAccount returning every match (findTicketsIn)
 func (c *Client) scanOurAccountAll(ctx context.Context, target time.Time, direction, passport string) ([]foundTicket, error) {
+	if c.scanFn != nil {
+		return c.scanFn(ctx, target, direction, passport)
+	}
 	userData, err := c.session.Login(ctx, c.enricher.Email, c.enricher.Password)
 	if err != nil {
 		return nil, fmt.Errorf("failed to login to KTMB: %w", err)

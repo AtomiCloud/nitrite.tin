@@ -56,6 +56,8 @@ type Client struct {
 	walletLow func(ctx context.Context) bool
 	// featureQ overrides the feature recover queue (tests only); nil = built from stateRedis
 	featureQ *featureq.Queue
+	// scanFn overrides the KTMB ticket scan (tests only); nil = real KTMB
+	scanFn func(ctx context.Context, target time.Time, direction, passport string) ([]foundTicket, error)
 }
 
 func New(k ktmb.Ktmb, s *session.Session, stateRedis, streamRedis *otelredis.OtelRedis,

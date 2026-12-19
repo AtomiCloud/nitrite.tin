@@ -226,3 +226,13 @@ func ProblemCode(body []byte) string {
 	}
 	return p.Data.Code
 }
+
+// IsStale is IsStaleAttempt plus the shorthand `stale` the multi-slot plan names for a
+// feature row's transition that does not carry the current attempt. Used only on feature
+// rows' own paths; an ordinary row keeps IsStaleAttempt exactly.
+func IsStale(status int, body []byte) bool {
+	if IsStaleAttempt(status, body) {
+		return true
+	}
+	return status == http.StatusConflict && ProblemCode(body) == "stale"
+}
